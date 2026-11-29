@@ -1,0 +1,87 @@
+package guiwatch
+
+import (
+	"bytes"
+	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) {
+	stockExe := filepath.Join("..", "..", "..", "release_pkg", "bin", "AS_Auto_Switcher.exe")
+	if _, err := os.Stat(stockExe); err != nil {
+		t.Skipf("stock exe not present at %s: %v", stockExe, err)
+	}
+
+	tmpDir := t.TempDir()
+	dstExe := filepath.Join(tmpDir, "AS_Auto_Switcher_Pro.exe")
+
+	res, err := BuildProBinary(stockExe, dstExe)
+	if err != nil {
+		t.Fatalf("BuildProBinary failed: %v", err)
+	}
+	if res.PatchedSites != 12 {
+		t.Fatalf("expected 12 patched sites (5 code + 5 text/branding + 2 icon packs), got %d", res.PatchedSites)
+	}
+	if !IsFullyPatchedProBinary(dstExe) {
+		t.Fatalf("expected IsFullyPatchedProBinary(%s) == true", dstExe)
+	}
+
+	raw, err := os.ReadFile(dstExe)
+	if err != nil {
+		t.Fatalf("read patched binary: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`":"AGY Auto Switcher"`)) || !bytes.Contains(raw, []byte("\xe2\x9a\xa1AGY Auto Switcher")) {
+		t.Fatalf("expected AGY Auto Switcher branding strings in patched binary")
+	}
+	if !bytes.Contains(raw, agyLogoICO) {
+		t.Fatalf("expected embedded AGY .ico pack in patched binary")
+	}
+
+	// Verify Site 6: SwitchAccountWithOptions skips continuation.(*Service).Dispatch
+	off6, err := vaToFileOffset(raw, 0x1406275E0)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(Site 6): %v", err)
+	}
+	wantSite6, _ := hex.DecodeString("4885db909031d2e912020000")
+	if !bytes.Equal(raw[off6:off6+uint32(len(wantSite6))], wantSite6) {
+		t.Fatalf("Site 6 bytes mismatch: got %x want %x", raw[off6:off6+uint32(len(wantSite6))], wantSite6)
+	}
+
+	// Verify Site 7: clireloader.RelaunchAndContinue returns empty result instead of sending prompt
+	off7, err := vaToFileOffset(raw, 0x1405DEA52)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(Site 7): %v", err)
+	}
+	wantSite7, _ := hex.DecodeString("e9ce130000909090")
+	if !bytes.Equal(raw[off7:off7+uint32(len(wantSite7))], wantSite7) {
+		t.Fatalf("Site 7 bytes mismatch: got %x want %x", raw[off7:off7+uint32(len(wantSite7))], wantSite7)
+	}
+
+	// Verify Site 8: RemoveAccount calls DeleteDiscovered instead of SetDiscoveredAdded
+	off8, err := vaToFileOffset(raw, 0x140622BE9)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(Site 8): %v", err)
+	}
+	wantSite8, _ := hex.DecodeString("488b442468488b5c2450488b4c243031ffe8e142fdff")
+	if !bytes.Equal(raw[off8:off8+uint32(len(wantSite8))], wantSite8) {
+		t.Fatalf("Site 8 bytes mismatch: got %x want %x", raw[off8:off8+uint32(len(wantSite8))], wantSite8)
+	}
+
+	// Verify idempotency on second pass
+	res2, err := BuildProBinary(dstExe, dstExe)
+	if err != nil {
+		t.Fatalf("second BuildProBinary pass failed: %v", err)
+	}
+	if !res2.AlreadyPatched || res2.PatchedSites != 0 {
+		t.Fatalf("expected AlreadyPatched=true PatchedSites=0 on second run, got %+v", res2)
+	}
+
+	// Verify patched binary launches --version cleanly
+	out, err := exec.Command(dstExe, "--version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("patched binary --version failed: %v\noutput: %s", err, string(out))
+	}
+}

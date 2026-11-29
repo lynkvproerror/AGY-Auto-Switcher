@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AGY Auto Switcher — OAuth Booster</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect x='8' y='8' width='240' height='240' rx='54' fill='%230B1226' stroke='%2338BDF8' stroke-width='10'/%3E%3Ctext x='128' y='152' text-anchor='middle' font-family='sans-serif' font-weight='900' font-size='72' fill='%23F8FAFC'%3EAGY%3C/text%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1e293b;
+      --border: #283548;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top, #172554 0%, var(--bg) 42%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 28px 18px 48px;
+    }
+    .wrap { max-width: 1040px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 14px; margin-bottom: 22px; padding-bottom: 18px; border-bottom: 1px solid var(--border);
+    }
+    .brand h1 { margin: 0; font-size: 23px; font-weight: 700; letter-spacing: -0.3px; }
+    .brand p { margin: 5px 0 0; color: var(--muted); font-size: 13.5px; }
+    .badge-ok {
+      background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35);
+      padding: 6px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 20px; margin-bottom: 18px; box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+    }
+    .card h2 { margin: 0 0 6px; font-size: 16.5px; display: flex; align-items: center; gap: 8px; }
+    .card p.desc { margin: 0 0 14px; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    input[type="text"], textarea {
+      width: 100%; background: #090e1a; color: var(--text); border: 1px solid var(--border);
+      border-radius: 9px; padding: 10px 12px; font-size: 13.5px; font-family: inherit;
+      outline: none; transition: border-color 0.15s;
+    }
+    input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+    textarea { min-height: 92px; resize: vertical; font-family: Consolas, monospace; font-size: 12.8px; }
+    button {
+      cursor: pointer; border: none; border-radius: 9px; padding: 10px 16px;
+      font-size: 13.5px; font-weight: 600; transition: all 0.15s; display: inline-flex;
+      align-items: center; gap: 7px; color: #fff;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-secondary { background: var(--panel-2); border: 1px solid var(--border); color: #e2e8f0; }
+    .btn-secondary:hover:not(:disabled) { background: #293548; }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    @media (max-width: 780px) { .grid-2 { grid-template-columns: 1fr; } }
+    .pending-box {
+      margin-top: 14px; padding: 14px; border-radius: 10px;
+      background: rgba(59, 130, 246, 0.09); border: 1px solid rgba(59, 130, 246, 0.35);
+      display: none;
+    }
+    .pending-box.active { display: block; }
+    .toast {
+      padding: 12px 15px; border-radius: 10px; margin-bottom: 16px; font-size: 13.5px;
+      line-height: 1.5; display: none;
+    }
+    .toast.ok { display: block; background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.4); color: #86efac; }
+    .toast.err { display: block; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; }
+    .list-box {
+      max-height: 270px; overflow-y: auto; border: 1px solid var(--border);
+      border-radius: 10px; background: #090e1a; padding: 6px;
+    }
+    .item {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 10px; border-bottom: 1px solid rgba(40, 53, 72, 0.55); font-size: 13px;
+    }
+    .item:last-child { border-bottom: none; }
+    .tag-oauth { color: #4ade80; font-weight: 600; font-size: 12px; }
+    .tag-draft { color: var(--warning); font-weight: 600; font-size: 12px; }
+    .stores-bar {
+      font-size: 12px; color: var(--muted); background: #090e1a; border: 1px solid var(--border);
+      border-radius: 9px; padding: 9px 12px; margin-bottom: 18px;
+    }
+    .stores-bar code { color: #93c5fd; }
+    .hint-footer { text-align: center; color: var(--muted); font-size: 13px; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand" style="display:flex;align-items:center;gap:14px;">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="46" height="46" style="flex-shrink:0;border-radius:12px;">
+          <defs>
+            <linearGradient id="bgG" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#0B1226"/><stop offset="100%" stop-color="#1E1442"/></linearGradient>
+            <linearGradient id="acG" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#C084FC"/></linearGradient>
+          </defs>
+          <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bgG)" stroke="url(#acG)" stroke-width="8"/>
+          <path d="M 62 110 A 72 72 0 0 1 196 98" fill="none" stroke="#38BDF8" stroke-width="10" stroke-linecap="round"/>
+          <polygon points="204,108 184,104 198,84" fill="#38BDF8"/>
+          <path d="M 194 146 A 72 72 0 0 1 60 158" fill="none" stroke="#A855F7" stroke-width="10" stroke-linecap="round"/>
+          <polygon points="52,148 72,152 58,172" fill="#A855F7"/>
+          <text x="128" y="148" text-anchor="middle" font-family="Segoe UI, sans-serif" font-weight="900" font-size="64" fill="#F8FAFC">AGY</text>
+          <polygon points="134,26 112,60 128,60 118,84 148,50 132,50" fill="#7DD3FC"/>
+        </svg>
+        <div>
+          <h1>AGY Auto Switcher · OAuth Booster</h1>
+          <p>Thêm tài khoản Google Antigravity trực tiếp qua trình duyệt (chuẩn 7 scopes) cho AGY Auto Switcher</p>
+        </div>
+      </div>
+      <div class="badge-ok" id="summaryBadge">Đang tải kho...</div>
+    </header>
+
+    <div class="stores-bar" id="storesBar">Đang kiểm tra thư mục lưu trữ...</div>
+    <div id="toastBox" class="toast"></div>
+
+    <div class="card" id="idleGateCard">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0;">🛡️ Safe Idle-Gate Switch (Bảo vệ RAN &amp; Không gửi Continue)</h2>
+          <p class="desc" id="idleGateReason" style="margin:6px 0 0;">Đang kiểm tra trạng thái Antigravity...</p>
+        </div>
+        <div class="row">
+          <span class="badge-ok" id="idleGateBadge">IDLE</span>
+          <button class="btn-secondary" id="btnToggleIdleGate" onclick="toggleIdleGate()">Tạm tắt bảo vệ</button>
+        </div>
+      </div>
+      <div id="idleGateMeta" style="margin-top:10px;font-size:12px;color:var(--muted);"></div>
+    </div>
+
+    <div class="card">
+      <h2>🌐 Tùy chọn Proxy (Không bắt buộc)</h2>
+      <p class="desc">Để trống nếu dùng mạng trực tiếp. Nếu muốn lấy token qua IP riêng, nhập dạng <code>http://user:pass@ip:port</code> hoặc <code>http://127.0.0.1:7890</code>.</p>
+      <input type="text" id="proxyInput" placeholder="Ví dụ: http://127.0.0.1:7890 (để trống nếu không dùng Proxy)">
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>🚀 Cách 1: Đăng nhập 1-Click qua Trình duyệt</h2>
+        <p class="desc">Mở trực tiếp trang ủy quyền Google lấy thẳng <code>refresh_token</code> (không cần đăng nhập vào Antigravity trước, dùng được cho mọi trình duyệt hoặc Tab ẩn danh).</p>
+        <div class="row">
+          <button class="btn-primary" id="btnStartBrowser" onclick="startOAuth(true)">🚀 Bật trình duyệt đăng nhập</button>
+          <button class="btn-secondary" id="btnCopyLink" onclick="startOAuth(false)">📋 Tạo & Copy Link (Ẩn danh)</button>
+        </div>
+
+        <div id="pendingBox" class="pending-box">
+          <div style="font-size:13px;font-weight:600;color:#93c5fd;margin-bottom:6px;">⏳ Đang chờ Google phản hồi về cổng cục bộ...</div>
+          <input type="text" id="authUrlDisplay" readonly onclick="this.select()" style="margin-bottom:10px;font-size:12px;">
+          <div style="font-size:12.5px;color:#cbd5e1;margin-bottom:6px;">Nếu bạn mở link trên máy khác hoặc trình duyệt chặn localhost, hãy dán URL thanh địa chỉ sau khi bấm Cho phép vào đây:</div>
+          <div class="row">
+            <input type="text" id="manualCallbackInput" placeholder="Dán http://127.0.0.1:.../oauth-callback?code=... vào đây">
+            <button class="btn-primary" onclick="submitManualCallback()">Xác nhận Callback</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>📥 Cách 2: Nạp nhanh Refresh Token / JSON</h2>
+        <p class="desc">Dán 1 hoặc nhiều chuỗi <code>1//...</code> (mỗi dòng 1 token) hoặc dán nguyên nội dung JSON xuất từ <b>Cockpit-Tools</b> để nạp hàng loạt.</p>
+        <textarea id="batchInput" placeholder="1//0gxxxxxxxxxxxxxxxxxxxxxxxx&#10;Hoặc dán JSON từ Cockpit-Tools..."></textarea>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn-primary" id="btnImport" onclick="importTokens()">📥 Kiểm tra & Nạp vào kho</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+          <h2 style="margin:0;">✅ Tài khoản sẵn sàng dùng (<span id="authCount">0</span>)</h2>
+          <button class="btn-secondary" onclick="syncAllStores()">🔄 Đồng bộ chéo các kho</button>
+        </div>
+        <p class="desc">Các tài khoản này đã có đầy đủ <code>refresh_token</code> — hiện thẳng <b>[✓ Đã OAuth]</b> trong AGY Auto Switcher.</p>
+        <div class="list-box" id="authList"></div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+          <h2 style="margin:0;">🧹 Thẻ nháp [Cần OAuth] (<span id="draftCount">0</span>)</h2>
+          <button class="btn-danger" id="btnCleanup" onclick="cleanupDrafts()">🗑️ Dọn sạch thẻ nháp</button>
+        </div>
+        <p class="desc">Các chuỗi email quét nhầm từ Chrome chưa có token (như <code>auto-@share.html</code>). Xóa sạch không ảnh hưởng tài khoản đã OAuth.</p>
+        <div class="list-box" id="draftList"></div>
+      </div>
+    </div>
+
+    <div class="hint-footer">
+      💡 Sau khi thêm tài khoản hoặc dọn thẻ nháp, hãy bấm <b>"Làm mới danh sách"</b> (hoặc <b>"Làm mới Quota"</b>) trên cửa sổ <b>AGY Auto Switcher</b> để cập nhật ngay lập tức!
+    </div>
+  </div>
+
+  <script>
+    let lastAuthEmail = "";
+    let idleGateEnabled = true;
+
+    function updateIdleGateUI(g) {
+      const card = document.getElementById('idleGateCard');
+      if (!g) {
+        card.style.display = 'none';
+        return;
+      }
+      card.style.display = 'block';
+      idleGateEnabled = !!g.enabled;
+      const badge = document.getElementById('idleGateBadge');
+      const reasonEl = document.getElementById('idleGateReason');
+      const btn = document.getElementById('btnToggleIdleGate');
+      const meta = document.getElementById('idleGateMeta');
+
+      reasonEl.textContent = g.reason || '';
+      btn.textContent = idleGateEnabled ? '⏸️ Tạm tắt bảo vệ' : '🛡️ Bật bảo vệ RAN';
+
+      if (!idleGateEnabled) {
+        badge.textContent = 'ĐÃ TẮT';
+        badge.style.background = 'rgba(148,163,184,0.16)';
+        badge.style.color = '#cbd5e1';
+        badge.style.borderColor = 'rgba(148,163,184,0.35)';
+      } else if (g.busy || g.gate_locked) {
+        badge.textContent = g.gate_locked ? '🔒 ĐANG GIỮ SWITCH (RAN BUSY)' : '⏳ BUSY';
+        badge.style.background = 'rgba(245,158,11,0.16)';
+        badge.style.color = '#fbbf24';
+        badge.style.borderColor = 'rgba(245,158,11,0.45)';
+      } else {
+        badge.textContent = '🟢 IDLE · SẴN SÀNG';
+        badge.style.background = 'rgba(34,197,94,0.14)';
+        badge.style.color = '#4ade80';
+        badge.style.borderColor = 'rgba(34,197,94,0.35)';
+      }
+
+      let metaParts = [
+        'RAN tiến trình: <b>' + (g.active_ran_count || 0) + '</b>',
+        'Phiên RUNNING: <b>' + (g.active_turn_count || 0) + '</b>'
+      ];
+      if (g.mutex_error) {
+        metaParts.push('<span style="color:#fca5a5;">Mutex warning: ' + g.mutex_error + '</span>');
+      }
+      meta.innerHTML = metaParts.join(' &nbsp;|&nbsp; ');
+    }
+
+    async function toggleIdleGate() {
+      const res = await fetch('/api/idle-gate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ enabled: !idleGateEnabled })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('❌ ' + (data.error || 'Không thể đổi trạng thái Idle-Gate'), true);
+        return;
+      }
+      updateIdleGateUI(data);
+      showToast(data.enabled ? '🛡️ Đã bật Safe Idle-Gate (tự đợi RAN xong mới switch).' : '⚠️ Đã tạm tắt Safe Idle-Gate.', !data.enabled);
+    }
+
+    function showToast(msg, isErr) {
+      const el = document.getElementById('toastBox');
+      el.className = 'toast ' + (isErr ? 'err' : 'ok');
+      el.textContent = msg;
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+        const stores = data.store_dirs || [];
+        document.getElementById('storesBar').innerHTML =
+          '📂 Đang tự động đồng bộ vào <b>' + stores.length + '</b> kho: ' +
+          stores.map(s => '<code>' + s + '</code>').join(' | ');
+
+        const accs = data.accounts || [];
+        const drafts = data.unauth_drafts || [];
+        document.getElementById('authCount').textContent = accs.length;
+        document.getElementById('draftCount').textContent = drafts.length;
+        document.getElementById('summaryBadge').textContent =
+          accs.length + ' Đã OAuth · ' + drafts.length + ' Nháp';
+
+        const authEl = document.getElementById('authList');
+        authEl.innerHTML = accs.length === 0
+          ? '<div class="item" style="color:#64748b;">Chưa có tài khoản nào.</div>'
+          : accs.map(a => {
+              const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
+              return '<div class="item"><span>' + safeEmail + (a.tier ? ' <b>(' + a.tier + ')</b>' : '') + '</span><span style="display:inline-flex;align-items:center;gap:6px;"><span class="tag-oauth">[✓ Đã OAuth]</span><button class="btn-danger" style="padding:3px 8px;font-size:11.5px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá triệt để trên mọi kho">🗑️</button></span></div>';
+            }).join('');
+
+        const draftEl = document.getElementById('draftList');
+        draftEl.innerHTML = drafts.length === 0
+          ? '<div class="item" style="color:#64748b;">Kho sạch — không có thẻ nháp [Cần OAuth].</div>'
+          : drafts.map(d => {
+              const safeEmail = (d.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
+              return '<div class="item"><span>' + safeEmail + '</span><span style="display:inline-flex;align-items:center;gap:6px;"><button class="btn-secondary" style="padding:5px 10px;font-size:12px;color:#fbbf24;border-color:rgba(245,158,11,0.45);" onclick="startOAuth(true, \'' + safeEmail + '\')">🔑 Bấm OAuth</button><button class="btn-danger" style="padding:5px 8px;font-size:12px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá thẻ nháp">🗑️</button></span></div>';
+            }).join('');
+
+        document.getElementById('btnCleanup').disabled = drafts.length === 0;
+
+        const pBox = document.getElementById('pendingBox');
+        if (data.pending_session && data.pending_session.auth_url) {
+          pBox.classList.add('active');
+          document.getElementById('authUrlDisplay').value = data.pending_session.auth_url;
+        } else {
+          pBox.classList.remove('active');
+        }
+
+        if (data.last_authorized && data.last_authorized.email && data.last_authorized.email !== lastAuthEmail) {
+          if (lastAuthEmail !== "__init__") {
+            showToast('✅ Đã ủy quyền và lưu thành công tài khoản: ' + data.last_authorized.email + '! Hãy bấm "Làm mới danh sách" trong AGY Auto Switcher.', false);
+          }
+          lastAuthEmail = data.last_authorized.email;
+        } else if (lastAuthEmail === "") {
+          lastAuthEmail = "__init__";
+        }
+
+        if (data.last_error) {
+          showToast('❌ ' + data.last_error, true);
+        }
+        updateIdleGateUI(data.idle_gate);
+      } catch (e) {}
+    }
+
+    async function startOAuth(openBrowser, loginHint) {
+      const proxy = document.getElementById('proxyInput').value.trim();
+      const res = await fetch('/api/oauth/start', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ proxy_url: proxy, open_browser: openBrowser, login_hint: loginHint || '' })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('❌ ' + (data.error || 'Không thể khởi tạo phiên OAuth'), true);
+        return;
+      }
+      document.getElementById('authUrlDisplay').value = data.auth_url;
+      document.getElementById('pendingBox').classList.add('active');
+      if (!openBrowser && navigator.clipboard) {
+        await navigator.clipboard.writeText(data.auth_url);
+        showToast('📋 Đã copy Link OAuth vào Clipboard! Hãy dán vào Tab Ẩn Danh hoặc trình duyệt bất kỳ để đăng nhập.', false);
+      } else {
+        showToast('🚀 Đã bật trình duyệt! Hãy hoàn tất đăng nhập Google trên trình duyệt.', false);
+      }
+    }
+
+    async function submitManualCallback() {
+      const cb = document.getElementById('manualCallbackInput').value.trim();
+      const proxy = document.getElementById('proxyInput').value.trim();
+      const res = await fetch('/api/oauth/manual-callback', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ callback_url: cb, proxy_url: proxy })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('❌ ' + (data.error || 'Xác thực callback thất bại'), true);
+        return;
+      }
+      document.getElementById('manualCallbackInput').value = '';
+      showToast('✅ Đã thêm thành công: ' + data.account.email + '! Hãy bấm "Làm mới danh sách" trong AGY Auto Switcher.', false);
+      refreshStatus();
+    }
+
+    async function importTokens() {
+      const raw = document.getElementById('batchInput').value.trim();
+      const proxy = document.getElementById('proxyInput').value.trim();
+      if (!raw) {
+        showToast('⚠️ Vui lòng dán ít nhất 1 refresh_token hoặc JSON trước.', true);
+        return;
+      }
+      const btn = document.getElementById('btnImport');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/import/tokens', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ raw_input: raw, proxy_url: proxy })
+        });
+        const data = await res.json();
+        const okCount = (data.imported || []).length;
+        const failCount = (data.failed || []).length;
+        if (okCount > 0) document.getElementById('batchInput').value = '';
+        let msg = '📥 Hoàn tất nạp: ' + okCount + ' thành công, ' + failCount + ' thất bại.';
+        if (failCount > 0 && data.failed[0]) msg += ' Chi tiết lỗi đầu: ' + data.failed[0].reason;
+        showToast(msg, okCount === 0);
+        refreshStatus();
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function deleteAccount(email) {
+      if (!email || !confirm('Xoá triệt để tài khoản ' + email + ' khỏi cả kho chính, kho release và discovered_accounts?')) {
+        return;
+      }
+      const res = await fetch('/api/accounts/delete', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ email })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('❌ ' + (data.error || 'Không thể xoá tài khoản'), true);
+        return;
+      }
+      showToast('🗑️ Đã xoá triệt để ' + data.email + ' (' + data.removed_account_files + ' kho + ' + data.removed_discovered_files + ' cache)! Hãy bấm "Làm mới danh sách" trong AGY Auto Switcher.', false);
+      refreshStatus();
+    }
+
+    async function cleanupDrafts() {
+      const res = await fetch('/api/store/cleanup-drafts', { method: 'POST', body: '{}' });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('❌ ' + (data.error || 'Không thể dọn thẻ nháp'), true);
+        return;
+      }
+      showToast('🧹 Đã dọn sạch ' + data.removed_count + ' tệp thẻ nháp [Cần OAuth]! Hãy bấm "Làm mới danh sách" trên AGY Auto Switcher.', false);
+      refreshStatus();
+    }
+
+    async function syncAllStores() {
+      const res = await fetch('/api/store/sync-all', { method: 'POST', body: '{}' });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('❌ ' + (data.error || 'Đồng bộ thất bại'), true);
+        return;
+      }
+      showToast('🔄 Đã đồng bộ chéo ' + data.copied_count + ' tệp tài khoản giữa tất cả các kho lưu trữ!', false);
+      refreshStatus();
+    }
+
+    refreshStatus();
+    setInterval(refreshStatus, 1800);
+  </script>
+</body>
+</html>

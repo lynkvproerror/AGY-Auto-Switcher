@@ -1,0 +1,22 @@
+# Compiled binaries & installers
+*.exe
+*.exe~
+*.msi
+*.dll
+*.syso
+
+# Personal OAuth stores, caches, and runtime data (NEVER commit!)
+accounts_store/
+release_pkg/
+sandbox_runtime/
+logs/
+*.log
+switch_timeline/
+
+# OS / Python / IDE junk
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.env
+.env.*

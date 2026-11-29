@@ -1,0 +1,588 @@
+package vault
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var reFileUnsafe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
+
+// AccountInput represents a newly authorized or refreshed Google Antigravity account.
+type AccountInput struct {
+	Email        string
+	AccessToken  string
+	RefreshToken string
+	IDToken      string
+	ExpiresIn    int64
+	Expiry       time.Time
+	Tier         string
+	ProjectID    string
+}
+
+// StoredSummary represents an authenticated account present in the store.
+type StoredSummary struct {
+	Email     string   `json:"email"`
+	Tier      string   `json:"tier,omitempty"`
+	Status    string   `json:"status"`
+	SavedAt   float64  `json:"saved_at"`
+	StoreDirs []string `json:"store_dirs"`
+}
+
+// DraftSummary represents an unauthenticated [Cần OAuth] placeholder in discovered_accounts/.
+type DraftSummary struct {
+	Email     string   `json:"email"`
+	ScannedAt float64  `json:"scanned_at"`
+	StoreDirs []string `json:"store_dirs"`
+}
+
+// StoreOverview aggregates all target stores, authenticated accounts, and [Cần OAuth] drafts.
+type StoreOverview struct {
+	StoreDirs    []string        `json:"store_dirs"`
+	Accounts     []StoredSummary `json:"accounts"`
+	UnauthDrafts []DraftSummary  `json:"unauth_drafts"`
+}
+
+// CleanupResult summarizes removed [Cần OAuth] draft files.
+type CleanupResult struct {
+	RemovedCount int      `json:"removed_count"`
+	RemovedFiles []string `json:"removed_files"`
+}
+
+type nestedTokenJSON struct {
+	AccessToken  string `json:"access_token"`
+	TokenType    string `json:"token_type"`
+	RefreshToken string `json:"refresh_token"`
+	Expiry       string `json:"expiry"`
+	ExpiresIn    int64  `json:"expires_in,omitempty"`
+}
+
+type tokenDataJSON struct {
+	Token        *nestedTokenJSON `json:"token"`
+	IDToken      string           `json:"id_token,omitempty"`
+	AuthMethod   string           `json:"auth_method"`
+	IDTokenEmail string           `json:"id_token_email"`
+}
+
+type storedEnvelopeJSON struct {
+	Email     string         `json:"email"`
+	Tier      string         `json:"tier,omitempty"`
+	ProjectID string         `json:"project_id,omitempty"`
+	Status    string         `json:"status"`
+	SavedAt   float64        `json:"saved_at"`
+	TokenData *tokenDataJSON `json:"token_data"`
+}
+
+type discoveredEnvelopeJSON struct {
+	Email     string  `json:"email"`
+	ScannedAt float64 `json:"scanned_at"`
+	Added     bool    `json:"added,omitempty"`
+}
+
+// MultiStore synchronizes AS Auto Switcher account files across one or more store directories.
+type MultiStore struct {
+	mu        sync.Mutex
+	storeDirs []string
+}
+
+// DiscoverProductionStores detects all production AS Auto Switcher Antigravity store directories,
+// matching internal/core/storage.ResolveRootStoreDir (AS_DATA_DIR, repo-root accounts_store when go.mod exists,
+// portable release_pkg/accounts_store, and MSI install root).
+func DiscoverProductionStores(repoRoot string) []string {
+	var dirs []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return
+		}
+		key := strings.ToLower(abs)
+		if !seen[key] {
+			seen[key] = true
+			dirs = append(dirs, abs)
+		}
+	}
+
+	// 0. Explicit AS_DATA_DIR override if configured in environment
+	if envData := strings.TrimSpace(os.Getenv("AS_DATA_DIR")); envData != "" {
+		add(filepath.Join(envData, "accounts_store", "antigravity"))
+	}
+
+	// 1. Repo-root store (selected by AS_Auto_Switcher's findRepoAccountsStore when go.mod or accounts_store exists at repoRoot)
+	hasGoMod := false
+	if st, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err == nil && !st.IsDir() {
+		hasGoMod = true
+	}
+	hasRootStore := false
+	if st, err := os.Stat(filepath.Join(repoRoot, "accounts_store")); err == nil && st.IsDir() {
+		hasRootStore = true
+	}
+	if hasGoMod || hasRootStore {
+		add(filepath.Join(repoRoot, "accounts_store", "antigravity"))
+	}
+
+	// 2. Portable release_pkg store
+	add(filepath.Join(repoRoot, "release_pkg", "accounts_store", "antigravity"))
+
+	// 3. Installed MSI store under %LOCALAPPDATA%\Programs\AS_Auto_Switcher (if installed)
+	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+		msiRoot := filepath.Join(localApp, "Programs", "AS_Auto_Switcher")
+		if st, err := os.Stat(msiRoot); err == nil && st.IsDir() {
+			add(filepath.Join(msiRoot, "accounts_store", "antigravity"))
+		}
+	}
+
+	return dirs
+}
+
+// DiscoverDefaultStores detects active AS Auto Switcher Antigravity store directories (including sandbox if present).
+func DiscoverDefaultStores(repoRoot string) []string {
+	dirs := DiscoverProductionStores(repoRoot)
+	seen := map[string]bool{}
+	for _, d := range dirs {
+		seen[strings.ToLower(d)] = true
+	}
+	sbDir, err := filepath.Abs(filepath.Join(repoRoot, "sandbox_runtime", "antigravity_store"))
+	if err == nil {
+		if st, statErr := os.Stat(filepath.Join(repoRoot, "sandbox_runtime")); statErr == nil && st.IsDir() {
+			if !seen[strings.ToLower(sbDir)] {
+				dirs = append(dirs, sbDir)
+			}
+		}
+	}
+	return dirs
+}
+
+// NewMultiStore creates a MultiStore targeting the specified store directories.
+func NewMultiStore(storeDirs []string) *MultiStore {
+	cleaned := make([]string, 0, len(storeDirs))
+	seen := map[string]bool{}
+	for _, d := range storeDirs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			abs = filepath.Clean(d)
+		}
+		key := strings.ToLower(abs)
+		if !seen[key] {
+			seen[key] = true
+			cleaned = append(cleaned, abs)
+		}
+	}
+	return &MultiStore{storeDirs: cleaned}
+}
+
+// StoreDirs returns the configured target store directories.
+func (m *MultiStore) StoreDirs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.storeDirs))
+	copy(out, m.storeDirs)
+	return out
+}
+
+// HasAuthenticatedAccount returns true if any configured store holds a valid refresh_token for email.
+func (m *MultiStore) HasAuthenticatedAccount(email string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	target := strings.ToLower(strings.TrimSpace(email))
+	if target == "" {
+		return false
+	}
+	fname, err := sanitizeEmailFilename(target)
+	if err != nil {
+		return false
+	}
+	for _, dir := range m.storeDirs {
+		if raw, readErr := os.ReadFile(filepath.Join(dir, fname)); readErr == nil {
+			em, _, _, _, hasRefresh := extractRefreshTokenFromRaw(raw)
+			if hasRefresh && (em == "" || em == target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sanitizeEmailFilename(email string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" || !strings.Contains(norm, "@") {
+		return "", errors.New("địa chỉ email không hợp lệ")
+	}
+	safe := reFileUnsafe.ReplaceAllString(norm, "_")
+	safe = strings.Trim(safe, ". ")
+	if safe == "" {
+		return "", errors.New("tên tệp tài khoản rỗng sau chuẩn hóa")
+	}
+	return safe + ".json", nil
+}
+
+func writeJSONAtomic(path string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// SaveAuthenticatedAccount writes a ready-to-use [✓ Đã OAuth] account envelope across all target stores.
+func (m *MultiStore) SaveAuthenticatedAccount(in AccountInput) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	email := strings.ToLower(strings.TrimSpace(in.Email))
+	if email == "" {
+		return errors.New("thiếu địa chỉ email tài khoản")
+	}
+	if strings.TrimSpace(in.RefreshToken) == "" {
+		return errors.New("thiếu refresh_token cho tài khoản")
+	}
+
+	fname, err := sanitizeEmailFilename(email)
+	if err != nil {
+		return err
+	}
+
+	exp := in.Expiry
+	if exp.IsZero() {
+		secs := in.ExpiresIn
+		if secs <= 0 {
+			secs = 3599
+		}
+		exp = time.Now().Add(time.Duration(secs) * time.Second)
+	}
+	nowUnix := float64(time.Now().UnixNano()) / 1e9
+
+	env := storedEnvelopeJSON{
+		Email:     email,
+		Tier:      strings.TrimSpace(in.Tier),
+		ProjectID: strings.TrimSpace(in.ProjectID),
+		Status:    "on",
+		SavedAt:   nowUnix,
+		TokenData: &tokenDataJSON{
+			Token: &nestedTokenJSON{
+				AccessToken:  strings.TrimSpace(in.AccessToken),
+				TokenType:    "Bearer",
+				RefreshToken: strings.TrimSpace(in.RefreshToken),
+				Expiry:       exp.Format(time.RFC3339Nano),
+				ExpiresIn:    in.ExpiresIn,
+			},
+			// Omit raw JWT IDToken so Windows Credential Manager blob stays ~550 bytes (well under 2560-byte Win32 CredWriteW limit)
+			AuthMethod:   "consumer",
+			IDTokenEmail: email,
+		},
+	}
+
+	disc := discoveredEnvelopeJSON{
+		Email:     email,
+		ScannedAt: nowUnix,
+		Added:     true,
+	}
+
+	for _, dir := range m.storeDirs {
+		// Preserve existing Tier/ProjectID if re-authenticating an existing card
+		accPath := filepath.Join(dir, fname)
+		if prevBytes, readErr := os.ReadFile(accPath); readErr == nil {
+			var prev storedEnvelopeJSON
+			if json.Unmarshal(prevBytes, &prev) == nil {
+				if env.Tier == "" && prev.Tier != "" {
+					env.Tier = prev.Tier
+				}
+				if env.ProjectID == "" && prev.ProjectID != "" {
+					env.ProjectID = prev.ProjectID
+				}
+			}
+		}
+		if err := writeJSONAtomic(accPath, env); err != nil {
+			return fmt.Errorf("lỗi ghi tệp tài khoản %s: %w", accPath, err)
+		}
+		discPath := filepath.Join(dir, "discovered_accounts", fname)
+		if err := writeJSONAtomic(discPath, disc); err != nil {
+			return fmt.Errorf("lỗi cập nhật discovered_accounts %s: %w", discPath, err)
+		}
+	}
+	return nil
+}
+
+func extractRefreshTokenFromRaw(raw []byte) (email string, tier string, status string, savedAt float64, hasRefresh bool) {
+	var generic map[string]any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		return "", "", "", 0, false
+	}
+	email, _ = generic["email"].(string)
+	tier, _ = generic["tier"].(string)
+	status, _ = generic["status"].(string)
+	savedAt, _ = generic["saved_at"].(float64)
+
+	td, _ := generic["token_data"].(map[string]any)
+	if td != nil {
+		if rt, ok := td["refresh_token"].(string); ok && strings.TrimSpace(rt) != "" {
+			hasRefresh = true
+		}
+		if tk, ok := td["token"].(map[string]any); ok && tk != nil {
+			if rt, ok2 := tk["refresh_token"].(string); ok2 && strings.TrimSpace(rt) != "" {
+				hasRefresh = true
+			}
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(email)), tier, status, savedAt, hasRefresh
+}
+
+// Inspect scans all configured store directories and classifies authenticated accounts vs [Cần OAuth] drafts.
+func (m *MultiStore) Inspect() (StoreOverview, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	accMap := map[string]*StoredSummary{}
+	draftMap := map[string]*DraftSummary{}
+
+	for _, dir := range m.storeDirs {
+		entries, err := os.ReadDir(dir)
+		if err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+					continue
+				}
+				raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
+				if readErr != nil {
+					continue
+				}
+				email, tier, status, savedAt, hasRefresh := extractRefreshTokenFromRaw(raw)
+				if email != "" && hasRefresh {
+					cur, ok := accMap[email]
+					if !ok {
+						cur = &StoredSummary{Email: email, Tier: tier, Status: status, SavedAt: savedAt}
+						accMap[email] = cur
+					}
+					if cur.Tier == "" && tier != "" {
+						cur.Tier = tier
+					}
+					if savedAt > cur.SavedAt {
+						cur.SavedAt = savedAt
+					}
+					cur.StoreDirs = append(cur.StoreDirs, dir)
+				}
+			}
+		}
+
+		discDir := filepath.Join(dir, "discovered_accounts")
+		discEntries, err := os.ReadDir(discDir)
+		if err == nil {
+			for _, ent := range discEntries {
+				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+					continue
+				}
+				raw, readErr := os.ReadFile(filepath.Join(discDir, ent.Name()))
+				if readErr != nil {
+					continue
+				}
+				var d discoveredEnvelopeJSON
+				if json.Unmarshal(raw, &d) != nil {
+					continue
+				}
+				em := strings.ToLower(strings.TrimSpace(d.Email))
+				if em == "" {
+					em = strings.TrimSuffix(ent.Name(), ".json")
+				}
+				if _, isAuth := accMap[em]; isAuth {
+					continue
+				}
+				dr, ok := draftMap[em]
+				if !ok {
+					dr = &DraftSummary{Email: em, ScannedAt: d.ScannedAt}
+					draftMap[em] = dr
+				}
+				dr.StoreDirs = append(dr.StoreDirs, dir)
+			}
+		}
+	}
+
+	out := StoreOverview{
+		StoreDirs:    append([]string(nil), m.storeDirs...),
+		Accounts:     make([]StoredSummary, 0, len(accMap)),
+		UnauthDrafts: make([]DraftSummary, 0, len(draftMap)),
+	}
+	for _, a := range accMap {
+		out.Accounts = append(out.Accounts, *a)
+	}
+	for _, d := range draftMap {
+		out.UnauthDrafts = append(out.UnauthDrafts, *d)
+	}
+	sort.Slice(out.Accounts, func(i, j int) bool { return out.Accounts[i].Email < out.Accounts[j].Email })
+	sort.Slice(out.UnauthDrafts, func(i, j int) bool { return out.UnauthDrafts[i].Email < out.UnauthDrafts[j].Email })
+	return out, nil
+}
+
+// CleanupUnauthDrafts deletes all unauthenticated [Cần OAuth] discovered files while keeping authenticated accounts intact.
+func (m *MultiStore) CleanupUnauthDrafts() (CleanupResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	authEmails := map[string]bool{}
+	for _, dir := range m.storeDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				continue
+			}
+			raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
+			if readErr != nil {
+				continue
+			}
+			email, _, _, _, hasRefresh := extractRefreshTokenFromRaw(raw)
+			if email != "" && hasRefresh {
+				authEmails[email] = true
+			}
+		}
+	}
+
+	var res CleanupResult
+	for _, dir := range m.storeDirs {
+		// Remove root JSON files without a valid refresh_token (if any broken/placeholder envelopes exist)
+		if rootEntries, err := os.ReadDir(dir); err == nil {
+			for _, ent := range rootEntries {
+				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+					continue
+				}
+				full := filepath.Join(dir, ent.Name())
+				raw, readErr := os.ReadFile(full)
+				if readErr != nil {
+					continue
+				}
+				email, _, _, _, hasRefresh := extractRefreshTokenFromRaw(raw)
+				if !hasRefresh && !authEmails[email] {
+					if os.Remove(full) == nil {
+						res.RemovedCount++
+						res.RemovedFiles = append(res.RemovedFiles, full)
+					}
+				}
+			}
+		}
+
+		// Remove discovered_accounts/*.json that do not correspond to an authenticated account
+		discDir := filepath.Join(dir, "discovered_accounts")
+		discEntries, err := os.ReadDir(discDir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range discEntries {
+			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				continue
+			}
+			full := filepath.Join(discDir, ent.Name())
+			raw, readErr := os.ReadFile(full)
+			em := strings.ToLower(strings.TrimSuffix(ent.Name(), ".json"))
+			if readErr == nil {
+				var d discoveredEnvelopeJSON
+				if json.Unmarshal(raw, &d) == nil && strings.TrimSpace(d.Email) != "" {
+					em = strings.ToLower(strings.TrimSpace(d.Email))
+				}
+			}
+			if !authEmails[em] {
+				if os.Remove(full) == nil {
+					res.RemovedCount++
+					res.RemovedFiles = append(res.RemovedFiles, full)
+				}
+			}
+		}
+	}
+	return res, nil
+}
+
+// SyncExistingAccountsAcrossStores copies any authenticated <email>.json present in one store to all other configured stores.
+func (m *MultiStore) SyncExistingAccountsAcrossStores() (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	type bestRecord struct {
+		fname   string
+		raw     []byte
+		email   string
+		savedAt float64
+	}
+	bestByEmail := map[string]bestRecord{}
+
+	for _, dir := range m.storeDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				continue
+			}
+			raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
+			if readErr != nil {
+				continue
+			}
+			email, _, _, savedAt, hasRefresh := extractRefreshTokenFromRaw(raw)
+			if email != "" && hasRefresh {
+				prev, exists := bestByEmail[email]
+				if !exists || savedAt >= prev.savedAt {
+					bestByEmail[email] = bestRecord{
+						fname:   ent.Name(),
+						raw:     raw,
+						email:   email,
+						savedAt: savedAt,
+					}
+				}
+			}
+		}
+	}
+
+	copied := 0
+	nowUnix := float64(time.Now().UnixNano()) / 1e9
+	for _, rec := range bestByEmail {
+		for _, dir := range m.storeDirs {
+			dst := filepath.Join(dir, rec.fname)
+			needWrite := true
+			if existing, err := os.ReadFile(dst); err == nil {
+				_, _, _, _, hasRefresh := extractRefreshTokenFromRaw(existing)
+				if hasRefresh {
+					needWrite = false
+				}
+			}
+			if needWrite {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					return copied, err
+				}
+				if err := os.WriteFile(dst, rec.raw, 0o600); err != nil {
+					return copied, err
+				}
+				_ = writeJSONAtomic(filepath.Join(dir, "discovered_accounts", rec.fname), discoveredEnvelopeJSON{
+					Email:     rec.email,
+					ScannedAt: nowUnix,
+					Added:     true,
+				})
+				copied++
+			}
+		}
+	}
+
+	return copied, nil
+}

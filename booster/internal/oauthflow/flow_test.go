@@ -1,0 +1,193 @@
+package oauthflow_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"as-oauth-booster/internal/oauthflow"
+)
+
+func newMockGoogleServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		grant := r.FormValue("grant_type")
+		switch grant {
+		case "authorization_code":
+			code := r.FormValue("code")
+			if code == "code_no_refresh" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "ya29.no_refresh",
+					"expires_in":   3599,
+					"token_type":   "Bearer",
+				})
+				return
+			}
+			if code != "valid_auth_code" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "ya29.browser_oauth_access",
+				"refresh_token": "1//0g_browser_oauth_refresh",
+				"id_token":      "eyJ_browser_id_token",
+				"expires_in":    3599,
+				"token_type":    "Bearer",
+			})
+		case "refresh_token":
+			rt := r.FormValue("refresh_token")
+			if strings.HasPrefix(rt, "1//valid_") {
+				suffix := strings.TrimPrefix(rt, "1//valid_")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "ya29.refreshed_" + suffix,
+					"expires_in":   3599,
+					"token_type":   "Bearer",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+		default:
+			http.Error(w, "unsupported grant_type", http.StatusBadRequest)
+		}
+	})
+
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		switch auth {
+		case "Bearer ya29.browser_oauth_access":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"email": "browser.user@gmail.com",
+				"name":  "Browser User",
+			})
+		case "Bearer ya29.refreshed_acc1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "acc1@gmail.com"})
+		case "Bearer ya29.refreshed_acc2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "acc2@gmail.com"})
+		default:
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
+	})
+
+	return httptest.NewServer(mux)
+}
+
+func TestBrowserCallbackAndStateValidation(t *testing.T) {
+	mockSrv := newMockGoogleServer(t)
+	defer mockSrv.Close()
+
+	var captured *oauthflow.AuthorizedAccount
+	doneCh := make(chan struct{}, 1)
+
+	mgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "mock-client-id.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-mock_secret_28_chars_12345678",
+		AuthURL:      mockSrv.URL + "/auth",
+		TokenURL:     mockSrv.URL + "/token",
+		UserInfoURL:  mockSrv.URL + "/userinfo",
+		OnAuthorized: func(acc oauthflow.AuthorizedAccount) error {
+			captured = &acc
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+	})
+	defer mgr.CancelPending()
+
+	session, err := mgr.StartBrowserSession("")
+	if err != nil {
+		t.Fatalf("StartBrowserSession: %v", err)
+	}
+	parsedAuth, err := url.Parse(session.AuthURL)
+	if err != nil {
+		t.Fatalf("parse AuthURL: %v", err)
+	}
+	q := parsedAuth.Query()
+	if q.Get("access_type") != "offline" || q.Get("prompt") != "consent" {
+		t.Fatalf("missing offline/consent params: %v", session.AuthURL)
+	}
+	if !strings.Contains(q.Get("scope"), "aicode") || !strings.Contains(q.Get("scope"), "cloud-platform") {
+		t.Fatalf("missing required Antigravity scopes: %s", q.Get("scope"))
+	}
+
+	// AC-2: Wrong state must be rejected
+	_, err = mgr.CompleteManualCallback(session.RedirectURI+"?code=valid_auth_code&state=wrong_state", "")
+	if err == nil {
+		t.Fatal("expected error for mismatched CSRF state")
+	}
+
+	// AC-2: Missing refresh_token must give actionable Vietnamese guidance
+	session2, err := mgr.StartBrowserSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.CompleteManualCallback(session2.RedirectURI+"?code=code_no_refresh&state="+session2.State, "")
+	if err == nil || !strings.Contains(err.Error(), "myaccount.google.com/permissions") {
+		t.Fatalf("expected permissions guidance when refresh_token missing, got: %v", err)
+	}
+
+	// AC-1: Live HTTP callback to local listener succeeds and triggers OnAuthorized
+	session3, err := mgr.StartBrowserSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(session3.RedirectURI + "?code=valid_auth_code&state=" + session3.State)
+	if err != nil {
+		t.Fatalf("GET callback listener: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from callback listener, got %d", resp.StatusCode)
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnAuthorized callback")
+	}
+	if captured == nil || captured.Email != "browser.user@gmail.com" || captured.RefreshToken != "1//0g_browser_oauth_refresh" {
+		t.Fatalf("unexpected captured account: %+v", captured)
+	}
+}
+
+func TestBatchImportPlainAndCockpitJSON(t *testing.T) {
+	mockSrv := newMockGoogleServer(t)
+	defer mockSrv.Close()
+
+	mgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "mock-client-id.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-mock_secret_28_chars_12345678",
+		TokenURL:     mockSrv.URL + "/token",
+		UserInfoURL:  mockSrv.URL + "/userinfo",
+	})
+
+	// Mix plain refresh_token lines, Cockpit-style JSON snippet, and an invalid token (AC-3)
+	rawInput := `
+1//valid_acc1
+{"email": "ignored@old.com", "token": {"refresh_token": "1//valid_acc2"}}
+1//invalid_revoked_token
+`
+	report := mgr.BatchImportTokens(context.Background(), rawInput, "")
+	if len(report.Imported) != 2 {
+		t.Fatalf("expected 2 imported accounts, got %d (%+v, failed=%+v)", len(report.Imported), report.Imported, report.Failed)
+	}
+	if len(report.Failed) != 1 {
+		t.Fatalf("expected 1 failed token, got %d (%+v)", len(report.Failed), report.Failed)
+	}
+	if report.Imported[0].Email != "acc1@gmail.com" || report.Imported[1].Email != "acc2@gmail.com" {
+		t.Fatalf("unexpected imported emails: %+v", report.Imported)
+	}
+}

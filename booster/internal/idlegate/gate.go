@@ -1,0 +1,241 @@
+package idlegate
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// TransitionEvent logs mutex hold/release transitions for observability.
+type TransitionEvent struct {
+	Timestamp time.Time `json:"timestamp"`
+	Action    string    `json:"action"`
+	Reason    string    `json:"reason"`
+}
+
+// GateConfig controls Safe Idle-Gate Switch timing and naming.
+type GateConfig struct {
+	MutexName       string
+	PollInterval    time.Duration
+	ReleaseDebounce time.Duration
+	Enabled         bool
+}
+
+// GateStatus summarizes live Safe Idle-Gate Switch state for /api/status and dashboard UI.
+type GateStatus struct {
+	Enabled         bool              `json:"enabled"`
+	Busy            bool              `json:"busy"`
+	GateLocked      bool              `json:"gate_locked"`
+	Reason          string            `json:"reason"`
+	ActiveRanPIDs   []uint32          `json:"active_ran_pids"`
+	ActiveRanCount  int               `json:"active_ran_count"`
+	ActiveTurnCount int               `json:"active_turn_count"`
+	MutexName       string            `json:"mutex_name"`
+	MutexError      string            `json:"mutex_error,omitempty"`
+	DeferredEvents  []TransitionEvent `json:"deferred_events"`
+}
+
+// Gate coordinates with AS_Auto_Switcher_Pro via Windows named mutex so active RAN/turns finish before switch.
+type Gate struct {
+	detector *Detector
+	cfg      GateConfig
+	holder   *MutexHolder
+
+	mu           sync.RWMutex
+	enabled      bool
+	lastState    State
+	locked       bool
+	mutexErr     string
+	idleSince    time.Time
+	events       []TransitionEvent
+}
+
+// NewGate constructs an Idle Gate bound to detector and initializes the named mutex handle.
+func NewGate(detector *Detector, cfg GateConfig) (*Gate, error) {
+	if detector == nil {
+		detector = NewDetector()
+	}
+	if cfg.MutexName == "" {
+		cfg.MutexName = DefaultSwitchMutexName()
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 500 * time.Millisecond
+	}
+	if cfg.ReleaseDebounce < 0 {
+		cfg.ReleaseDebounce = 0
+	}
+
+	holder, err := NewMutexHolder(cfg.MutexName)
+	var mutexErr string
+	if err != nil {
+		mutexErr = err.Error()
+	}
+
+	return &Gate{
+		detector: detector,
+		cfg:      cfg,
+		holder:   holder,
+		enabled:  cfg.Enabled,
+		mutexErr: mutexErr,
+		lastState: State{
+			Reason: "Đang khởi tạo Idle Gate...",
+		},
+	}, nil
+}
+
+// SetEnabled enables or disables safe-gate protection and immediately evaluates state transition.
+func (g *Gate) SetEnabled(enabled bool) {
+	g.mu.Lock()
+	g.enabled = enabled
+	g.mu.Unlock()
+	g.EvaluateOnce()
+}
+
+// Status returns a snapshot of the Safe Idle-Gate state.
+func (g *Gate) Status() GateStatus {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	eventsCopy := make([]TransitionEvent, len(g.events))
+	copy(eventsCopy, g.events)
+	pidsCopy := make([]uint32, len(g.lastState.ActiveRanPIDs))
+	copy(pidsCopy, g.lastState.ActiveRanPIDs)
+
+	reason := g.lastState.Reason
+	if !g.enabled {
+		reason = "Đã tắt bảo vệ Idle Gate (switch tự do)"
+	}
+
+	return GateStatus{
+		Enabled:         g.enabled,
+		Busy:            g.lastState.Busy,
+		GateLocked:      g.locked,
+		Reason:          reason,
+		ActiveRanPIDs:   pidsCopy,
+		ActiveRanCount:  g.lastState.ActiveRanCount,
+		ActiveTurnCount: g.lastState.ActiveTurnCount,
+		MutexName:       g.cfg.MutexName,
+		MutexError:      g.mutexErr,
+		DeferredEvents:  eventsCopy,
+	}
+}
+
+// Run polls detector until ctx is cancelled, always releasing the mutex on shutdown.
+func (g *Gate) Run(ctx context.Context) {
+	defer g.Close()
+	g.EvaluateOnce()
+
+	ticker := time.NewTicker(g.cfg.PollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			g.EvaluateOnce()
+		}
+	}
+}
+
+// EvaluateOnce probes Antigravity activity once and acquires/releases the caller-boundary mutex.
+func (g *Gate) EvaluateOnce() {
+	st := g.detector.Probe()
+
+	g.mu.Lock()
+	enabled := g.enabled
+	currentlyLocked := g.locked
+	idleSince := g.idleSince
+	g.lastState = st
+	g.mu.Unlock()
+
+	if !enabled {
+		if currentlyLocked {
+			g.releaseLock("Đã tắt Safe Idle-Gate — mở khóa switch")
+		}
+		return
+	}
+
+	if st.Busy {
+		g.mu.Lock()
+		g.idleSince = time.Time{}
+		g.mu.Unlock()
+
+		if !currentlyLocked {
+			g.acquireLock(st.Reason)
+		}
+		return
+	}
+
+	// Currently IDLE: reset/advance debounce timer before releasing mutex so brief between-step gaps stay safe.
+	now := time.Now()
+	g.mu.Lock()
+	if idleSince.IsZero() {
+		idleSince = now
+		g.idleSince = now
+	}
+	elapsed := now.Sub(idleSince)
+	g.mu.Unlock()
+
+	if currentlyLocked && elapsed >= g.cfg.ReleaseDebounce {
+		g.releaseLock("Antigravity đã IDLE — cho phép đổi tài khoản an toàn")
+	}
+}
+
+func (g *Gate) acquireLock(reason string) {
+	if g.holder == nil {
+		return
+	}
+	acquired, err := g.holder.LockNowait()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err != nil {
+		g.mutexErr = err.Error()
+		return
+	}
+	g.mutexErr = ""
+	if acquired {
+		g.locked = true
+		g.appendEventLocked("HOLD_MUTEX", fmt.Sprintf("Chặn switch vì: %s", reason))
+	}
+}
+
+func (g *Gate) releaseLock(reason string) {
+	if g.holder == nil {
+		return
+	}
+	err := g.holder.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err != nil {
+		g.mutexErr = err.Error()
+		return
+	}
+	g.mutexErr = ""
+	g.locked = false
+	g.appendEventLocked("RELEASE_MUTEX", reason)
+}
+
+func (g *Gate) appendEventLocked(action, reason string) {
+	ev := TransitionEvent{
+		Timestamp: time.Now(),
+		Action:    action,
+		Reason:    reason,
+	}
+	g.events = append(g.events, ev)
+	if len(g.events) > 20 {
+		g.events = append([]TransitionEvent(nil), g.events[len(g.events)-20:]...)
+	}
+}
+
+// Close releases any held lock and shuts down the OS-thread mutex holder.
+func (g *Gate) Close() {
+	if g.holder == nil {
+		return
+	}
+	_ = g.holder.Close()
+	g.mu.Lock()
+	g.locked = false
+	g.mu.Unlock()
+}

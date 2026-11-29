@@ -1,0 +1,204 @@
+package idlegate
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestDetector_IdentifiesActiveRanAndIgnoresSidecarHelpers(t *testing.T) {
+	now := time.Date(2026, 11, 29, 18, 30, 0, 0, time.UTC)
+
+	t.Run("ignores permanent conhost, sidecar_sdk, and multi-hop MCP server helpers", func(t *testing.T) {
+		procs := []ProcessInfo{
+			{PID: 15928, PPID: 10020, ExeName: "Antigravity.exe"},
+			{PID: 36184, PPID: 15928, ExeName: "language_server.exe"},
+			{PID: 14984, PPID: 36184, ExeName: "conhost.exe", CommandLine: `\??\C:\WINDOWS\system32\conhost.exe 0x4`},
+			{PID: 40684, PPID: 36184, ExeName: "cmd.exe", CommandLine: `C:\WINDOWS\system32\cmd.exe /c ""agy-node.cmd" --import=file:///.../sidecar_sdk/register_loader.js main.mjs"`},
+			{PID: 40685, PPID: 40684, ExeName: "node.exe", CommandLine: `node.exe main.mjs`},
+			{PID: 46388, PPID: 36184, ExeName: "node.exe", CommandLine: `node.exe C:\Users\...\chrome-devtools-mcp\chrome-devtools-mcp.js`},
+			{PID: 47288, PPID: 36184, ExeName: "python.exe", CommandLine: `C:\Python313\python.exe -m fl_studio_mcp.server`},
+			{PID: 36032, PPID: 36184, ExeName: "node.exe", CommandLine: `node.exe C:\Users\...\gitnexus\dist\cli\index.js mcp`},
+			{PID: 49716, PPID: 36184, ExeName: "windows-mcp.exe", CommandLine: `C:\Users\Developer\.local\bin\windows-mcp.exe serve`},
+			{PID: 48756, PPID: 49716, ExeName: "python.exe", CommandLine: `C:\...\python.exe "C:\...\windows-mcp.exe" serve`},
+			{PID: 9436, PPID: 36184, ExeName: "cmd.exe", CommandLine: `cmd.exe /c "codegraph.cmd serve --mcp"`},
+			{PID: 34576, PPID: 9436, ExeName: "node.exe", CommandLine: `node.exe codegraph.js`},
+		}
+		det := NewDetector(
+			WithProcessScanner(func() ([]ProcessInfo, error) { return procs, nil }),
+			WithTurnQuerier(func(time.Time) (int, error) { return 0, nil }),
+			WithClock(func() time.Time { return now }),
+		)
+		st := det.Probe()
+		if st.Busy {
+			t.Fatalf("expected IDLE when only permanent sidecar/MCP/conhost helpers exist, got BUSY (%s) pids=%v", st.Reason, st.ActiveRanPIDs)
+		}
+		if len(st.ActiveRanPIDs) != 0 {
+			t.Fatalf("expected 0 active RAN PIDs, got %v", st.ActiveRanPIDs)
+		}
+	})
+
+	t.Run("detects transient pwsh and python RAN descendants under language_server", func(t *testing.T) {
+		procs := []ProcessInfo{
+			{PID: 15928, PPID: 10020, ExeName: "Antigravity.exe"},
+			{PID: 21280, PPID: 15928, ExeName: "language_server.exe"},
+			{PID: 41436, PPID: 21280, ExeName: "pwsh.exe", CommandLine: `pwsh.exe -Command "go test ./..."`},
+			{PID: 40880, PPID: 41436, ExeName: "go.exe"},
+		}
+		det := NewDetector(
+			WithProcessScanner(func() ([]ProcessInfo, error) { return procs, nil }),
+			WithTurnQuerier(func(time.Time) (int, error) { return 0, nil }),
+			WithClock(func() time.Time { return now }),
+		)
+		st := det.Probe()
+		if !st.Busy {
+			t.Fatalf("expected BUSY when pwsh/go RAN child exists, got IDLE")
+		}
+		if len(st.ActiveRanPIDs) == 0 {
+			t.Fatalf("expected non-empty ActiveRanPIDs, got empty")
+		}
+	})
+
+	t.Run("detects fresh running DB turn and ignores stale crashed rows", func(t *testing.T) {
+		detFresh := NewDetector(
+			WithProcessScanner(func() ([]ProcessInfo, error) { return nil, nil }),
+			WithTurnQuerier(func(cutoff time.Time) (int, error) { return 1, nil }),
+			WithClock(func() time.Time { return now }),
+		)
+		stFresh := detFresh.Probe()
+		if !stFresh.Busy || stFresh.ActiveTurnCount != 1 {
+			t.Fatalf("expected BUSY with ActiveTurnCount=1, got %+v", stFresh)
+		}
+	})
+}
+
+func TestQueryConversationDB_WinsqliteWAL(t *testing.T) {
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python required to seed test WAL SQLite database")
+	}
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "conversation_summaries.db")
+	nowUTC := time.Now().UTC()
+	freshTS := nowUTC.Add(-20 * time.Second).Format("2006-01-02 15:04:05.000000+00:00")
+	staleTS := nowUTC.Add(-45 * time.Minute).Format("2006-01-02 15:04:05.000000+00:00")
+
+	script := fmt.Sprintf(`
+import sqlite3
+conn = sqlite3.connect(%q)
+conn.execute("PRAGMA journal_mode=WAL;")
+conn.execute("""CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT '',
+    not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+    killed NUMERIC NOT NULL DEFAULT 0,
+    last_modified_time DATETIME NOT NULL
+)""")
+conn.executemany(
+    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+    [
+        ("c-idle", "CASCADE_RUN_STATUS_IDLE", 0, 0, %q),
+        ("c-killed", "CASCADE_RUN_STATUS_RUNNING", 1, 1, %q),
+        ("c-stale", "CASCADE_RUN_STATUS_RUNNING", 1, 0, %q),
+        ("c-fresh", "CASCADE_RUN_STATUS_RUNNING", 1, 0, %q),
+    ],
+)
+conn.commit()
+# Leave WAL active by doing another write without checkpointing if possible
+conn.close()
+`, dbPath, freshTS, freshTS, staleTS, freshTS)
+
+	if out, err := exec.Command("python", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("seed sqlite db: %v\n%s", err, string(out))
+	}
+
+	count, err := QueryActiveRunningTurns(dbPath, nowUTC.Add(-15*time.Minute))
+	if err != nil {
+		t.Fatalf("QueryActiveRunningTurns failed: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 fresh running un-killed conversation, got %d", count)
+	}
+}
+
+func TestGate_HoldsNamedMutexWhileBusyAndReleasesOnIdle(t *testing.T) {
+	mutexName := fmt.Sprintf(`Local\ASBoosterTestIdleGate_%d`, time.Now().UnixNano())
+	busyFlag := false
+	det := NewDetector(
+		WithProcessScanner(func() ([]ProcessInfo, error) {
+			if busyFlag {
+				return []ProcessInfo{
+					{PID: 100, PPID: 1, ExeName: "language_server.exe"},
+					{PID: 101, PPID: 100, ExeName: "pwsh.exe"},
+				}, nil
+			}
+			return nil, nil
+		}),
+		WithTurnQuerier(func(time.Time) (int, error) { return 0, nil }),
+	)
+
+	gate, err := NewGate(det, GateConfig{
+		MutexName:       mutexName,
+		PollInterval:    25 * time.Millisecond,
+		ReleaseDebounce: 40 * time.Millisecond,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewGate failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gate.Run(ctx)
+
+	// Wait initial startup IDLE tick: external caller MUST be able to acquire mutex
+	time.Sleep(50 * time.Millisecond)
+	acquired, rel, err := TryAcquireNamedMutex(mutexName)
+	if err != nil || !acquired {
+		t.Fatalf("expected mutex free while IDLE, got acquired=%v err=%v", acquired, err)
+	}
+	rel()
+
+	// Transition to BUSY -> Gate MUST hold mutex so external TryAcquireNamedMutex sees busy (acquired=false)
+	busyFlag = true
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if gate.Status().GateLocked {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !gate.Status().GateLocked {
+		t.Fatalf("expected GateLocked=true while RAN busy")
+	}
+
+	acquiredWhileBusy, relBusy, err := TryAcquireNamedMutex(mutexName)
+	if err != nil {
+		t.Fatalf("TryAcquireNamedMutex while busy errored: %v", err)
+	}
+	if acquiredWhileBusy {
+		relBusy()
+		t.Fatalf("expected external TryAcquireNamedMutex to be BLOCKED while gate holds RAN mutex")
+	}
+
+	// Transition back to IDLE -> Gate MUST release cleanly after debounce
+	busyFlag = false
+	deadline = time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !gate.Status().GateLocked {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if gate.Status().GateLocked {
+		t.Fatalf("expected GateLocked=false once IDLE debounce elapsed")
+	}
+
+	acquiredAfterIdle, relAfter, err := TryAcquireNamedMutex(mutexName)
+	if err != nil || !acquiredAfterIdle {
+		t.Fatalf("expected mutex free after returning IDLE, got acquired=%v err=%v", acquiredAfterIdle, err)
+	}
+	relAfter()
+}

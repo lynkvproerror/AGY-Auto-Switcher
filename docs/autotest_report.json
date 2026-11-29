@@ -1,0 +1,85 @@
+{
+  "timestamp": "2026-11-29T15:15:24+0700",
+  "passed": 11,
+  "total": 11,
+  "all_passed": true,
+  "results": [
+    {
+      "suite": "1-Integrity",
+      "name": "MSI Package SHA-256 Checksum",
+      "passed": true,
+      "duration_ms": 15.2,
+      "details": "SHA-256 verified (16,515,072 bytes)"
+    },
+    {
+      "suite": "1-Integrity",
+      "name": "AS_Auto_Switcher.exe SHA-256 & PE64 Headers",
+      "passed": true,
+      "duration_ms": 29.9,
+      "details": "PE32+ AMD64 GUI verified, 11 sections, SHA-256 matched"
+    },
+    {
+      "suite": "1-Integrity",
+      "name": "Uninstall.exe PE64 Headers",
+      "passed": true,
+      "duration_ms": 0.5,
+      "details": "Uninstall.exe PE32+ AMD64 verified (2,430,976 bytes)"
+    },
+    {
+      "suite": "2-CLI",
+      "name": "Unmodified AS_Auto_Switcher.exe --version",
+      "passed": true,
+      "duration_ms": 76.3,
+      "details": "Version 1.5.10 (commit 33027b9)"
+    },
+    {
+      "suite": "2-CLI",
+      "name": "Unmodified Uninstall.exe -version & -h",
+      "passed": true,
+      "duration_ms": 27.9,
+      "details": "Verified -version & all 11 flags in -h help output"
+    },
+    {
+      "suite": "3-AST-Parity",
+      "name": "gofmt Formatting Check (143 .go files)",
+      "passed": true,
+      "duration_ms": 72.1,
+      "details": "0 formatting errors across 143 .go files"
+    },
+    {
+      "suite": "3-AST-Parity",
+      "name": "Go stdlib go/parser AST & Metadata Parity",
+      "passed": true,
+      "duration_ms": 1068.6,
+      "details": "AST 100% valid (files=143 funcs=2312 types=386, runtime named_types=0+0)"
+    },
+    {
+      "suite": "4-Sandbox-Script",
+      "name": "Isolated Launcher DryCheck Execution",
+      "passed": true,
+      "duration_ms": 457.7,
+      "details": "run_isolated_gui.ps1 -Mode DryCheck passed under Windows PowerShell"
+    },
+    {
+      "suite": "5-GUI-E2E",
+      "name": "Host-Mocked --probe-platform JSON & Isolation Proof",
+      "passed": true,
+      "duration_ms": 359.8,
+      "details": "antigravityServerDetected=False, storeRoot=accounts_store, installMode=portable, patched=6 adapters"
+    },
+    {
+      "suite": "5-GUI-E2E",
+      "name": "Fyne OpenGL Window Render, Single-Instance Mutex & Screenshot",
+      "passed": true,
+      "duration_ms": 2969.2,
+      "details": "HWND=0x2CD05E8 class='GLFW30' title='⚡ AS Auto Switcher' size=1100x630, mutex=Global\\AS_Auto_Switcher_SingleInstance_Mutex (2nd handoff rc=0 in 76ms), sandbox_files=['2026-11-29_codex_quota_log.json', 'font_index_v6.cache', 'ui_preferences.json'], headless/non-interactive WGL surface verified"
+    },
+    {
+      "suite": "6-Teardown",
+      "name": "Sandbox Cleanup & Original Binary Immutability",
+      "passed": true,
+      "duration_ms": 432.8,
+      "details": "sandbox_runtime wiped cleanly & original EXE SHA-256 100% untouched"
+    }
+  ]
+}

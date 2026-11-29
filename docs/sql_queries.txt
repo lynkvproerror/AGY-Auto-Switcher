@@ -1,0 +1,209 @@
+CREATE TABLE IF NOT EXISTS 
+---
+CREATE TABLE rbu_imposter2(
+---
+CREATE TABLE x( name       TEXT, path       TEXT, pageno     INTEGER, pagetype   TEXT, ncell      INTEGER, payload    INTEGER, unused     INTEGER, mx_payload INTEGER, pgoffset   INTEGER, pgsize     INTEGER, schema     TEXT HIDDEN, aggregate  BOOLEAN HIDDEN)
+---
+CREATE TABLE x(key,value,type,atom,id,parent,fullkey,path,json HIDDEN,root HIDDEN)
+---
+CREATE TABLE x(pgno INTEGER PRIMARY KEY, data BLOB, schema HIDDEN)
+---
+CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)
+---
+DELETE FROM "rbu_imp_
+---
+DELETE FROM main.
+---
+DELETE FROM main.sqlite_stat1 WHERE tbl=?1 AND idx IS CASE WHEN length(?2)=0 AND typeof(?2)='blob' THEN NULL ELSE ?2 END AND (?4 OR stat IS ?3)
+---
+DELETE FROM stat.rbu_state
+---
+DELETE from contentless fts5 table
+---
+DELETE statements within triggers
+---
+INSERT INTO "rbu_imp_
+---
+INSERT INTO main.
+---
+INSERT INTO main.sqlite_stat1 VALUES(?1, CASE WHEN length(?2)=0 AND typeof(?2)='blob' THEN NULL ELSE ?2 END, ?3)
+---
+INSERT INTO sqlite_schema VALUES(?,?,?,?,?)
+---
+INSERT OR REPLACE INTO 
+---
+INSERT OR REPLACE INTO '
+---
+INSERT into generated column "
+---
+INSERT operationsthere is no new row for DELETE operationssqlite3_db_config(op=
+---
+PRAGMA defer_foreign_keys = 0
+---
+PRAGMA defer_foreign_keys = 1
+---
+PRAGMA index_list=
+---
+PRAGMA journal_mode=off
+---
+PRAGMA main.index_list = 
+---
+PRAGMA main.index_xinfo = 
+---
+PRAGMA main.wal_checkpoint=restart
+---
+PRAGMA query_only = ON
+---
+PRAGMA schema_version
+---
+PRAGMA schema_version = 
+---
+PRAGMA table_info(
+---
+PRAGMA table_info=
+---
+PRAGMA table_list
+---
+PRAGMA table_list = 
+---
+PRAGMA writable_schema=0
+---
+PRAGMA writable_schema=1
+---
+SELECT  (sql COLLATE nocase BETWEEN 'CREATE VIRTUAL' AND 'CREATE VIRTUAM'), rootpage  FROM sqlite_schema WHERE name=
+---
+SELECT * FROM (SELECT 'sqlite_schema' AS name,1 AS rootpage,'table' AS type UNION ALL SELECT name,rootpage,type FROM "
+---
+SELECT * FROM sqlite_schema
+---
+SELECT * FROM sqlite_schema WHERE rootpage=0 OR rootpage IS NULL
+---
+SELECT 0, 'tbl',  '', 0, '', 1, 0     UNION ALL SELECT 1, 'idx',  '', 0, '', 2, 0     UNION ALL SELECT 2, 'stat', '', 0, '', 0, 0
+---
+SELECT 1 FROM sqlite_schema WHERE tbl_name = 'rbu_count'
+---
+SELECT 1 FROM temp.sqlite_master WHERE name NOT LIKE 'sqliteX_
+---
+SELECT CASE WHEN quick_check GLOB 'CHECK*' THEN raise(ABORT,'CHECK constraint failed') WHEN quick_check GLOB 'non-* value in*' THEN raise(ABORT,'type mismatch on DEFAULT') ELSE raise(ABORT,'NOT NULL constraint failed') END  FROM pragma_quick_check(
+---
+SELECT MAX(idx) FROM stepsCASCADE_RUN_STATUS_RUNNING
+---
+SELECT conversation_id, workspace_uris, killed FROM conversation_summaries
+---
+SELECT conversation_id, workspace_uris, killed, last_modified_time FROM conversation_summariesKh
+---
+SELECT count(*) FROM 
+---
+SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name = 
+---
+SELECT data FROM 
+---
+SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 5reflect
+---
+SELECT id FROM rbu_imposter2 WHERE 
+---
+SELECT id FROM threads WHERE archived = 0 ORDER BY idCould not locate parent object to display relative toStorage API requires a unique ID, use app.NewWithID()5h quota disabled
+---
+SELECT idx, step_type, status, step_payload, error_details FROM steps ORDER BY idx DESC LIMIT 1No font matched for aspect 
+---
+SELECT idx,count(*) FROM 
+---
+SELECT idx,neq,nlt,ndlt,sample FROM 
+---
+SELECT k, v FROM 
+---
+SELECT length(data) FROM '
+---
+SELECT max(_rowid_) FROM "
+---
+SELECT name FROM sqlite_schema WHERE rootpage = ?
+---
+SELECT name, rootpage, sql IS NULL OR substr(8, 6)=='UNIQUE'   FROM main.sqlite_schema   WHERE type='index' AND tbl_name = ?
+---
+SELECT nodeno FROM 
+---
+SELECT nodeno FROM '
+---
+SELECT parent_conversation_id, workspace_uris, killed FROM conversation_summaries WHERE conversation_id = ? LIMIT 1394020061963944792122790401001436138050797392704654466679482934042457217714968703290472660882589380018616069731123193940200619639447921227904010014361380507973927046544666794690527962765939911
+---
+SELECT parent_conversation_id, workspace_uris, killed, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1Continue if you still have unfinished work in progress. If all tasks are already completed, reply with
+---
+SELECT parent_conversation_id, workspace_uris, killed, last_modified_time, status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ? LIMIT 1(?i)(?
+---
+SELECT parentnode FROM 
+---
+SELECT parentnode FROM '
+---
+SELECT pgno FROM '
+---
+SELECT raise(ABORT,
+---
+SELECT rbu_target_name(name, type='view') AS target, name FROM sqlite_schema WHERE type IN ('table', 'view') AND target IS NOT NULL  
+---
+SELECT rbu_tmp_insert(0, 
+---
+SELECT rbu_tmp_insert(3, 
+---
+SELECT rbu_tmp_insert(4, 
+---
+SELECT rootpage FROM sqlite_schema WHERE name = 
+---
+SELECT rowid, rank FROM 
+---
+SELECT segid, term, (pgno
+---
+SELECT sql FROM "
+---
+SELECT sql FROM sqlite_schema WHERE sql
+---
+SELECT sqlite_fail('constraint 
+---
+SELECT sqlite_fail('constraint failed', 
+---
+SELECT stat FROM 
+---
+SELECT sum(cnt * (1 
+---
+SELECT tbl,idx,stat FROM 
+---
+SELECT thread_id, turn_id, status, error_json, started_at, completed_at,
+	         ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY rollout_ordinal DESC) AS rn
+	  FROM thread_turns
+	)
+	SELECT thread_id, turn_id, status, COALESCE(error_json, ''), started_at, COALESCE(completed_at, 0)
+	FROM latest
+	WHERE (
+---
+SELECT thread_id, turn_id, status, error_json, started_at, completed_at,
+	         ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY rollout_ordinal DESC) AS rn
+	  FROM thread_turns
+	)
+	SELECT thread_id, turn_id, status, COALESCE(error_json, ''), started_at, COALESCE(completed_at, 0)
+	FROM latest
+	WHERE r
+---
+SELECT thread_id,created_at_ms,COALESCE(started_at_ms,0),COALESCE(completed_at_ms,0) FROM thread_itemshttp2
+---
+SELECT thread_id,turn_id,status,COALESCE(error_json,''),COALESCE(started_at,0),COALESCE(completed_at,0),rn FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY thread_id ORDER BY rollout_ordinal DESC,turn_id DESC) rn FROM thread_turns)
+---
+SELECT trim(sql) FROM sqlite_schema WHERE type='index' AND name=?
+---
+SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ? LIMIT 1UnsupportedDesktopVerification
+---
+UPDATE SET nodeno=excluded.nodeno
+---
+UPDATE frame payload size was 
+---
+UPDATE frame with non-zero stream IDinvalid sequence "--" not allowed in commentscrypto
+---
+UPDATE frame with prioritized stream ID of zeroxml
+---
+UPDATE generated column "
+---
+UPDATE or DELETE statements within triggers
+---
+UPDATE sqlite_temp_schema SET sql = sqlite_rename_table(
+---
+UPDATE temp.sqlite_master SET sql = sqlite_rename_column(sql, type, name, 
+---
+UPDATE temp.sqlite_master SET sql = sqlite_rename_quotefix('temp', sql)WHERE name NOT LIKE 'sqliteX_

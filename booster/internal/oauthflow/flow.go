@@ -1,0 +1,594 @@
+package oauthflow
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	DefaultAuthURL     = "https://accounts.google.com/o/oauth2/v2/auth"
+	DefaultTokenURL    = "https://oauth2.googleapis.com/token"
+	DefaultUserInfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
+	NativeOAuthUA      = "vscode/1.X.X (Antigravity/4.3.0)"
+)
+
+var defaultScopes = []string{
+	"openid",
+	"https://www.googleapis.com/auth/cloud-platform",
+	"https://www.googleapis.com/auth/userinfo.email",
+	"https://www.googleapis.com/auth/userinfo.profile",
+	"https://www.googleapis.com/auth/cclog",
+	"https://www.googleapis.com/auth/experimentsandconfigs",
+	"https://www.googleapis.com/auth/aicode",
+}
+
+var reRefreshTokenCandidate = regexp.MustCompile(`1//[A-Za-z0-9_-]{20,}`)
+
+// Config configures the Antigravity OAuth2 flow manager.
+type Config struct {
+	ClientID     string
+	ClientSecret string
+	AuthURL      string
+	TokenURL     string
+	UserInfoURL  string
+	OnAuthorized func(AuthorizedAccount) error
+}
+
+// AuthorizedAccount contains verified OAuth credentials and identity.
+type AuthorizedAccount struct {
+	Email        string    `json:"email"`
+	DisplayName  string    `json:"display_name,omitempty"`
+	AccessToken  string    `json:"access_token"`
+	RefreshToken string    `json:"refresh_token"`
+	IDToken      string    `json:"id_token,omitempty"`
+	ExpiresIn    int64     `json:"expires_in"`
+	Expiry       time.Time `json:"expiry"`
+}
+
+// PendingSession describes an active local OAuth callback session.
+type PendingSession struct {
+	AuthURL     string `json:"auth_url"`
+	RedirectURI string `json:"redirect_uri"`
+	State       string `json:"state"`
+	LoginHint   string `json:"login_hint,omitempty"`
+	ProxyURL    string `json:"proxy_url,omitempty"`
+}
+
+// FailedImport records a failed token import item.
+type FailedImport struct {
+	TokenPreview string `json:"token_preview"`
+	Reason       string `json:"reason"`
+}
+
+// BatchImportReport summarizes a batch refresh_token import run.
+type BatchImportReport struct {
+	Imported []AuthorizedAccount `json:"imported"`
+	Failed   []FailedImport      `json:"failed"`
+}
+
+type pendingState struct {
+	session  PendingSession
+	listener net.Listener
+	server   *http.Server
+}
+
+// Manager coordinates browser OAuth sessions, manual callbacks, and batch token imports.
+type Manager struct {
+	cfg     Config
+	mu      sync.Mutex
+	pending *pendingState
+	lastAcc *AuthorizedAccount
+	lastErr string
+}
+
+// NewManager creates an OAuth flow manager.
+func NewManager(cfg Config) *Manager {
+	if strings.TrimSpace(cfg.AuthURL) == "" {
+		cfg.AuthURL = DefaultAuthURL
+	}
+	if strings.TrimSpace(cfg.TokenURL) == "" {
+		cfg.TokenURL = DefaultTokenURL
+	}
+	if strings.TrimSpace(cfg.UserInfoURL) == "" {
+		cfg.UserInfoURL = DefaultUserInfoURL
+	}
+	return &Manager{cfg: cfg}
+}
+
+func randomHex(byteLen int) (string, error) {
+	b := make([]byte, byteLen)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func buildHTTPClient(proxyRaw string, timeout time.Duration) (*http.Client, error) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	proxyTrim := strings.TrimSpace(proxyRaw)
+	if proxyTrim != "" {
+		if !strings.Contains(proxyTrim, "://") {
+			proxyTrim = "http://" + proxyTrim
+		}
+		pu, err := url.Parse(proxyTrim)
+		if err != nil {
+			return nil, fmt.Errorf("địa chỉ Proxy không hợp lệ (%s): %w", proxyRaw, err)
+		}
+		tr.Proxy = http.ProxyURL(pu)
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}, nil
+}
+
+// CancelPending stops any running ephemeral callback server.
+func (m *Manager) CancelPending() {
+	m.mu.Lock()
+	p := m.pending
+	m.pending = nil
+	m.mu.Unlock()
+
+	if p != nil && p.server != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		_ = p.server.Shutdown(ctx)
+	}
+}
+
+// CurrentStatus returns current pending OAuth session info and last callback status.
+func (m *Manager) CurrentStatus() (pending *PendingSession, lastAcc *AuthorizedAccount, lastErr string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pending != nil {
+		cp := m.pending.session
+		pending = &cp
+	}
+	if m.lastAcc != nil {
+		ca := *m.lastAcc
+		lastAcc = &ca
+	}
+	return pending, lastAcc, m.lastErr
+}
+
+// StartBrowserSession spins up a loopback callback listener on 127.0.0.1:<ephemeral_port>/oauth-callback.
+func (m *Manager) StartBrowserSession(proxyURL string) (PendingSession, error) {
+	return m.StartBrowserSessionWithHint(proxyURL, "")
+}
+
+// StartBrowserSessionWithHint spins up a loopback callback listener with an optional Google login_hint email.
+func (m *Manager) StartBrowserSessionWithHint(proxyURL string, loginHint string) (PendingSession, error) {
+	if _, err := buildHTTPClient(proxyURL, 15*time.Second); err != nil {
+		return PendingSession{}, err
+	}
+	m.CancelPending()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return PendingSession{}, fmt.Errorf("không thể mở cổng callback cục bộ: %w", err)
+	}
+
+	state, err := randomHex(16)
+	if err != nil {
+		_ = ln.Close()
+		return PendingSession{}, err
+	}
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/oauth-callback", port)
+
+	u, err := url.Parse(m.cfg.AuthURL)
+	if err != nil {
+		_ = ln.Close()
+		return PendingSession{}, err
+	}
+	hintTrim := strings.TrimSpace(loginHint)
+	q := u.Query()
+	q.Set("client_id", m.cfg.ClientID)
+	q.Set("redirect_uri", redirectURI)
+	q.Set("response_type", "code")
+	q.Set("scope", strings.Join(defaultScopes, " "))
+	q.Set("access_type", "offline")
+	q.Set("prompt", "consent")
+	q.Set("include_granted_scopes", "true")
+	q.Set("state", state)
+	if hintTrim != "" && strings.Contains(hintTrim, "@") {
+		q.Set("login_hint", hintTrim)
+	}
+	u.RawQuery = q.Encode()
+
+	sess := PendingSession{
+		AuthURL:     u.String(),
+		RedirectURI: redirectURI,
+		State:       state,
+		LoginHint:   hintTrim,
+		ProxyURL:    strings.TrimSpace(proxyURL),
+	}
+
+	mux := http.NewServeMux()
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	mux.HandleFunc("/oauth-callback", func(w http.ResponseWriter, r *http.Request) {
+		acc, cbErr := m.processCallbackQuery(r.Context(), r.URL.Query(), sess)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if cbErr != nil {
+			m.mu.Lock()
+			m.lastErr = cbErr.Error()
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Lỗi Ủy Quyền</title></head>
+<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;text-align:center;padding:56px;">
+<h2 style="color:#f87171;">❌ Ủy quyền không thành công</h2>
+<p style="max-width:560px;margin:16px auto;line-height:1.6;color:#cbd5e1;">%s</p>
+</body></html>`, html.EscapeString(cbErr.Error()))
+			return
+		}
+
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Thành Công</title></head>
+<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;text-align:center;padding:56px;">
+<h2 style="color:#4ade80;">✅ Đã thêm tài khoản thành công!</h2>
+<p style="color:#e2e8f0;font-size:18px;"><b>%s</b> đã sẵn sàng ở trạng thái <code>[✓ Đã OAuth]</code>.</p>
+<p style="color:#94a3b8;">Bạn có thể đóng tab này và bấm "Làm mới danh sách" trong AGY Auto Switcher.</p>
+<script>setTimeout(function(){ window.close(); }, 2200);</script>
+</body></html>`, html.EscapeString(acc.Email))
+
+		go m.CancelPending()
+	})
+
+	m.mu.Lock()
+	m.lastErr = ""
+	m.pending = &pendingState{
+		session:  sess,
+		listener: ln,
+		server:   srv,
+	}
+	m.mu.Unlock()
+
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	return sess, nil
+}
+
+// CompleteManualCallback parses a pasted callback URL (from Incognito / another browser) and completes token exchange.
+func (m *Manager) CompleteManualCallback(rawCallback string, proxyOverride string) (AuthorizedAccount, error) {
+	m.mu.Lock()
+	var sess PendingSession
+	if m.pending != nil {
+		sess = m.pending.session
+	}
+	m.mu.Unlock()
+
+	if sess.State == "" || sess.RedirectURI == "" {
+		return AuthorizedAccount{}, errors.New("chưa có phiên chờ OAuth nào đang mở — hãy bấm 'Bắt đầu đăng nhập' hoặc 'Tạo Link OAuth' trước")
+	}
+	if strings.TrimSpace(proxyOverride) != "" {
+		sess.ProxyURL = strings.TrimSpace(proxyOverride)
+	}
+
+	trimmed := strings.TrimSpace(rawCallback)
+	if trimmed == "" {
+		return AuthorizedAccount{}, errors.New("đường dẫn callback không được để trống")
+	}
+
+	var parsed *url.URL
+	var err error
+	switch {
+	case strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://"):
+		parsed, err = url.Parse(trimmed)
+	case strings.HasPrefix(trimmed, "/"):
+		base, _ := url.Parse(sess.RedirectURI)
+		parsed, err = url.Parse(fmt.Sprintf("%s://%s%s", base.Scheme, base.Host, trimmed))
+	default:
+		parsed, err = url.Parse(sess.RedirectURI + "?" + strings.TrimPrefix(trimmed, "?"))
+	}
+	if err != nil {
+		return AuthorizedAccount{}, fmt.Errorf("không thể phân tích đường dẫn callback: %w", err)
+	}
+
+	acc, err := m.processCallbackQuery(context.Background(), parsed.Query(), sess)
+	if err != nil {
+		m.mu.Lock()
+		m.lastErr = err.Error()
+		m.mu.Unlock()
+		return AuthorizedAccount{}, err
+	}
+	m.CancelPending()
+	return acc, nil
+}
+
+func (m *Manager) processCallbackQuery(ctx context.Context, q url.Values, sess PendingSession) (AuthorizedAccount, error) {
+	if oauthErr := strings.TrimSpace(q.Get("error")); oauthErr != "" {
+		return AuthorizedAccount{}, fmt.Errorf("Google từ chối ủy quyền: %s", oauthErr)
+	}
+	gotState := strings.TrimSpace(q.Get("state"))
+	if gotState == "" || gotState != sess.State {
+		return AuthorizedAccount{}, errors.New("mã bảo vệ state không khớp — vui lòng dùng đúng liên kết OAuth vừa tạo")
+	}
+	code := strings.TrimSpace(q.Get("code"))
+	if code == "" {
+		return AuthorizedAccount{}, errors.New("không tìm thấy mã ủy quyền (code) trong đường dẫn phản hồi")
+	}
+
+	client, err := buildHTTPClient(sess.ProxyURL, 20*time.Second)
+	if err != nil {
+		return AuthorizedAccount{}, err
+	}
+
+	form := url.Values{}
+	form.Set("client_id", m.cfg.ClientID)
+	form.Set("client_secret", m.cfg.ClientSecret)
+	form.Set("code", code)
+	form.Set("redirect_uri", sess.RedirectURI)
+	form.Set("grant_type", "authorization_code")
+
+	tokResp, err := m.postTokenForm(ctx, client, form)
+	if err != nil {
+		return AuthorizedAccount{}, err
+	}
+	if strings.TrimSpace(tokResp.RefreshToken) == "" {
+		return AuthorizedAccount{}, errors.New("Google không trả về refresh_token (do tài khoản đã cấp quyền cũ). Hãy mở https://myaccount.google.com/permissions gỡ quyền ứng dụng rồi thử lại")
+	}
+
+	uinfo, err := m.fetchUserInfo(ctx, client, tokResp.AccessToken)
+	if err != nil {
+		return AuthorizedAccount{}, err
+	}
+
+	expSecs := tokResp.ExpiresIn
+	if expSecs <= 0 {
+		expSecs = 3599
+	}
+	acc := AuthorizedAccount{
+		Email:        strings.ToLower(strings.TrimSpace(uinfo.Email)),
+		DisplayName:  strings.TrimSpace(uinfo.Name),
+		AccessToken:  tokResp.AccessToken,
+		RefreshToken: tokResp.RefreshToken,
+		IDToken:      tokResp.IDToken,
+		ExpiresIn:    expSecs,
+		Expiry:       time.Now().Add(time.Duration(expSecs) * time.Second),
+	}
+
+	if m.cfg.OnAuthorized != nil {
+		if saveErr := m.cfg.OnAuthorized(acc); saveErr != nil {
+			return AuthorizedAccount{}, saveErr
+		}
+	}
+
+	m.mu.Lock()
+	m.lastAcc = &acc
+	m.lastErr = ""
+	m.mu.Unlock()
+	return acc, nil
+}
+
+type tokenEndpointResponse struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	IDToken      string `json:"id_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+	TokenType    string `json:"token_type"`
+}
+
+type userInfoResponse struct {
+	Email string `json:"email"`
+	Name  string `json:"name"`
+}
+
+func (m *Manager) postTokenForm(ctx context.Context, client *http.Client, form url.Values) (tokenEndpointResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.cfg.TokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return tokenEndpointResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", NativeOAuthUA)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return tokenEndpointResponse{}, fmt.Errorf("lỗi kết nối máy chủ Google Token: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode != http.StatusOK {
+		return tokenEndpointResponse{}, fmt.Errorf("máy chủ Google trả mã lỗi %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var parsed tokenEndpointResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return tokenEndpointResponse{}, fmt.Errorf("lỗi đọc phản hồi token JSON: %w", err)
+	}
+	if strings.TrimSpace(parsed.AccessToken) == "" {
+		return tokenEndpointResponse{}, errors.New("phản hồi Google thiếu access_token")
+	}
+	return parsed, nil
+}
+
+func (m *Manager) fetchUserInfo(ctx context.Context, client *http.Client, accessToken string) (userInfoResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.cfg.UserInfoURL, nil)
+	if err != nil {
+		return userInfoResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", NativeOAuthUA)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return userInfoResponse{}, fmt.Errorf("lỗi truy vấn thông tin tài khoản: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode != http.StatusOK {
+		return userInfoResponse{}, fmt.Errorf("không lấy được email tài khoản (HTTP %d)", resp.StatusCode)
+	}
+	var info userInfoResponse
+	if err := json.Unmarshal(body, &info); err != nil || strings.TrimSpace(info.Email) == "" {
+		return userInfoResponse{}, errors.New("phản hồi userinfo không chứa email hợp lệ")
+	}
+	return info, nil
+}
+
+func collectRefreshTokensFromJSON(v any, out *[]string) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if strings.EqualFold(k, "refresh_token") {
+				if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+					*out = append(*out, strings.TrimSpace(s))
+				}
+			} else {
+				collectRefreshTokensFromJSON(val, out)
+			}
+		}
+	case []any:
+		for _, item := range x {
+			collectRefreshTokensFromJSON(item, out)
+		}
+	}
+}
+
+func extractCandidateRefreshTokens(raw string) []string {
+	var candidates []string
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+
+	// Try parsing whole input as JSON first (e.g. Cockpit Tools export array/object)
+	var parsed any
+	if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+		collectRefreshTokensFromJSON(parsed, &candidates)
+	}
+
+	if len(candidates) == 0 {
+		for _, line := range strings.Split(trimmed, "\n") {
+			l := strings.TrimSpace(line)
+			if l == "" || strings.HasPrefix(l, "#") {
+				continue
+			}
+			var lineObj any
+			if strings.HasPrefix(l, "{") && json.Unmarshal([]byte(l), &lineObj) == nil {
+				collectRefreshTokensFromJSON(lineObj, &candidates)
+				continue
+			}
+			if matches := reRefreshTokenCandidate.FindAllString(l, -1); len(matches) > 0 {
+				candidates = append(candidates, matches...)
+			} else {
+				candidates = append(candidates, l)
+			}
+		}
+	}
+
+	seen := map[string]bool{}
+	unique := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c != "" && !seen[c] {
+			seen[c] = true
+			unique = append(unique, c)
+		}
+	}
+	return unique
+}
+
+func maskTokenPreview(tok string) string {
+	if len(tok) <= 14 {
+		return tok
+	}
+	return tok[:8] + "..." + tok[len(tok)-5:]
+}
+
+// BatchImportTokens validates and imports one or more refresh_tokens (or JSON exports) into the vault.
+func (m *Manager) BatchImportTokens(ctx context.Context, rawInput string, proxyURL string) BatchImportReport {
+	var report BatchImportReport
+	tokens := extractCandidateRefreshTokens(rawInput)
+	if len(tokens) == 0 {
+		report.Failed = append(report.Failed, FailedImport{
+			TokenPreview: "(trống)",
+			Reason:       "không tìm thấy chuỗi refresh_token nào trong nội dung nhập",
+		})
+		return report
+	}
+
+	client, err := buildHTTPClient(proxyURL, 20*time.Second)
+	if err != nil {
+		report.Failed = append(report.Failed, FailedImport{
+			TokenPreview: "(proxy)",
+			Reason:       err.Error(),
+		})
+		return report
+	}
+
+	for _, rt := range tokens {
+		form := url.Values{}
+		form.Set("client_id", m.cfg.ClientID)
+		form.Set("client_secret", m.cfg.ClientSecret)
+		form.Set("refresh_token", rt)
+		form.Set("grant_type", "refresh_token")
+
+		tokResp, err := m.postTokenForm(ctx, client, form)
+		if err != nil {
+			report.Failed = append(report.Failed, FailedImport{
+				TokenPreview: maskTokenPreview(rt),
+				Reason:       err.Error(),
+			})
+			continue
+		}
+		finalRefresh := rt
+		if strings.TrimSpace(tokResp.RefreshToken) != "" {
+			finalRefresh = strings.TrimSpace(tokResp.RefreshToken)
+		}
+
+		uinfo, err := m.fetchUserInfo(ctx, client, tokResp.AccessToken)
+		if err != nil {
+			report.Failed = append(report.Failed, FailedImport{
+				TokenPreview: maskTokenPreview(rt),
+				Reason:       err.Error(),
+			})
+			continue
+		}
+
+		expSecs := tokResp.ExpiresIn
+		if expSecs <= 0 {
+			expSecs = 3599
+		}
+		acc := AuthorizedAccount{
+			Email:        strings.ToLower(strings.TrimSpace(uinfo.Email)),
+			DisplayName:  strings.TrimSpace(uinfo.Name),
+			AccessToken:  tokResp.AccessToken,
+			RefreshToken: finalRefresh,
+			IDToken:      tokResp.IDToken,
+			ExpiresIn:    expSecs,
+			Expiry:       time.Now().Add(time.Duration(expSecs) * time.Second),
+		}
+		if m.cfg.OnAuthorized != nil {
+			if saveErr := m.cfg.OnAuthorized(acc); saveErr != nil {
+				report.Failed = append(report.Failed, FailedImport{
+					TokenPreview: maskTokenPreview(rt),
+					Reason:       saveErr.Error(),
+				})
+				continue
+			}
+		}
+		report.Imported = append(report.Imported, acc)
+	}
+	return report
+}

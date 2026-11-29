@@ -242,9 +242,11 @@
         badge.style.borderColor = 'rgba(34,197,94,0.35)';
       }
 
+      let srcLabel = g.turn_source === 'language_server_rpc' ? '⚡ LS-RPC (RAM)' : '🗄️ SQLite Fallback';
       let metaParts = [
         'RAN tiến trình: <b>' + (g.active_ran_count || 0) + '</b>',
-        'Phiên RUNNING: <b>' + (g.active_turn_count || 0) + '</b>'
+        'Phiên RUNNING: <b>' + (g.active_turn_count || 0) + '</b>',
+        'Nguồn dò: <b>' + srcLabel + '</b>'
       ];
       if (g.mutex_error) {
         metaParts.push('<span style="color:#fca5a5;">Mutex warning: ' + g.mutex_error + '</span>');

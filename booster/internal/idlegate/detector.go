@@ -21,6 +21,7 @@ type State struct {
 	ActiveRanPIDs   []uint32  `json:"active_ran_pids"`
 	ActiveRanCount  int       `json:"active_ran_count"`
 	ActiveTurnCount int       `json:"active_turn_count"`
+	TurnSource      string    `json:"turn_source,omitempty"`
 	CheckedAt       time.Time `json:"checked_at"`
 }
 
@@ -30,14 +31,17 @@ type ProcessScanner func() ([]ProcessInfo, error)
 // TurnQuerier returns the number of active non-killed running conversations modified >= cutoff.
 type TurnQuerier func(freshSince time.Time) (int, error)
 
+// HybridTurnQuerier returns active running conversation count plus telemetry source identifier.
+type HybridTurnQuerier func(freshSince time.Time) (int, string, error)
+
 // DetectorOption customizes Detector dependencies for production or testing.
 type DetectorOption func(*Detector)
 
-// Detector checks Antigravity child processes and conversation state for active RAN/turns.
+// Detector checks Antigravity child processes and live conversation state for active RAN/turns.
 type Detector struct {
-	scanProcs   ProcessScanner
-	queryTurns  TurnQuerier
-	clock       func() time.Time
+	scanProcs       ProcessScanner
+	queryHybrid     HybridTurnQuerier
+	clock           func() time.Time
 	turnFreshWindow time.Duration
 }
 
@@ -50,11 +54,23 @@ func WithProcessScanner(fn ProcessScanner) DetectorOption {
 	}
 }
 
-// WithTurnQuerier injects a custom conversation DB turn querier.
+// WithTurnQuerier injects a custom conversation DB turn querier (labelled sqlite_fallback).
 func WithTurnQuerier(fn TurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
-			d.queryTurns = fn
+			d.queryHybrid = func(cutoff time.Time) (int, string, error) {
+				n, err := fn(cutoff)
+				return n, TurnSourceSQLiteFallback, err
+			}
+		}
+	}
+}
+
+// WithHybridTurnQuerier injects an RPC/fallback turn querier reporting both count and source.
+func WithHybridTurnQuerier(fn HybridTurnQuerier) DetectorOption {
+	return func(d *Detector) {
+		if fn != nil {
+			d.queryHybrid = fn
 		}
 	}
 }
@@ -68,11 +84,11 @@ func WithClock(fn func() time.Time) DetectorOption {
 	}
 }
 
-// NewDetector creates a Detector wired to Windows process + SQLite defaults unless overridden.
+// NewDetector creates a Detector wired to Windows process + live RPC (SQLite fallback) defaults unless overridden.
 func NewDetector(opts ...DetectorOption) *Detector {
 	d := &Detector{
 		scanProcs:       defaultScanProcesses,
-		queryTurns:      defaultQueryRunningTurns,
+		queryHybrid:     defaultQueryLiveTurns,
 		clock:           time.Now,
 		turnFreshWindow: 90 * time.Second,
 	}
@@ -84,7 +100,7 @@ func NewDetector(opts ...DetectorOption) *Detector {
 	return d
 }
 
-// Probe evaluates Antigravity BUSY/IDLE state across process tree and conversation DB signals.
+// Probe evaluates Antigravity BUSY/IDLE state across process tree and live conversation state.
 func (d *Detector) Probe() State {
 	now := d.clock()
 	state := State{
@@ -98,10 +114,13 @@ func (d *Detector) Probe() State {
 		}
 	}
 
-	if d.queryTurns != nil {
+	if d.queryHybrid != nil {
 		cutoff := now.UTC().Add(-d.turnFreshWindow)
-		if turns, err := d.queryTurns(cutoff); err == nil && turns > 0 {
-			state.ActiveTurnCount = turns
+		if turns, src, err := d.queryHybrid(cutoff); err == nil {
+			state.TurnSource = src
+			if turns > 0 {
+				state.ActiveTurnCount = turns
+			}
 		}
 	}
 

@@ -3,6 +3,7 @@
 package idlegate
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,6 +28,7 @@ var (
 	procProcess32FirstW      = kernel32.NewProc("Process32FirstW")
 	procProcess32NextW       = kernel32.NewProc("Process32NextW")
 	procOpenProcess          = kernel32.NewProc("OpenProcess")
+	procGetExitCodeProcess   = kernel32.NewProc("GetExitCodeProcess")
 	procCloseHandle          = kernel32.NewProc("CloseHandle")
 
 	ntdll                         = system32DLL("ntdll.dll")
@@ -274,6 +276,58 @@ func defaultConversationDBPath() string {
 		return ""
 	}
 	return filepath.Join(home, ".gemini", "antigravity", "conversation_summaries.db")
+}
+
+func defaultDaemonDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity", "daemon")
+}
+
+func isProcessAliveWin32(pid uint32) bool {
+	if pid == 0 {
+		return false
+	}
+	const (
+		processQueryLimitedInfo = 0x1000
+		stillActive             = 259
+	)
+	h, _, _ := procOpenProcess.Call(processQueryLimitedInfo, 0, uintptr(pid))
+	if h == 0 {
+		return false
+	}
+	defer procCloseHandle.Call(h)
+	var code uint32
+	ok, _, _ := procGetExitCodeProcess.Call(h, uintptr(unsafe.Pointer(&code)))
+	return ok != 0 && code == stillActive
+}
+
+func defaultQueryLiveTurns(freshSince time.Time) (int, string, error) {
+	hubs := ParseLiveDaemonHubs(defaultDaemonDir(), isProcessAliveWin32)
+	if len(hubs) > 0 {
+		seenActive := map[string]bool{}
+		anySucceeded := false
+		for _, hub := range hubs {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			ids, err := QueryCascadeTrajectoriesRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken, freshSince)
+			cancel()
+			if err != nil {
+				continue
+			}
+			anySucceeded = true
+			for _, id := range ids {
+				seenActive[id] = true
+			}
+		}
+		if anySucceeded {
+			return len(seenActive), TurnSourceLanguageServerRPC, nil
+		}
+	}
+
+	turns, err := defaultQueryRunningTurns(freshSince)
+	return turns, TurnSourceSQLiteFallback, err
 }
 
 func defaultQueryRunningTurns(freshSince time.Time) (int, error) {

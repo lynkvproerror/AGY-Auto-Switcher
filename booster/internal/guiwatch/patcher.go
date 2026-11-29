@@ -56,6 +56,12 @@ const (
 	codexTelemStopWaitVA   = uint64(0x1409F44F8)
 	appCloseCodexWgWaitVA  = uint64(0x140A71420)
 	appCloseMainWgWaitVA   = uint64(0x140A716AA)
+
+	// Sites 13-14: _AutomationController_OnTelemetryUpdate_func1 (0x1409E4919, 0x1409E4963):
+	// Expand ErrSwitchGateBusy retry limit from 3 iterations (6s) to 120 iterations (240s @ 2s/tick)
+	// so AutoSwitch waits through active RAN/chat turns instead of aborting after 6 seconds.
+	autoSwitchBusyRetryMaxEnterVA = uint64(0x1409E4919)
+	autoSwitchBusyRetryMaxExitVA  = uint64(0x1409E4963)
 )
 
 type codePatchSite struct {
@@ -126,6 +132,18 @@ var (
 			va:      appCloseMainWgWaitVA,
 			orig:    mustHex("e8b1e562ff"),
 			patched: mustHex("9090909090"),
+		},
+		{
+			name:    "AutoSwitchBusyRetryMaxEnter",
+			va:      autoSwitchBusyRetryMaxEnterVA,
+			orig:    mustHex("4883f9037fc648894c2460"),
+			patched: mustHex("4883f9787fc648894c2460"),
+		},
+		{
+			name:    "AutoSwitchBusyRetryMaxExit",
+			va:      autoSwitchBusyRetryMaxExitVA,
+			orig:    mustHex("4883f9030f8478ffffff"),
+			patched: mustHex("4883f9780f8478ffffff"),
 		},
 	}
 

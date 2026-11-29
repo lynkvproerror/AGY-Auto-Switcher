@@ -22,8 +22,8 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("BuildProBinary failed: %v", err)
 	}
-	if res.PatchedSites != 16 {
-		t.Fatalf("expected 16 patched sites (9 code + 5 text/branding + 2 icon packs), got %d", res.PatchedSites)
+	if res.PatchedSites != 18 {
+		t.Fatalf("expected 18 patched sites (11 code + 5 text/branding + 2 icon packs), got %d", res.PatchedSites)
 	}
 	if !IsFullyPatchedProBinary(dstExe) {
 		t.Fatalf("expected IsFullyPatchedProBinary(%s) == true", dstExe)
@@ -88,6 +88,25 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 		if !bytes.Equal(raw[off:off+5], nop5) {
 			t.Fatalf("%s bytes mismatch: got %x want %x", tc.name, raw[off:off+5], nop5)
 		}
+	}
+
+	// Verify Sites 13-14: OnTelemetryUpdate busy-gate retry cap expanded from 3 to 120 iterations (240s)
+	off13, err := vaToFileOffset(raw, 0x1409E4919)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(AutoSwitchBusyRetryMaxEnter): %v", err)
+	}
+	want13, _ := hex.DecodeString("4883f9787fc648894c2460")
+	if !bytes.Equal(raw[off13:off13+uint32(len(want13))], want13) {
+		t.Fatalf("Site 13 bytes mismatch: got %x want %x", raw[off13:off13+uint32(len(want13))], want13)
+	}
+
+	off14, err := vaToFileOffset(raw, 0x1409E4963)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(AutoSwitchBusyRetryMaxExit): %v", err)
+	}
+	want14, _ := hex.DecodeString("4883f9780f8478ffffff")
+	if !bytes.Equal(raw[off14:off14+uint32(len(want14))], want14) {
+		t.Fatalf("Site 14 bytes mismatch: got %x want %x", raw[off14:off14+uint32(len(want14))], want14)
 	}
 
 	// Verify idempotency on second pass

@@ -69,10 +69,10 @@ var (
 	cmdCache   = map[uint32]string{}
 )
 
-func defaultScanProcesses() ([]ProcessInfo, error) {
+func snapshotProcessEntries() ([]ProcessInfo, map[uint32]struct{}, error) {
 	snap, _, callErr := procCreateToolhelp32Snap.Call(uintptr(th32csSnapProcess), 0)
 	if snap == ^uintptr(0) || snap == 0 {
-		return nil, fmt.Errorf("CreateToolhelp32Snapshot: %w", callErr)
+		return nil, nil, fmt.Errorf("CreateToolhelp32Snapshot: %w", callErr)
 	}
 	defer procCloseHandle.Call(snap)
 
@@ -81,7 +81,7 @@ func defaultScanProcesses() ([]ProcessInfo, error) {
 
 	ret, _, callErr := procProcess32FirstW.Call(snap, uintptr(unsafe.Pointer(&entry)))
 	if ret == 0 {
-		return nil, fmt.Errorf("Process32FirstW: %w", callErr)
+		return nil, nil, fmt.Errorf("Process32FirstW: %w", callErr)
 	}
 
 	var procs []ProcessInfo
@@ -99,6 +99,32 @@ func defaultScanProcesses() ([]ProcessInfo, error) {
 		if more == 0 {
 			break
 		}
+	}
+	return procs, livePIDs, nil
+}
+
+// HasProcessRunning checks via Win32 Toolhelp snapshot whether any process matches exeName (case-insensitive).
+func HasProcessRunning(exeName string) (bool, error) {
+	target := strings.TrimSpace(exeName)
+	if target == "" {
+		return false, nil
+	}
+	procs, _, err := snapshotProcessEntries()
+	if err != nil {
+		return false, err
+	}
+	for i := range procs {
+		if strings.EqualFold(procs[i].ExeName, target) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func defaultScanProcesses() ([]ProcessInfo, error) {
+	procs, livePIDs, err := snapshotProcessEntries()
+	if err != nil {
+		return nil, err
 	}
 
 	// Enrich descendants of language_server with cached CommandLines so permanent

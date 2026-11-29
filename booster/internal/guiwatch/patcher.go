@@ -48,6 +48,14 @@ const (
 	// Original: 488b442468 488b5c2450 488b4c2430 31ff e8a126fdff
 	// Patched : 488b442468 488b5c2450 488b4c2430 31ff e8e142fdff
 	removeAccountDeleteDiscoveredVA = uint64(0x140622BE9)
+
+	// Sites 9-12: Unbounded sync.(*WaitGroup).Wait() (0x14009FC60) calls inside shutdown paths.
+	// NOPing these 5-byte calls lets Close()/Stop() keep context cancellation, Automation/Telemetry Stop,
+	// bounded 500ms switch grace, modal close, and account flush while preventing UI-thread quit deadlocks.
+	codexSwitchCloseWaitVA = uint64(0x140A15FCA)
+	codexTelemStopWaitVA   = uint64(0x1409F44F8)
+	appCloseCodexWgWaitVA  = uint64(0x140A71420)
+	appCloseMainWgWaitVA   = uint64(0x140A716AA)
 )
 
 type codePatchSite struct {
@@ -94,6 +102,30 @@ var (
 			va:      removeAccountDeleteDiscoveredVA,
 			orig:    mustHex("488b442468488b5c2450488b4c243031ffe8a126fdff"),
 			patched: mustHex("488b442468488b5c2450488b4c243031ffe8e142fdff"),
+		},
+		{
+			name:    "CodexSwitchCloseWait",
+			va:      codexSwitchCloseWaitVA,
+			orig:    mustHex("e8919c68ff"),
+			patched: mustHex("9090909090"),
+		},
+		{
+			name:    "CodexTelemStopWait",
+			va:      codexTelemStopWaitVA,
+			orig:    mustHex("e863b76aff"),
+			patched: mustHex("9090909090"),
+		},
+		{
+			name:    "AppCloseCodexWgWait",
+			va:      appCloseCodexWgWaitVA,
+			orig:    mustHex("e83be862ff"),
+			patched: mustHex("9090909090"),
+		},
+		{
+			name:    "AppCloseMainWgWait",
+			va:      appCloseMainWgWaitVA,
+			orig:    mustHex("e8b1e562ff"),
+			patched: mustHex("9090909090"),
 		},
 	}
 

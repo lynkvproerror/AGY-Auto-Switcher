@@ -58,6 +58,7 @@ func main() {
 		cleanupDrafts = flag.Bool("cleanup-drafts", false, "Dọn ngay toàn bộ thẻ nháp [Cần OAuth] rồi thoát")
 		importFile    = flag.String("import-file", "", "Đường dẫn tệp chứa refresh_token / JSON cần nạp hàng loạt")
 		proxyURL      = flag.String("proxy", "", "Proxy HTTP/HTTPS tùy chọn (VD: http://127.0.0.1:7890)")
+		watchPro      = flag.Bool("watch-pro", false, "Tự thoát Booster khi AGY_Auto_Switcher_Pro.exe đóng (tự bật khi chạy --production)")
 	)
 	flag.Parse()
 
@@ -197,10 +198,37 @@ func main() {
 		_ = openBrowserURL(uiURL)
 	}
 
+	shutdownReq := make(chan string, 1)
+	requestShutdown := func(reason string) {
+		select {
+		case shutdownReq <- reason:
+		default:
+		}
+	}
+
+	if *production || *watchPro {
+		proWatcher := &guiwatch.ProExitWatcher{
+			PollInterval:  500 * time.Millisecond,
+			MissThreshold: 2,
+			CheckAlive: func() (bool, error) {
+				return idlegate.HasProcessRunning("AGY_Auto_Switcher_Pro.exe")
+			},
+			OnProExited: func() {
+				requestShutdown("AGY_Auto_Switcher_Pro.exe đã đóng")
+			},
+		}
+		go proWatcher.Run(watchCtx)
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		requestShutdown("nhận tín hiệu dừng")
+	}()
+	go func() {
+		reason := <-shutdownReq
+		fmt.Printf("[INFO] AGY OAuth Booster đang dừng (%s)...\n", reason)
 		cancelWatch()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

@@ -22,8 +22,8 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("BuildProBinary failed: %v", err)
 	}
-	if res.PatchedSites != 12 {
-		t.Fatalf("expected 12 patched sites (5 code + 5 text/branding + 2 icon packs), got %d", res.PatchedSites)
+	if res.PatchedSites != 16 {
+		t.Fatalf("expected 16 patched sites (9 code + 5 text/branding + 2 icon packs), got %d", res.PatchedSites)
 	}
 	if !IsFullyPatchedProBinary(dstExe) {
 		t.Fatalf("expected IsFullyPatchedProBinary(%s) == true", dstExe)
@@ -68,6 +68,26 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	wantSite8, _ := hex.DecodeString("488b442468488b5c2450488b4c243031ffe8e142fdff")
 	if !bytes.Equal(raw[off8:off8+uint32(len(wantSite8))], wantSite8) {
 		t.Fatalf("Site 8 bytes mismatch: got %x want %x", raw[off8:off8+uint32(len(wantSite8))], wantSite8)
+	}
+
+	// Verify Sites 9-12: unbounded WaitGroup.Wait() calls during Close/Stop are NOPed cleanly
+	nop5 := []byte{0x90, 0x90, 0x90, 0x90, 0x90}
+	for _, tc := range []struct {
+		name string
+		va   uint64
+	}{
+		{"CodexSwitchCloseWait", 0x140A15FCA},
+		{"CodexTelemStopWait", 0x1409F44F8},
+		{"AppCloseCodexWgWait", 0x140A71420},
+		{"AppCloseMainWgWait", 0x140A716AA},
+	} {
+		off, err := vaToFileOffset(raw, tc.va)
+		if err != nil {
+			t.Fatalf("vaToFileOffset(%s): %v", tc.name, err)
+		}
+		if !bytes.Equal(raw[off:off+5], nop5) {
+			t.Fatalf("%s bytes mismatch: got %x want %x", tc.name, raw[off:off+5], nop5)
+		}
 	}
 
 	// Verify idempotency on second pass

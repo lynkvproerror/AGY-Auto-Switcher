@@ -310,7 +310,7 @@ func defaultQueryLiveTurns(freshSince time.Time) (int, string, error) {
 		seenActive := map[string]bool{}
 		anySucceeded := false
 		for _, hub := range hubs {
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 			ids, err := QueryCascadeTrajectoriesRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken, freshSince)
 			cancel()
 			if err != nil {

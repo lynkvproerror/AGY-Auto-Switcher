@@ -5,9 +5,9 @@
 - **Created:** `2026-11-29`
 
 ## Objective (What & Why)
-- **What:** Fix the two causes that prevented auto-switching when an account hit `1%` quota during/around active sessions:
-  1. **Live `executorLoopStatus` Verification (`StreamAgentStateUpdates`):** Filter candidate `RUNNING` trajectories from `GetAllCascadeTrajectories` through a fast `StreamAgentStateUpdates` Connect-RPC frame check inspecting `update.executorLoopStatus` so dormant/orphan conversations (e.g. `NO_TOOL_CALL` / unhydrated historical threads) never hold Safe Idle-Gate locked unnecessarily.
-  2. **Extended AutoSwitch Busy Retry Window (`3 -> 120` iterations = `240s`):** Expand `OnTelemetryUpdate`'s Safe Idle-Gate retry cap in `AGY_Auto_Switcher_Pro.exe` from `3 * 2s = 6s` to `120 * 2s = 240s`, allowing AutoSwitch to wait safely until an active `RAN`/chat turn finishes and then switch within `<= 2s` instead of giving up after `6s`.
+- **What:** Fix the slow `1%` auto-switch delay & fallback congestion cleanly:
+  1. **Expanded AutoSwitch Busy Retry Window (`3 -> 120` iterations = `240s`):** Expand `OnTelemetryUpdate`'s Safe Idle-Gate retry cap in `AGY_Auto_Switcher_Pro.exe` from `3 * 2s = 6s` to `120 * 2s = 240s`, allowing AutoSwitch to wait safely until an active `RAN`/chat turn finishes and then switch within `<= 2s` instead of aborting after `6s`.
+  2. **Lightweight Unary LS-RPC Timeout (`1200ms`) Without Stream Contention:** Keep `QueryCascadeTrajectoriesRPC` purely unary (`GetAllCascadeTrajectories`) with a `1200ms` RPC budget (avoiding heavy `StreamAgentStateUpdates` rehydration locks on large trajectories) so `language_server_rpc` stays fast and reliable.
 - **Why:** Previously, a dormant background conversation kept Safe Idle-Gate locked while `OnTelemetryUpdate` aborted its switch attempt after only 6 seconds of `ErrSwitchGateBusy`, leaving accounts sitting at `1%` until the next long telemetry cycle or forcing a manual switch.
 - **Target Users:** AGY Auto Switcher operators relying on hands-free AutoSwitch (`<= 2%`) alongside Safe Idle-Gate protection.
 
@@ -17,10 +17,7 @@
 - **Never do:** Suppress active `RUNNING` turns just to switch faster; commit binaries or PII.
 
 ## Acceptance Criteria (Given / When / Then)
-- **AC-1 (`StreamAgentStateUpdates` `executorLoopStatus` Filtering):** Given candidate `RUNNING` conversations returned by `GetAllCascadeTrajectories`, when `QueryCascadeTrajectoriesRPC` queries `StreamAgentStateUpdates`, then:
-  - Conversations returning `executorLoopStatus = CASCADE_RUN_STATUS_RUNNING` remain active (`true`).
-  - Conversations returning `executorLoopStatus = CASCADE_RUN_STATUS_IDLE` / `WAITING` or timing out cleanly (`350ms` unhydrated dormant thread) are excluded (`false`).
-  - Servers returning `404`/`405`/`501` (streaming unimplemented) fall back safely to `true`.
+- **AC-1 (Fast Unary `GetAllCascadeTrajectories` Without Stream Contention):** Given a live `language_server` hub answering `GetAllCascadeTrajectories`, when `defaultQueryLiveTurns` queries with a `1200ms` budget without opening heavy `StreamAgentStateUpdates` rehydration streams every poll tick, then `turn_source` remains `language_server_rpc` reliably with zero rehydration stall.
 - **AC-2 (Extended Busy Retry Window in `patcher.go`):** Given stock `AS_Auto_Switcher.exe`, when `BuildProBinary` runs, then both retry limit instructions inside `_AutomationController_OnTelemetryUpdate_func1` (`0x1409E4919` and `0x1409E4963`) are updated from `cmp rcx, 3` (`0x03`) to `cmp rcx, 120` (`0x78`), bringing total verified patch sites idempotently from `16` to `18` (`11` code + `5` text/branding + `2` icon packs) while `--version` passes.
 
 ## Clarifications & Open Questions

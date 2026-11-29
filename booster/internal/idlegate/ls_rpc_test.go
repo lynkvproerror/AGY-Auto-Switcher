@@ -2,9 +2,7 @@ package idlegate
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -113,86 +111,5 @@ func TestHybridTurnDetector_UsesRPCFirstAndFallsBackToSQLite(t *testing.T) {
 	stFB := detFallback.Probe()
 	if !stFB.Busy || stFB.ActiveTurnCount != 1 || stFB.TurnSource != TurnSourceSQLiteFallback {
 		t.Fatalf("expected SQLite fallback state, got %+v", stFB)
-	}
-}
-
-func TestQueryCascadeTrajectoriesRPC_FiltersByStreamExecutorLoopStatusAndTimeout(t *testing.T) {
-	now := time.Now().UTC()
-	tsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"trajectorySummaries": map[string]any{
-					"c-real-running": map[string]any{
-						"status":           "CASCADE_RUN_STATUS_RUNNING",
-						"lastModifiedTime": now.Add(-5 * time.Second).Format(time.RFC3339Nano),
-					},
-					"c-loop-idle": map[string]any{
-						"status":           "CASCADE_RUN_STATUS_RUNNING",
-						"lastModifiedTime": now.Add(-5 * time.Second).Format(time.RFC3339Nano),
-					},
-					"c-dormant-timeout": map[string]any{
-						"status":           "CASCADE_RUN_STATUS_RUNNING",
-						"lastModifiedTime": now.Add(-5 * time.Second).Format(time.RFC3339Nano),
-					},
-				},
-			})
-		case "/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates":
-			hdr := make([]byte, 5)
-			if _, err := io.ReadFull(r.Body, hdr); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			ln := binary.BigEndian.Uint32(hdr[1:5])
-			reqPayload := make([]byte, ln)
-			if _, err := io.ReadFull(r.Body, reqPayload); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			var req struct {
-				ConversationID string `json:"conversationId"`
-			}
-			_ = json.Unmarshal(reqPayload, &req)
-
-			var loopStatus string
-			switch req.ConversationID {
-			case "c-real-running":
-				loopStatus = "CASCADE_RUN_STATUS_RUNNING"
-			case "c-loop-idle":
-				loopStatus = "CASCADE_RUN_STATUS_IDLE"
-			case "c-dormant-timeout":
-				// Sleep past checkAgentLoopActiveRPC 350ms deadline (like dormant ae4cdd0f)
-				select {
-				case <-r.Context().Done():
-				case <-time.After(600 * time.Millisecond):
-				}
-				return
-			}
-
-			respRaw, _ := json.Marshal(map[string]any{
-				"update": map[string]any{
-					"conversationId":     req.ConversationID,
-					"status":             "CASCADE_RUN_STATUS_RUNNING",
-					"executorLoopStatus": loopStatus,
-				},
-			})
-			var frame [5]byte
-			frame[0] = 0
-			binary.BigEndian.PutUint32(frame[1:5], uint32(len(respRaw)))
-			w.Header().Set("Content-Type", "application/connect+json")
-			_, _ = w.Write(frame[:])
-			_, _ = w.Write(respRaw)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer tsSrv.Close()
-
-	ids, err := QueryCascadeTrajectoriesRPC(context.Background(), tsSrv.URL, "secret-csrf", now.Add(-90*time.Second))
-	if err != nil {
-		t.Fatalf("QueryCascadeTrajectoriesRPC failed: %v", err)
-	}
-	if len(ids) != 1 || ids[0] != "c-real-running" {
-		t.Fatalf("expected only [c-real-running] after StreamAgentStateUpdates filtering, got %v", ids)
 	}
 }

@@ -3,7 +3,6 @@ package idlegate
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,7 +20,7 @@ const (
 )
 
 var sharedRPCHTTPClient = &http.Client{
-	Timeout: 600 * time.Millisecond,
+	Timeout: 1500 * time.Millisecond,
 }
 
 // LanguageServerHub describes a live Antigravity language_server Connect-RPC endpoint discovered on disk.
@@ -146,7 +145,7 @@ func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken 
 		return nil, err
 	}
 
-	var candidates []string
+	var active []string
 	for id, traj := range parsed.TrajectorySummaries {
 		if !isActiveRunningCascadeStatus(traj.Status) {
 			continue
@@ -157,98 +156,8 @@ func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken 
 				continue
 			}
 		}
-		candidates = append(candidates, id)
+		active = append(active, id)
 	}
-	sort.Strings(candidates)
-
-	active := make([]string, 0, len(candidates))
-	for _, id := range candidates {
-		if checkAgentLoopActiveRPC(ctx, baseURL, csrfToken, id) {
-			active = append(active, id)
-		}
-	}
+	sort.Strings(active)
 	return active, nil
-}
-
-type streamAgentStateResponse struct {
-	Update *struct {
-		Status             string `json:"status"`
-		ExecutorLoopStatus string `json:"executorLoopStatus"`
-	} `json:"update"`
-}
-
-// checkAgentLoopActiveRPC queries the first Connect-RPC frame of StreamAgentStateUpdates
-// with a short 350ms deadline so dormant/unhydrated historical threads (that report RUNNING
-// in summary tables without an active executor loop) do not hold Safe Idle-Gate locked.
-func checkAgentLoopActiveRPC(ctx context.Context, baseURL, csrfToken, conversationID string) bool {
-	payload, err := json.Marshal(map[string]any{
-		"conversationId": conversationID,
-		"subscriberId":   "idlegate-probe",
-	})
-	if err != nil {
-		return true
-	}
-
-	var frame bytes.Buffer
-	var hdr [5]byte
-	hdr[0] = 0
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(payload)))
-	frame.Write(hdr[:])
-	frame.Write(payload)
-
-	subCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
-	defer cancel()
-
-	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") +
-		"/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates"
-	req, err := http.NewRequestWithContext(subCtx, http.MethodPost, endpoint, &frame)
-	if err != nil {
-		return true
-	}
-	req.Header.Set("Content-Type", "application/connect+json")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	req.Header.Set("X-Csrf-Token", csrfToken)
-	req.Header.Set("x-codeium-csrf-token", csrfToken)
-
-	resp, err := sharedRPCHTTPClient.Do(req)
-	if err != nil {
-		// Timeout waiting for initial frame -> dormant/unmounted thread (not actively executing).
-		return false
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound ||
-		resp.StatusCode == http.StatusMethodNotAllowed ||
-		resp.StatusCode == http.StatusNotImplemented {
-		// Streaming endpoint absent (e.g. older mocks) -> keep GetAllCascadeTrajectories decision.
-		return true
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false
-	}
-
-	var respHdr [5]byte
-	if _, err := io.ReadFull(resp.Body, respHdr[:]); err != nil {
-		return false
-	}
-	frameLen := binary.BigEndian.Uint32(respHdr[1:5])
-	if frameLen == 0 || frameLen > 4*1024*1024 {
-		return false
-	}
-	frameBody := make([]byte, frameLen)
-	if _, err := io.ReadFull(resp.Body, frameBody); err != nil {
-		return false
-	}
-
-	var parsed streamAgentStateResponse
-	if json.Unmarshal(frameBody, &parsed) != nil || parsed.Update == nil {
-		return true
-	}
-	if strings.TrimSpace(parsed.Update.ExecutorLoopStatus) != "" {
-		return isActiveRunningCascadeStatus(parsed.Update.ExecutorLoopStatus)
-	}
-	if strings.TrimSpace(parsed.Update.Status) != "" {
-		return isActiveRunningCascadeStatus(parsed.Update.Status)
-	}
-	return true
 }

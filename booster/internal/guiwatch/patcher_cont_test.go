@@ -22,8 +22,8 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("BuildProBinary failed: %v", err)
 	}
-	if res.PatchedSites != 18 {
-		t.Fatalf("expected 18 patched sites (11 code + 5 text/branding + 2 icon packs), got %d", res.PatchedSites)
+	if res.PatchedSites != 20 {
+		t.Fatalf("expected 20 patched sites (12 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
 	}
 	if !IsFullyPatchedProBinary(dstExe) {
 		t.Fatalf("expected IsFullyPatchedProBinary(%s) == true", dstExe)
@@ -107,6 +107,19 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	want14, _ := hex.DecodeString("4883f9780f8478ffffff")
 	if !bytes.Equal(raw[off14:off14+uint32(len(want14))], want14) {
 		t.Fatalf("Site 14 bytes mismatch: got %x want %x", raw[off14:off14+uint32(len(want14))], want14)
+	}
+
+	// Verify 10% (0.10) quota threshold float64 at 0x1413A93E0 and "<=10%" diagnostic strings
+	offThresh, err := vaToFileOffset(raw, 0x1413A93E0)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(QuotaDepleteThreshold10Pct): %v", err)
+	}
+	want10Pct, _ := hex.DecodeString("9a9999999999b93f")
+	if !bytes.Equal(raw[offThresh:offThresh+8], want10Pct) {
+		t.Fatalf("0x1413A93E0 threshold bytes mismatch: got %x want %x", raw[offThresh:offThresh+8], want10Pct)
+	}
+	if !bytes.Contains(raw, []byte("<=10%")) || bytes.Contains(raw, []byte("<= 2%")) {
+		t.Fatalf("expected <=10%% strings and zero <= 2%% strings in patched binary")
 	}
 
 	// Verify idempotency on second pass

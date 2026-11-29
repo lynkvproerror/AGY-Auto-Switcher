@@ -62,6 +62,11 @@ const (
 	// so AutoSwitch waits through active RAN/chat turns instead of aborting after 6 seconds.
 	autoSwitchBusyRetryMaxEnterVA = uint64(0x1409E4919)
 	autoSwitchBusyRetryMaxExitVA  = uint64(0x1409E4963)
+
+	// Site 15: .rdata float64 constant 0.02 (0x1413A93E0, file offset 0x13A79E0), referenced
+	// across Antigravity model_quota/sorter/telemetry-cache & Codex evaluator depletion checks.
+	// Raise from 0.02 (2%) -> 0.10 (10%) = 9a9999999999b93f.
+	quotaDepleteThresholdVA = uint64(0x1413A93E0)
 )
 
 type codePatchSite struct {
@@ -145,6 +150,12 @@ var (
 			orig:    mustHex("4883f9030f8478ffffff"),
 			patched: mustHex("4883f9780f8478ffffff"),
 		},
+		{
+			name:    "QuotaDepleteThreshold10Pct",
+			va:      quotaDepleteThresholdVA,
+			orig:    mustHex("7b14ae47e17a943f"),
+			patched: mustHex("9a9999999999b93f"),
+		},
 	}
 
 	textPatchSites = []textPatchSite{
@@ -172,6 +183,11 @@ var (
 			errLabel: "chuỗi tiêu đề cửa sổ chính ⚡ AS Auto Switcher",
 			orig:     []byte("\xe2\x9a\xa1 AS Auto Switcher"),
 			patched:  []byte("\xe2\x9a\xa1AGY Auto Switcher"),
+		},
+		{
+			errLabel: "ngưỡng thông báo quota <=10%",
+			orig:     []byte("<= 2%"),
+			patched:  []byte("<=10%"),
 		},
 	}
 

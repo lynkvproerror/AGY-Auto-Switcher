@@ -74,7 +74,7 @@ func NewDetector(opts ...DetectorOption) *Detector {
 		scanProcs:       defaultScanProcesses,
 		queryTurns:      defaultQueryRunningTurns,
 		clock:           time.Now,
-		turnFreshWindow: 10 * time.Minute,
+		turnFreshWindow: 3 * time.Minute,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -175,10 +175,22 @@ func isPermanentSidecarCommand(cmdLine string) bool {
 	return false
 }
 
-func isRanRunnerName(exeName string) bool {
+func isRanShellName(exeName string) bool {
 	base := strings.ToLower(strings.TrimSpace(filepath.Base(exeName)))
 	switch base {
-	case "pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe", "sh.exe", "zsh.exe", "wsl.exe",
+	case "pwsh.exe", "powershell.exe", "bash.exe", "sh.exe", "zsh.exe", "wsl.exe":
+		return true
+	}
+	return false
+}
+
+func isRanRunnerName(exeName string) bool {
+	if isRanShellName(exeName) {
+		return true
+	}
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(exeName)))
+	switch base {
+	case "cmd.exe",
 		"python.exe", "python3.exe", "py.exe",
 		"go.exe", "cargo.exe", "rustc.exe", "node.exe", "npm.exe", "npx.exe", "pnpm.exe", "bun.exe",
 		"pytest.exe", "dotnet.exe", "msbuild.exe", "make.exe", "cmake.exe", "ninja.exe", "git.exe":
@@ -203,10 +215,12 @@ func findActiveRanPIDs(procs []ProcessInfo) []uint32 {
 		return nil
 	}
 
-	// Traverse descendants of each language_server process; prune permanent sidecar subtrees.
+	// Traverse descendants of each language_server process; prune permanent sidecar/MCP subtrees
+	// and unreadable cross-IL non-shell helpers (never misclassify permanent MCP node/python processes as RAN).
 	type queueItem struct {
-		proc        ProcessInfo
-		insideSide  bool
+		proc           ProcessInfo
+		insideSide     bool
+		insideRanShell bool
 	}
 	visited := make(map[uint32]bool)
 	queue := make([]queueItem, 0, 16)
@@ -229,17 +243,24 @@ func findActiveRanPIDs(procs []ProcessInfo) []uint32 {
 
 		if isIgnoredHelperName(p.ExeName) {
 			for _, ch := range byParent[p.PID] {
-				queue = append(queue, queueItem{proc: ch, insideSide: cur.insideSide})
+				queue = append(queue, queueItem{proc: ch, insideSide: cur.insideSide, insideRanShell: cur.insideRanShell})
 			}
 			continue
 		}
 
 		isSidecar := cur.insideSide || isPermanentHelperExecutable(p.ExeName) || isPermanentSidecarCommand(p.CommandLine)
+		isShell := !isSidecar && isRanShellName(p.ExeName)
+		nextInsideRan := !isSidecar && (cur.insideRanShell || isShell)
+
 		if !isSidecar && isRanRunnerName(p.ExeName) {
-			ranPIDs = append(ranPIDs, p.PID)
+			// Command shells (pwsh/powershell/bash) and their descendants always count as RAN;
+			// direct non-shell processes require a readable non-MCP CommandLine.
+			if isShell || cur.insideRanShell || strings.TrimSpace(p.CommandLine) != "" {
+				ranPIDs = append(ranPIDs, p.PID)
+			}
 		}
 		for _, ch := range byParent[p.PID] {
-			queue = append(queue, queueItem{proc: ch, insideSide: isSidecar})
+			queue = append(queue, queueItem{proc: ch, insideSide: isSidecar, insideRanShell: nextInsideRan})
 		}
 	}
 	return ranPIDs

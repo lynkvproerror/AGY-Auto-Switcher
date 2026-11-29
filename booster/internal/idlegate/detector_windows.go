@@ -195,8 +195,10 @@ func enrichLanguageServerDescendantCmdLines(procs []ProcessInfo, livePIDs map[ui
 	cmdByPID := make(map[uint32]string, len(rows))
 	cmdCacheMu.Lock()
 	for _, r := range rows {
-		cmdCache[r.ProcessID] = r.CommandLine
-		cmdByPID[r.ProcessID] = r.CommandLine
+		if strings.TrimSpace(r.CommandLine) != "" {
+			cmdCache[r.ProcessID] = r.CommandLine
+			cmdByPID[r.ProcessID] = r.CommandLine
+		}
 	}
 	cmdCacheMu.Unlock()
 

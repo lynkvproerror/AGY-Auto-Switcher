@@ -73,6 +73,39 @@ func TestDetector_IdentifiesActiveRanAndIgnoresSidecarHelpers(t *testing.T) {
 			t.Fatalf("expected BUSY with ActiveTurnCount=1, got %+v", stFresh)
 		}
 	})
+
+	t.Run("ignores unreadable cross-IL MCP processes with empty CommandLine but still detects RAN shells", func(t *testing.T) {
+		procsIdleCrossIL := []ProcessInfo{
+			{PID: 21280, PPID: 15928, ExeName: "language_server.exe"},
+			{PID: 46388, PPID: 21280, ExeName: "node.exe", CommandLine: ""},
+			{PID: 47288, PPID: 21280, ExeName: "python.exe", CommandLine: ""},
+			{PID: 36032, PPID: 21280, ExeName: "node.exe", CommandLine: ""},
+			{PID: 9436, PPID: 21280, ExeName: "cmd.exe", CommandLine: ""},
+			{PID: 34576, PPID: 9436, ExeName: "node.exe", CommandLine: ""},
+		}
+		detIdle := NewDetector(
+			WithProcessScanner(func() ([]ProcessInfo, error) { return procsIdleCrossIL, nil }),
+			WithTurnQuerier(func(time.Time) (int, error) { return 0, nil }),
+			WithClock(func() time.Time { return now }),
+		)
+		if st := detIdle.Probe(); st.Busy || len(st.ActiveRanPIDs) != 0 {
+			t.Fatalf("expected IDLE when only unreadable cross-IL MCP processes exist, got Busy=%v pids=%v", st.Busy, st.ActiveRanPIDs)
+		}
+
+		procsRanCrossIL := append(procsIdleCrossIL,
+			ProcessInfo{PID: 50880, PPID: 21280, ExeName: "pwsh.exe", CommandLine: ""},
+			ProcessInfo{PID: 51111, PPID: 50880, ExeName: "python.exe", CommandLine: ""},
+		)
+		detRan := NewDetector(
+			WithProcessScanner(func() ([]ProcessInfo, error) { return procsRanCrossIL, nil }),
+			WithTurnQuerier(func(time.Time) (int, error) { return 0, nil }),
+			WithClock(func() time.Time { return now }),
+		)
+		stRan := detRan.Probe()
+		if !stRan.Busy || len(stRan.ActiveRanPIDs) != 2 {
+			t.Fatalf("expected BUSY with 2 PIDs (pwsh + child python), got Busy=%v pids=%v", stRan.Busy, stRan.ActiveRanPIDs)
+		}
+	})
 }
 
 func TestQueryConversationDB_WinsqliteWAL(t *testing.T) {

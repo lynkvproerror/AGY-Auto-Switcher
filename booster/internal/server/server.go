@@ -1,9 +1,12 @@
 package server
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"net/http"
+	"strconv"
+	"time"
 
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
@@ -22,6 +25,7 @@ type Server struct {
 	flow          *oauthflow.Manager
 	idleGate      *idlegate.Gate
 	deleteTracker *vault.DeleteSyncTracker
+	healthMonitor *vault.HealthMonitor
 	openBrowser   BrowserOpener
 }
 
@@ -42,6 +46,11 @@ func (s *Server) SetIdleGate(gate *idlegate.Gate) {
 // SetDeleteTracker attaches the cross-store deletion propagation tracker to the HTTP server.
 func (s *Server) SetDeleteTracker(tracker *vault.DeleteSyncTracker) {
 	s.deleteTracker = tracker
+}
+
+// SetHealthMonitor attaches the background token health monitor to the HTTP server.
+func (s *Server) SetHealthMonitor(monitor *vault.HealthMonitor) {
+	s.healthMonitor = monitor
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -89,6 +98,10 @@ func (s *Server) Handler() http.Handler {
 			st := s.idleGate.Status()
 			gateStatus = &st
 		}
+		var tokenHealth map[string]vault.TokenHealth
+		if s.healthMonitor != nil {
+			tokenHealth = s.healthMonitor.Snapshot()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -97,7 +110,38 @@ func (s *Server) Handler() http.Handler {
 			"last_authorized": lastSummary,
 			"last_error":      lastErr,
 			"idle_gate":       gateStatus,
+			"token_health":    tokenHealth,
 		})
+	})
+
+	mux.HandleFunc("/api/idle-gate/wait-idle", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.idleGate == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Safe Idle-Gate chưa được khởi tạo"})
+			return
+		}
+		timeoutMs := 30000
+		if raw := r.URL.Query().Get("timeout_ms"); raw != "" {
+			if parsed, convErr := strconv.Atoi(raw); convErr == nil {
+				if parsed < 50 {
+					parsed = 50
+				} else if parsed > 60000 {
+					parsed = 60000
+				}
+				timeoutMs = parsed
+			}
+		}
+		waitCtx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+		defer cancel()
+		st, ok := s.idleGate.WaitUntilIdle(waitCtx)
+		if !ok {
+			writeJSON(w, http.StatusRequestTimeout, st)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	mux.HandleFunc("/api/idle-gate", func(w http.ResponseWriter, r *http.Request) {
@@ -234,6 +278,27 @@ func (s *Server) Handler() http.Handler {
 			s.deleteTracker.MarkDeleted(res.Email)
 		}
 		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("/api/accounts/check-health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.healthMonitor == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "HealthMonitor chưa được khởi tạo"})
+			return
+		}
+		req := struct {
+			Force *bool `json:"force"`
+		}{}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		force := true
+		if req.Force != nil {
+			force = *req.Force
+		}
+		snap := s.healthMonitor.CheckAll(r.Context(), force)
+		writeJSON(w, http.StatusOK, map[string]any{"token_health": snap})
 	})
 
 	return mux

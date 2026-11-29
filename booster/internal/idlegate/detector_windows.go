@@ -3,11 +3,8 @@
 package idlegate
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -29,7 +26,11 @@ var (
 	procCreateToolhelp32Snap = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW      = kernel32.NewProc("Process32FirstW")
 	procProcess32NextW       = kernel32.NewProc("Process32NextW")
+	procOpenProcess          = kernel32.NewProc("OpenProcess")
 	procCloseHandle          = kernel32.NewProc("CloseHandle")
+
+	ntdll                         = system32DLL("ntdll.dll")
+	procNtQueryInformationProcess = ntdll.NewProc("NtQueryInformationProcess")
 
 	winsqlite3            = system32DLL("winsqlite3.dll")
 	procSQLiteOpenV2      = winsqlite3.NewProc("sqlite3_open_v2")
@@ -188,51 +189,83 @@ func enrichLanguageServerDescendantCmdLines(procs []ProcessInfo, livePIDs map[ui
 		return
 	}
 
-	pidFilters := make([]string, 0, len(needQuery))
+	cmdByPID := make(map[uint32]string, len(needQuery))
 	for _, idx := range needQuery {
-		pidFilters = append(pidFilters, fmt.Sprintf("ProcessId=%d", procs[idx].PID))
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	psCmd := fmt.Sprintf(
-		"Get-CimInstance Win32_Process -Filter '%s' | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
-		strings.Join(pidFilters, " OR "),
-	)
-	out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psCmd).Output()
-	if err != nil {
-		return
-	}
-
-	type wmiRow struct {
-		ProcessID   uint32 `json:"ProcessId"`
-		CommandLine string `json:"CommandLine"`
-	}
-	var rows []wmiRow
-	trimmed := strings.TrimSpace(string(out))
-	if strings.HasPrefix(trimmed, "[") {
-		_ = json.Unmarshal([]byte(trimmed), &rows)
-	} else if strings.HasPrefix(trimmed, "{") {
-		var single wmiRow
-		if json.Unmarshal([]byte(trimmed), &single) == nil {
-			rows = append(rows, single)
-		}
-	}
-
-	cmdByPID := make(map[uint32]string, len(rows))
-	cmdCacheMu.Lock()
-	for _, r := range rows {
-		if strings.TrimSpace(r.CommandLine) != "" {
-			cmdCache[r.ProcessID] = r.CommandLine
-			cmdByPID[r.ProcessID] = r.CommandLine
-		}
-	}
-	cmdCacheMu.Unlock()
-
-	for _, idx := range needQuery {
-		if cmd, ok := cmdByPID[procs[idx].PID]; ok {
+		if cmd := queryProcessCommandLineWin32(procs[idx].PID); cmd != "" {
+			cmdByPID[procs[idx].PID] = cmd
 			procs[idx].CommandLine = cmd
 		}
 	}
+	if len(cmdByPID) == 0 {
+		return
+	}
+
+	cmdCacheMu.Lock()
+	for pid, cmd := range cmdByPID {
+		cmdCache[pid] = cmd
+	}
+	cmdCacheMu.Unlock()
+}
+
+type unicodeStringWin32 struct {
+	Length        uint16
+	MaximumLength uint16
+	Buffer        uintptr
+}
+
+// queryProcessCommandLineWin32 reads a live process command line directly via Win32
+// OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + NtQueryInformationProcess(ProcessCommandLineInformation=60),
+// eliminating PowerShell/WMI process spawns.
+func queryProcessCommandLineWin32(pid uint32) string {
+	const (
+		processQueryLimitedInfo = 0x1000
+		processCmdLineInfoClass = 60
+		statusSuccess           = uint32(0x00000000)
+		statusInfoLengthMismatch = uint32(0xC0000004)
+		statusBufferTooSmall    = uint32(0xC0000023)
+	)
+	if pid == 0 {
+		return ""
+	}
+	handle, _, _ := procOpenProcess.Call(processQueryLimitedInfo, 0, uintptr(pid))
+	if handle == 0 {
+		return ""
+	}
+	defer procCloseHandle.Call(handle)
+
+	buf := make([]byte, 4096)
+	var retLen uint32
+	for attempt := 0; attempt < 2; attempt++ {
+		st, _, _ := procNtQueryInformationProcess.Call(
+			handle,
+			processCmdLineInfoClass,
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			uintptr(unsafe.Pointer(&retLen)),
+		)
+		status := uint32(st)
+		if status == statusInfoLengthMismatch || status == statusBufferTooSmall {
+			if retLen > uint32(len(buf)) && retLen <= 256*1024 {
+				buf = make([]byte, retLen)
+				continue
+			}
+			return ""
+		}
+		if status != statusSuccess {
+			return ""
+		}
+		us := (*unicodeStringWin32)(unsafe.Pointer(&buf[0]))
+		if us.Length == 0 || us.Buffer == 0 {
+			return ""
+		}
+		charCount := int(us.Length / 2)
+		if charCount <= 0 || charCount > 32768 {
+			return ""
+		}
+		utf16Slice := unsafe.Slice((*uint16)(unsafe.Pointer(us.Buffer)), charCount)
+		return strings.TrimSpace(syscall.UTF16ToString(utf16Slice))
+	}
+	return ""
 }
 
 func defaultConversationDBPath() string {
@@ -285,7 +318,7 @@ func QueryActiveRunningTurns(dbPath string, freshSince time.Time) (int, error) {
 
 	_, _, _ = procSQLiteBusyTimeout.Call(db, 200)
 
-	query := "SELECT last_modified_time FROM conversation_summaries WHERE status = 'CASCADE_RUN_STATUS_RUNNING' AND killed = 0\x00"
+	query := "SELECT last_modified_time FROM conversation_summaries WHERE status = 'CASCADE_RUN_STATUS_RUNNING' AND killed = 0 AND not_fully_idle != 0\x00"
 	queryBytes := []byte(query)
 
 	var stmt uintptr
@@ -296,6 +329,17 @@ func QueryActiveRunningTurns(dbPath string, freshSince time.Time) (int, error) {
 		uintptr(unsafe.Pointer(&stmt)),
 		0,
 	)
+	if rc != sqliteOK || stmt == 0 {
+		// Fallback for older schemas lacking not_fully_idle column.
+		fallbackQuery := []byte("SELECT last_modified_time FROM conversation_summaries WHERE status = 'CASCADE_RUN_STATUS_RUNNING' AND killed = 0\x00")
+		rc, _, _ = procSQLitePrepareV2.Call(
+			db,
+			uintptr(unsafe.Pointer(&fallbackQuery[0])),
+			uintptr(len(fallbackQuery)-1),
+			uintptr(unsafe.Pointer(&stmt)),
+			0,
+		)
+	}
 	if rc != sqliteOK || stmt == 0 {
 		return 0, fmt.Errorf("sqlite3_prepare_v2 rc=%d", rc)
 	}

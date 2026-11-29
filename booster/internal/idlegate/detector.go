@@ -74,7 +74,7 @@ func NewDetector(opts ...DetectorOption) *Detector {
 		scanProcs:       defaultScanProcesses,
 		queryTurns:      defaultQueryRunningTurns,
 		clock:           time.Now,
-		turnFreshWindow: 3 * time.Minute,
+		turnFreshWindow: 90 * time.Second,
 	}
 	for _, opt := range opts {
 		if opt != nil {

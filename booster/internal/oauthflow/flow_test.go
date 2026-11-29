@@ -3,6 +3,7 @@ package oauthflow_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -189,5 +190,33 @@ func TestBatchImportPlainAndCockpitJSON(t *testing.T) {
 	}
 	if report.Imported[0].Email != "acc1@gmail.com" || report.Imported[1].Email != "acc2@gmail.com" {
 		t.Fatalf("unexpected imported emails: %+v", report.Imported)
+	}
+}
+
+func TestRefreshAccessToken_DistinguishesValidRevokedAndNetworkError(t *testing.T) {
+	mockSrv := newMockGoogleServer(t)
+	mgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "mock-client-id.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-mock_secret_28_chars_12345678",
+		TokenURL:     mockSrv.URL + "/token",
+		UserInfoURL:  mockSrv.URL + "/userinfo",
+	})
+
+	acc, err := mgr.RefreshAccessToken(context.Background(), "1//valid_acc1", "")
+	if err != nil || acc.AccessToken != "ya29.refreshed_acc1" || acc.ExpiresIn != 3599 {
+		t.Fatalf("expected valid refresh, got acc=%+v err=%v", acc, err)
+	}
+
+	_, err = mgr.RefreshAccessToken(context.Background(), "1//revoked_token", "")
+	var revErr *oauthflow.TokenRefreshError
+	if !errors.As(err, &revErr) || !revErr.Revoked {
+		t.Fatalf("expected TokenRefreshError{Revoked:true}, got err=%v", err)
+	}
+
+	mockSrv.Close()
+	_, err = mgr.RefreshAccessToken(context.Background(), "1//valid_acc1", "")
+	var netErr *oauthflow.TokenRefreshError
+	if !errors.As(err, &netErr) || netErr.Revoked {
+		t.Fatalf("expected non-revoked network error when server closed, got err=%v", err)
 	}
 }

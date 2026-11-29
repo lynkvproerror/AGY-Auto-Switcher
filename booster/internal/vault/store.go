@@ -326,28 +326,103 @@ func (m *MultiStore) SaveAuthenticatedAccount(in AccountInput) error {
 	return nil
 }
 
-func extractRefreshTokenFromRaw(raw []byte) (email string, tier string, status string, savedAt float64, hasRefresh bool) {
+// StoredCredential holds token fields parsed from a stored authenticated account file.
+type StoredCredential struct {
+	Email        string
+	Tier         string
+	ProjectID    string
+	Status       string
+	SavedAt      float64
+	AccessToken  string
+	RefreshToken string
+	Expiry       time.Time
+}
+
+func parseStoredCredentialRaw(raw []byte) (StoredCredential, bool) {
 	var generic map[string]any
 	if err := json.Unmarshal(raw, &generic); err != nil {
-		return "", "", "", 0, false
+		return StoredCredential{}, false
 	}
-	email, _ = generic["email"].(string)
-	tier, _ = generic["tier"].(string)
-	status, _ = generic["status"].(string)
-	savedAt, _ = generic["saved_at"].(float64)
+	var out StoredCredential
+	out.Email, _ = generic["email"].(string)
+	out.Email = strings.ToLower(strings.TrimSpace(out.Email))
+	out.Tier, _ = generic["tier"].(string)
+	out.ProjectID, _ = generic["project_id"].(string)
+	out.Status, _ = generic["status"].(string)
+	out.SavedAt, _ = generic["saved_at"].(float64)
 
 	td, _ := generic["token_data"].(map[string]any)
 	if td != nil {
+		if at, ok := td["access_token"].(string); ok && strings.TrimSpace(at) != "" {
+			out.AccessToken = strings.TrimSpace(at)
+		}
 		if rt, ok := td["refresh_token"].(string); ok && strings.TrimSpace(rt) != "" {
-			hasRefresh = true
+			out.RefreshToken = strings.TrimSpace(rt)
 		}
 		if tk, ok := td["token"].(map[string]any); ok && tk != nil {
+			if at, ok2 := tk["access_token"].(string); ok2 && strings.TrimSpace(at) != "" {
+				out.AccessToken = strings.TrimSpace(at)
+			}
 			if rt, ok2 := tk["refresh_token"].(string); ok2 && strings.TrimSpace(rt) != "" {
-				hasRefresh = true
+				out.RefreshToken = strings.TrimSpace(rt)
+			}
+			if expStr, ok2 := tk["expiry"].(string); ok2 && strings.TrimSpace(expStr) != "" {
+				if parsed, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(expStr)); parseErr == nil {
+					out.Expiry = parsed
+				}
 			}
 		}
 	}
-	return strings.ToLower(strings.TrimSpace(email)), tier, status, savedAt, hasRefresh
+	return out, out.RefreshToken != ""
+}
+
+func extractRefreshTokenFromRaw(raw []byte) (email string, tier string, status string, savedAt float64, hasRefresh bool) {
+	cred, ok := parseStoredCredentialRaw(raw)
+	return cred.Email, cred.Tier, cred.Status, cred.SavedAt, ok
+}
+
+// ListAccountCredentials returns deduplicated stored OAuth credentials across all stores.
+func (m *MultiStore) ListAccountCredentials() ([]StoredCredential, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	byEmail := map[string]StoredCredential{}
+	for _, dir := range m.storeDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				continue
+			}
+			raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
+			if readErr != nil {
+				continue
+			}
+			cred, hasRefresh := parseStoredCredentialRaw(raw)
+			if cred.Email == "" || !hasRefresh {
+				continue
+			}
+			prev, exists := byEmail[cred.Email]
+			if !exists || cred.SavedAt > prev.SavedAt || cred.Expiry.After(prev.Expiry) {
+				if cred.Tier == "" && exists {
+					cred.Tier = prev.Tier
+				}
+				if cred.ProjectID == "" && exists {
+					cred.ProjectID = prev.ProjectID
+				}
+				byEmail[cred.Email] = cred
+			}
+		}
+	}
+
+	out := make([]StoredCredential, 0, len(byEmail))
+	for _, c := range byEmail {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
+	return out, nil
 }
 
 // Inspect scans all configured store directories and classifies authenticated accounts vs [Cần OAuth] drafts.

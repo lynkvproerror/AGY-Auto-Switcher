@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -216,5 +217,108 @@ func TestServer_DeleteAccountEndpoint(t *testing.T) {
 	}
 	if len(overview.Accounts) != 0 || len(overview.UnauthDrafts) != 0 {
 		t.Fatalf("expected empty store after complete delete, got accs=%d drafts=%d", len(overview.Accounts), len(overview.UnauthDrafts))
+	}
+}
+
+func TestServer_WaitIdleAndCheckHealthEndpoints(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), "antigravity_store")
+	vStore := vault.NewMultiStore([]string{storeDir})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "health.api@example.com",
+		AccessToken:  "ya29.old",
+		RefreshToken: "1//revoked_token",
+		Expiry:       time.Now().Add(-5 * time.Minute),
+	})
+
+	googleMux := http.NewServeMux()
+	googleMux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+	})
+	googleSrv := httptest.NewServer(googleMux)
+	defer googleSrv.Close()
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "mock-cid",
+		ClientSecret: "mock-secret",
+		TokenURL:     googleSrv.URL + "/token",
+	})
+	defer flowMgr.CancelPending()
+
+	busy := true
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) {
+			if busy {
+				return []idlegate.ProcessInfo{
+					{PID: 100, PPID: 1, ExeName: "language_server.exe"},
+					{PID: 101, PPID: 100, ExeName: "pwsh.exe"},
+				}, nil
+			}
+			return nil, nil
+		}),
+		idlegate.WithTurnQuerier(func(time.Time) (int, error) { return 0, nil }),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASBoosterWaitTest_%d`, time.Now().UnixNano()),
+		PollInterval:    20 * time.Millisecond,
+		ReleaseDebounce: 25 * time.Millisecond,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewGate: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gate.Run(ctx)
+
+	mon := vault.NewHealthMonitor(vStore, func(c context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+		return flowMgr.RefreshAccessToken(c, rt, "")
+	})
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetIdleGate(gate)
+	appSrv.SetHealthMonitor(mon)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// Wait until gate locks, then call /api/idle-gate/wait-idle asynchronously and release
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) && !gate.Status().GateLocked {
+		time.Sleep(15 * time.Millisecond)
+	}
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		busy = false
+	}()
+
+	respWait, err := http.Get(ts.URL + "/api/idle-gate/wait-idle?timeout_ms=2000")
+	if err != nil || respWait.StatusCode != 200 {
+		t.Fatalf("GET /api/idle-gate/wait-idle failed: %v %v", respWait, err)
+	}
+	var waitSt idlegate.GateStatus
+	_ = json.NewDecoder(respWait.Body).Decode(&waitSt)
+	_ = respWait.Body.Close()
+	if waitSt.Busy || waitSt.GateLocked {
+		t.Fatalf("expected wait-idle to return unlocked IDLE status, got %+v", waitSt)
+	}
+
+	// Trigger POST /api/accounts/check-health and verify "revoked" surfaces in /api/status
+	respChk, err := http.Post(ts.URL+"/api/accounts/check-health", "application/json", strings.NewReader(`{}`))
+	if err != nil || respChk.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts/check-health failed: %v %v", respChk, err)
+	}
+	_ = respChk.Body.Close()
+
+	respStatus, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statusBody struct {
+		TokenHealth map[string]vault.TokenHealth `json:"token_health"`
+	}
+	_ = json.NewDecoder(respStatus.Body).Decode(&statusBody)
+	_ = respStatus.Body.Close()
+	if statusBody.TokenHealth["health.api@example.com"].Status != vault.HealthRevoked {
+		t.Fatalf("expected revoked health status in /api/status, got %+v", statusBody.TokenHealth)
 	}
 }

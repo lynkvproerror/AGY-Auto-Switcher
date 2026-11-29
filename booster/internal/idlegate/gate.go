@@ -42,13 +42,14 @@ type Gate struct {
 	cfg      GateConfig
 	holder   *MutexHolder
 
-	mu           sync.RWMutex
-	enabled      bool
-	lastState    State
-	locked       bool
-	mutexErr     string
-	idleSince    time.Time
-	events       []TransitionEvent
+	mu        sync.RWMutex
+	enabled   bool
+	lastState State
+	locked    bool
+	mutexErr  string
+	idleSince time.Time
+	events    []TransitionEvent
+	waiters   []chan struct{}
 }
 
 // NewGate constructs an Idle Gate bound to detector and initializes the named mutex handle.
@@ -153,6 +154,10 @@ func (g *Gate) EvaluateOnce() {
 	if !enabled {
 		if currentlyLocked {
 			g.releaseLock("Đã tắt Safe Idle-Gate — mở khóa switch")
+		} else {
+			g.mu.Lock()
+			g.notifyIdleWaitersLocked()
+			g.mu.Unlock()
 		}
 		return
 	}
@@ -180,6 +185,32 @@ func (g *Gate) EvaluateOnce() {
 
 	if currentlyLocked && elapsed >= g.cfg.ReleaseDebounce {
 		g.releaseLock("Antigravity đã IDLE — cho phép đổi tài khoản an toàn")
+		return
+	}
+	if !currentlyLocked {
+		g.mu.Lock()
+		g.notifyIdleWaitersLocked()
+		g.mu.Unlock()
+	}
+}
+
+// WaitUntilIdle blocks until the Safe Idle-Gate reports IDLE and unlocked, or ctx expires.
+func (g *Gate) WaitUntilIdle(ctx context.Context) (GateStatus, bool) {
+	for {
+		g.mu.Lock()
+		if !g.enabled || (!g.lastState.Busy && !g.locked) {
+			g.mu.Unlock()
+			return g.Status(), true
+		}
+		ch := make(chan struct{})
+		g.waiters = append(g.waiters, ch)
+		g.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return g.Status(), false
+		case <-ch:
+		}
 	}
 }
 
@@ -215,6 +246,14 @@ func (g *Gate) releaseLock(reason string) {
 	g.mutexErr = ""
 	g.locked = false
 	g.appendEventLocked("RELEASE_MUTEX", reason)
+	g.notifyIdleWaitersLocked()
+}
+
+func (g *Gate) notifyIdleWaitersLocked() {
+	for _, ch := range g.waiters {
+		close(ch)
+	}
+	g.waiters = nil
 }
 
 func (g *Gate) appendEventLocked(action, reason string) {

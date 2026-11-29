@@ -133,6 +133,23 @@ func main() {
 		return
 	}
 
+	// Prevent duplicate Booster background servers from contending on localhost/mutexes.
+	// Passing --port 0 explicitly allows ephemeral multi-instance CLI smoke tests.
+	if *port != 0 {
+		singletonLock, alreadyRunning, lockErr := idlegate.AcquireSingletonMutex(idlegate.DefaultBoosterSingletonMutexName())
+		if lockErr != nil {
+			fmt.Fprintf(os.Stderr, "[CẢNH BÁO] Không thể kiểm tra singleton Booster: %v\n", lockErr)
+		} else if alreadyRunning {
+			fmt.Printf("[INFO] AGY OAuth Booster đã đang chạy trên cổng %d -> giữ nguyên instance hiện tại.\n", *port)
+			if !*noBrowser {
+				_ = openBrowserURL(fmt.Sprintf("http://127.0.0.1:%d", *port))
+			}
+			return
+		} else if singletonLock != nil {
+			defer singletonLock.Close()
+		}
+	}
+
 	// Start real-time [Cần OAuth] native GUI button watcher in background!
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	defer cancelWatch()
@@ -179,6 +196,12 @@ func main() {
 	appSrv := server.New(vStore, flowMgr, openBrowserURL)
 	appSrv.SetIdleGate(idleGate)
 	appSrv.SetDeleteTracker(delTracker)
+
+	healthMon := vault.NewHealthMonitor(vStore, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+		return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
+	})
+	appSrv.SetHealthMonitor(healthMon)
+	go healthMon.Run(watchCtx, 15*time.Minute)
 	httpSrv := &http.Server{
 		Handler:           appSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,

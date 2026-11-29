@@ -43,6 +43,53 @@ func DefaultSwitchMutexName() string {
 	return `Local\AntigravitySwitch_CallerBoundary_` + SanitizeMutexUser(user)
 }
 
+// DefaultBoosterSingletonMutexName returns the Windows named mutex guarding single-instance Booster launches.
+func DefaultBoosterSingletonMutexName() string {
+	user := os.Getenv("USERNAME")
+	if strings.TrimSpace(user) == "" {
+		user = os.Getenv("USER")
+	}
+	return `Local\AGY_OAuth_Booster_Singleton_` + SanitizeMutexUser(user)
+}
+
+// SingletonLock holds an open Win32 named mutex handle representing an active Booster server instance.
+type SingletonLock struct {
+	handle uintptr
+}
+
+// Close releases the underlying Win32 mutex handle.
+func (s *SingletonLock) Close() error {
+	if s == nil || s.handle == 0 {
+		return nil
+	}
+	h := s.handle
+	s.handle = 0
+	_, _, _ = procCloseHandle.Call(h)
+	return nil
+}
+
+// AcquireSingletonMutex creates or opens name without initial ownership and reports alreadyRunning=true
+// when another live process already holds the singleton handle (ERROR_ALREADY_EXISTS = 183).
+func AcquireSingletonMutex(name string) (*SingletonLock, bool, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, false, fmt.Errorf("empty singleton mutex name")
+	}
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, false, fmt.Errorf("UTF16PtrFromString: %w", err)
+	}
+	const errorAlreadyExists = syscall.Errno(183)
+	handle, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
+	if handle == 0 {
+		return nil, false, fmt.Errorf("CreateMutexW(%s): %w", name, callErr)
+	}
+	if callErr == errorAlreadyExists {
+		_, _, _ = procCloseHandle.Call(handle)
+		return nil, true, nil
+	}
+	return &SingletonLock{handle: handle}, false, nil
+}
+
 type mutexCmdKind int
 
 const (

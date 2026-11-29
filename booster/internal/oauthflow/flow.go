@@ -392,10 +392,44 @@ type userInfoResponse struct {
 	Name  string `json:"name"`
 }
 
+// TokenRefreshError classifies OAuth refresh failures between revoked credentials and transient errors.
+type TokenRefreshError struct {
+	StatusCode int
+	Revoked    bool
+	Err        error
+}
+
+func (e *TokenRefreshError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *TokenRefreshError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func isRevokedTokenResponse(statusCode int, body string) bool {
+	if statusCode == http.StatusUnauthorized {
+		return true
+	}
+	if statusCode != http.StatusBadRequest {
+		return false
+	}
+	low := strings.ToLower(body)
+	return strings.Contains(low, "invalid_grant") ||
+		strings.Contains(low, "unauthorized_client") ||
+		strings.Contains(low, "invalid_token")
+}
+
 func (m *Manager) postTokenForm(ctx context.Context, client *http.Client, form url.Values) (tokenEndpointResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return tokenEndpointResponse{}, err
+		return tokenEndpointResponse{}, &TokenRefreshError{Err: err}
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -403,22 +437,74 @@ func (m *Manager) postTokenForm(ctx context.Context, client *http.Client, form u
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return tokenEndpointResponse{}, fmt.Errorf("lỗi kết nối máy chủ Google Token: %w", err)
+		return tokenEndpointResponse{}, &TokenRefreshError{
+			Revoked: false,
+			Err:     fmt.Errorf("lỗi kết nối máy chủ Google Token: %w", err),
+		}
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode != http.StatusOK {
-		return tokenEndpointResponse{}, fmt.Errorf("máy chủ Google trả mã lỗi %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		bodyStr := strings.TrimSpace(string(body))
+		return tokenEndpointResponse{}, &TokenRefreshError{
+			StatusCode: resp.StatusCode,
+			Revoked:    isRevokedTokenResponse(resp.StatusCode, bodyStr),
+			Err:        fmt.Errorf("máy chủ Google trả mã lỗi %d: %s", resp.StatusCode, bodyStr),
+		}
 	}
 
 	var parsed tokenEndpointResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return tokenEndpointResponse{}, fmt.Errorf("lỗi đọc phản hồi token JSON: %w", err)
+		return tokenEndpointResponse{}, &TokenRefreshError{
+			StatusCode: resp.StatusCode,
+			Err:        fmt.Errorf("lỗi đọc phản hồi token JSON: %w", err),
+		}
 	}
 	if strings.TrimSpace(parsed.AccessToken) == "" {
-		return tokenEndpointResponse{}, errors.New("phản hồi Google thiếu access_token")
+		return tokenEndpointResponse{}, &TokenRefreshError{
+			StatusCode: resp.StatusCode,
+			Err:        errors.New("phản hồi Google thiếu access_token"),
+		}
 	}
 	return parsed, nil
+}
+
+// RefreshAccessToken exchanges a stored refresh_token for a fresh access_token without hitting /userinfo.
+func (m *Manager) RefreshAccessToken(ctx context.Context, refreshToken string, proxyURL string) (AuthorizedAccount, error) {
+	rt := strings.TrimSpace(refreshToken)
+	if rt == "" {
+		return AuthorizedAccount{}, &TokenRefreshError{Revoked: true, Err: errors.New("thiếu refresh_token")}
+	}
+	client, err := buildHTTPClient(proxyURL, 20*time.Second)
+	if err != nil {
+		return AuthorizedAccount{}, &TokenRefreshError{Err: err}
+	}
+
+	form := url.Values{}
+	form.Set("client_id", m.cfg.ClientID)
+	form.Set("client_secret", m.cfg.ClientSecret)
+	form.Set("refresh_token", rt)
+	form.Set("grant_type", "refresh_token")
+
+	tokResp, err := m.postTokenForm(ctx, client, form)
+	if err != nil {
+		return AuthorizedAccount{}, err
+	}
+	finalRefresh := rt
+	if strings.TrimSpace(tokResp.RefreshToken) != "" {
+		finalRefresh = strings.TrimSpace(tokResp.RefreshToken)
+	}
+	expSecs := tokResp.ExpiresIn
+	if expSecs <= 0 {
+		expSecs = 3599
+	}
+	return AuthorizedAccount{
+		AccessToken:  tokResp.AccessToken,
+		RefreshToken: finalRefresh,
+		IDToken:      tokResp.IDToken,
+		ExpiresIn:    expSecs,
+		Expiry:       time.Now().Add(time.Duration(expSecs) * time.Second),
+	}, nil
 }
 
 func (m *Manager) fetchUserInfo(ctx context.Context, client *http.Client, accessToken string) (userInfoResponse, error) {
@@ -538,26 +624,7 @@ func (m *Manager) BatchImportTokens(ctx context.Context, rawInput string, proxyU
 	}
 
 	for _, rt := range tokens {
-		form := url.Values{}
-		form.Set("client_id", m.cfg.ClientID)
-		form.Set("client_secret", m.cfg.ClientSecret)
-		form.Set("refresh_token", rt)
-		form.Set("grant_type", "refresh_token")
-
-		tokResp, err := m.postTokenForm(ctx, client, form)
-		if err != nil {
-			report.Failed = append(report.Failed, FailedImport{
-				TokenPreview: maskTokenPreview(rt),
-				Reason:       err.Error(),
-			})
-			continue
-		}
-		finalRefresh := rt
-		if strings.TrimSpace(tokResp.RefreshToken) != "" {
-			finalRefresh = strings.TrimSpace(tokResp.RefreshToken)
-		}
-
-		uinfo, err := m.fetchUserInfo(ctx, client, tokResp.AccessToken)
+		acc, err := m.RefreshAccessToken(ctx, rt, proxyURL)
 		if err != nil {
 			report.Failed = append(report.Failed, FailedImport{
 				TokenPreview: maskTokenPreview(rt),
@@ -566,19 +633,17 @@ func (m *Manager) BatchImportTokens(ctx context.Context, rawInput string, proxyU
 			continue
 		}
 
-		expSecs := tokResp.ExpiresIn
-		if expSecs <= 0 {
-			expSecs = 3599
+		uinfo, err := m.fetchUserInfo(ctx, client, acc.AccessToken)
+		if err != nil {
+			report.Failed = append(report.Failed, FailedImport{
+				TokenPreview: maskTokenPreview(rt),
+				Reason:       err.Error(),
+			})
+			continue
 		}
-		acc := AuthorizedAccount{
-			Email:        strings.ToLower(strings.TrimSpace(uinfo.Email)),
-			DisplayName:  strings.TrimSpace(uinfo.Name),
-			AccessToken:  tokResp.AccessToken,
-			RefreshToken: finalRefresh,
-			IDToken:      tokResp.IDToken,
-			ExpiresIn:    expSecs,
-			Expiry:       time.Now().Add(time.Duration(expSecs) * time.Second),
-		}
+
+		acc.Email = strings.ToLower(strings.TrimSpace(uinfo.Email))
+		acc.DisplayName = strings.TrimSpace(uinfo.Name)
 		if m.cfg.OnAuthorized != nil {
 			if saveErr := m.cfg.OnAuthorized(acc); saveErr != nil {
 				report.Failed = append(report.Failed, FailedImport{

@@ -1,0 +1,22 @@
+# Tasks: Booster Upgrades (Singleton/Idle-Gate Queue, Native Win32 Detection & Token Preflight Health)
+
+- [x] **T1:** Add TDD tests for Singleton mutex + WaitUntilIdle, not_fully_idle/native Win32 cmdline, and TokenRefresh + HealthMonitor + Server endpoints
+  - **Covers:** AC-1, AC-2, AC-3
+  - **Files:** `booster/internal/idlegate/idlegate_test.go`, `booster/internal/oauthflow/flow_test.go`, `booster/internal/vault/health_test.go`, `booster/internal/server/server_test.go`
+  - **Verify:** `cd booster && go test ./...` (fails RED before implementation)
+- [x] **T2:** Implement Point #1 (AcquireSingletonMutex, Gate.WaitUntilIdle, /api/idle-gate/wait-idle, deferred_events UI)
+  - **Covers:** AC-1
+  - **Files:** `booster/internal/idlegate/mutex_windows.go`, `booster/internal/idlegate/gate.go`, `booster/cmd/as-oauth-booster/main.go`, `booster/internal/server/server.go`, `booster/internal/server/ui/index.html`
+  - **Verify:** `cd booster && go test -v -count=1 ./internal/idlegate ./internal/server`
+- [x] **T3:** Implement Point #2 (NtQueryInformationProcess ProcessCommandLineInformation + not_fully_idle / waiting check & 90s turnFreshWindow)
+  - **Covers:** AC-2
+  - **Files:** `booster/internal/idlegate/detector_windows.go`, `booster/internal/idlegate/detector.go`
+  - **Verify:** `cd booster && go test -v -count=1 ./internal/idlegate`
+- [x] **T4:** Implement Point #3 (shared RefreshAccessToken, vault ListAccountCredentials + HealthMonitor, /api/accounts/check-health + Dashboard UI + main wiring)
+  - **Covers:** AC-3
+  - **Files:** `booster/internal/oauthflow/flow.go`, `booster/internal/vault/store.go`, `booster/internal/vault/health.go`, `booster/internal/server/server.go`, `booster/internal/server/ui/index.html`
+  - **Verify:** `cd booster && go test -v -count=1 ./...`
+- [x] **T5:** Rebuild AGY-OAuth-Booster.exe, verify live singleton/health/detector + restart app, pass SDD audit & PII gate, and push to origin/main
+  - **Covers:** AC-1, AC-2, AC-3
+  - **Files:** `specs/006-booster-upgrades/spec.md`, `specs/006-booster-upgrades/tasks.md`
+  - **Verify:** `go test -v -count=1 ./...`, live binary check, `sdd_helper.py audit`, `git push`

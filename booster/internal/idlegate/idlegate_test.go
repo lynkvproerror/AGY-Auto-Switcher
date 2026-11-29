@@ -3,8 +3,10 @@ package idlegate
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -234,4 +236,139 @@ func TestGate_HoldsNamedMutexWhileBusyAndReleasesOnIdle(t *testing.T) {
 		t.Fatalf("expected mutex free after returning IDLE, got acquired=%v err=%v", acquiredAfterIdle, err)
 	}
 	relAfter()
+}
+
+func TestAcquireSingletonMutex_BlocksSecondInstance(t *testing.T) {
+	name := fmt.Sprintf(`Local\AGYBoosterSingletonTest_%d`, time.Now().UnixNano())
+	lock1, already1, err := AcquireSingletonMutex(name)
+	if err != nil || already1 || lock1 == nil {
+		t.Fatalf("first AcquireSingletonMutex failed: lock=%v already=%v err=%v", lock1, already1, err)
+	}
+
+	lock2, already2, err := AcquireSingletonMutex(name)
+	if err != nil || !already2 || lock2 != nil {
+		t.Fatalf("expected second AcquireSingletonMutex alreadyRunning=true, got lock=%v already=%v err=%v", lock2, already2, err)
+	}
+
+	_ = lock1.Close()
+
+	lock3, already3, err := AcquireSingletonMutex(name)
+	if err != nil || already3 || lock3 == nil {
+		t.Fatalf("expected AcquireSingletonMutex to succeed after first Close: lock=%v already=%v err=%v", lock3, already3, err)
+	}
+	_ = lock3.Close()
+}
+
+func TestGate_WaitUntilIdle_UnblocksOnRelease(t *testing.T) {
+	mutexName := fmt.Sprintf(`Local\ASBoosterWaitIdleTest_%d`, time.Now().UnixNano())
+	busyFlag := true
+	det := NewDetector(
+		WithProcessScanner(func() ([]ProcessInfo, error) {
+			if busyFlag {
+				return []ProcessInfo{
+					{PID: 100, PPID: 1, ExeName: "language_server.exe"},
+					{PID: 101, PPID: 100, ExeName: "pwsh.exe"},
+				}, nil
+			}
+			return nil, nil
+		}),
+		WithTurnQuerier(func(time.Time) (int, error) { return 0, nil }),
+	)
+	gate, err := NewGate(det, GateConfig{
+		MutexName:       mutexName,
+		PollInterval:    20 * time.Millisecond,
+		ReleaseDebounce: 30 * time.Millisecond,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewGate failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gate.Run(ctx)
+
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) && !gate.Status().GateLocked {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !gate.Status().GateLocked {
+		t.Fatalf("expected initial GateLocked=true")
+	}
+
+	type waitRes struct {
+		st idlegateStatusAlias
+		ok bool
+	}
+	_ = waitRes{}
+	doneCh := make(chan bool, 1)
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+	go func() {
+		st, ok := gate.WaitUntilIdle(waitCtx)
+		doneCh <- (ok && !st.GateLocked && !st.Busy)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	busyFlag = false
+
+	select {
+	case passed := <-doneCh:
+		if !passed {
+			t.Fatalf("WaitUntilIdle returned busy/locked status unexpectedly")
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("WaitUntilIdle did not unblock after returning IDLE")
+	}
+}
+
+type idlegateStatusAlias = GateStatus
+
+func TestQueryConversationDB_IgnoresNotFullyIdleZeroAndWaiting(t *testing.T) {
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python required to seed test WAL SQLite database")
+	}
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "conversation_summaries.db")
+	nowUTC := time.Now().UTC()
+	freshTS := nowUTC.Add(-15 * time.Second).Format("2006-01-02 15:04:05.000000+00:00")
+
+	script := fmt.Sprintf(`
+import sqlite3
+conn = sqlite3.connect(%q)
+conn.execute("""CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT '',
+    not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+    killed NUMERIC NOT NULL DEFAULT 0,
+    last_modified_time DATETIME NOT NULL
+)""")
+conn.executemany(
+    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+    [
+        ("c-nfi-zero", "CASCADE_RUN_STATUS_RUNNING", 0, 0, %q),
+        ("c-waiting", "CASCADE_RUN_STATUS_WAITING_FOR_USER", 1, 0, %q),
+        ("c-true-active", "CASCADE_RUN_STATUS_RUNNING", 1, 0, %q),
+    ],
+)
+conn.commit()
+conn.close()
+`, dbPath, freshTS, freshTS, freshTS)
+	if out, err := exec.Command("python", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("seed sqlite db: %v\n%s", err, string(out))
+	}
+
+	count, err := QueryActiveRunningTurns(dbPath, nowUTC.Add(-90*time.Second))
+	if err != nil {
+		t.Fatalf("QueryActiveRunningTurns failed: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 active running turn (ignoring not_fully_idle=0 and WAITING), got %d", count)
+	}
+}
+
+func TestQueryProcessCommandLineWin32_ReadsCurrentProcess(t *testing.T) {
+	cmd := queryProcessCommandLineWin32(uint32(os.Getpid()))
+	if strings.TrimSpace(cmd) == "" {
+		t.Fatalf("expected non-empty command line for current test PID %d", os.Getpid())
+	}
 }

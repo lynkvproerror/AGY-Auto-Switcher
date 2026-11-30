@@ -301,20 +301,46 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 		return "", false, nil
 	}
 
-	deadline := time.Now().Add(3500 * time.Millisecond)
+	// Phase 1: Trigger external token hydration + auth status + model catalog reload ONCE per live hub
+	// with dedicated per-RPC timeouts (previously all 4 RPCs shared a single 1200ms context, which expired
+	// before QueryUserStatusRPC whenever cold CloudCode HTTPS round-trips took >1.2s after AuthLogout cache flush).
+	syncHubOnce := func(hub idlegate.LanguageServerHub) {
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+
+		tCtx, cancelT := context.WithTimeout(ctx, 2000*time.Millisecond)
+		_, _ = idlegate.HasAuthTokenRPC(tCtx, baseURL, hub.CSRFToken)
+		cancelT()
+
+		aCtx, cancelA := context.WithTimeout(ctx, 4000*time.Millisecond)
+		_ = idlegate.GetAuthStatusRPC(aCtx, baseURL, hub.CSRFToken)
+		cancelA()
+
+		mCtx, cancelM := context.WithTimeout(ctx, 3500*time.Millisecond)
+		_ = idlegate.RefreshModelConfigDataRPC(mCtx, baseURL, hub.CSRFToken)
+		cancelM()
+	}
+
+	for _, hub := range hubs {
+		syncHubOnce(hub)
+	}
+
+	// Phase 2: Poll QueryUserStatusRPC with its own clean timeout up to 8.5s total before ever falling back to KILL_LS.
+	deadline := time.Now().Add(8500 * time.Millisecond)
+	reSynced := false
 	for time.Now().Before(deadline) {
 		allMatched := true
 		matchedEmail := ""
 		for _, hub := range hubs {
 			baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
-			cCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-			_, _ = idlegate.HasAuthTokenRPC(cCtx, baseURL, hub.CSRFToken)
-			_ = idlegate.GetAuthStatusRPC(cCtx, baseURL, hub.CSRFToken)
-			_ = idlegate.RefreshModelConfigDataRPC(cCtx, baseURL, hub.CSRFToken)
-			em, err := idlegate.QueryUserStatusRPC(cCtx, baseURL, hub.CSRFToken)
-			cancel()
+			qCtx, cancelQ := context.WithTimeout(ctx, 2500*time.Millisecond)
+			em, err := idlegate.QueryUserStatusRPC(qCtx, baseURL, hub.CSRFToken)
+			cancelQ()
 			if err != nil || !strings.EqualFold(strings.TrimSpace(em), strings.TrimSpace(targetEmail)) {
 				allMatched = false
+				if !reSynced {
+					reSynced = true
+					syncHubOnce(hub)
+				}
 				continue
 			}
 			matchedEmail = strings.TrimSpace(em)

@@ -252,6 +252,114 @@ func TestQueryUserStatusSummaryRPC_ExtractsCreditsAndMinFraction(t *testing.T) {
 	}
 }
 
+func TestQueryUserStatusSummaryRPC_ExtractsGoogleAICreditsAndActiveClaudeVsGeminiPools(t *testing.T) {
+	mode := "claude_exhausted"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mode == "claude_exhausted" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"userStatus": map[string]any{
+					"email": "pool.check@example.com",
+					"planStatus": map[string]any{
+						"availablePromptCredits": 500,
+						"availableFlowCredits":   100,
+					},
+					"userTier": map[string]any{
+						"id":   "g1-pro-tier",
+						"name": "Google AI Pro",
+						"availableCredits": []any{
+							map[string]any{
+								"creditType":                  "GOOGLE_ONE_AI",
+								"minimumCreditAmountForUsage": "50",
+								// creditAmount omitted by Proto3 when 0!
+							},
+						},
+					},
+					"cascadeModelConfigData": map[string]any{
+						"defaultOverrideModelConfig": map[string]any{
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_CLAUDE_OPUS"},
+						},
+						"clientModelConfigs": []any{
+							map[string]any{
+								"label":        "Gemini 4 Carbon (High)",
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_GEMINI"},
+								"quotaInfo":    map[string]any{"remainingFraction": 0.85},
+							},
+							map[string]any{
+								"label":        "Claude Opus 5.5 (High)",
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_CLAUDE_OPUS"},
+								"quotaInfo":    map[string]any{"resetTime": "2026-11-30T14:00:00Z"}, // Proto3 omitted remainingFraction == 0.0
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "pool.check@example.com",
+				"userTier": map[string]any{
+					"id": "g1-pro-tier",
+					"availableCredits": []any{
+						map[string]any{
+							"creditType":                  "GOOGLE_ONE_AI",
+							"creditAmount":                "1450",
+							"minimumCreditAmountForUsage": "50",
+						},
+					},
+				},
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{
+						"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_GEMINI"},
+					},
+					"clientModelConfigs": []any{
+						map[string]any{
+							"label":        "Gemini 4 Carbon (High)",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_GEMINI"},
+							"quotaInfo":    map[string]any{"remainingFraction": 0.62},
+						},
+						map[string]any{
+							"label":        "Claude Sonnet 5.5 (High)",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_CLAUDE_SONNET"},
+							"quotaInfo":    map[string]any{"remainingFraction": 1.0},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	sumClaude, err := QueryUserStatusSummaryRPC(context.Background(), srv.URL, "csrf")
+	if err != nil {
+		t.Fatalf("QueryUserStatusSummaryRPC(claude_exhausted) failed: %v", err)
+	}
+	if !sumClaude.HasAICreditsInfo || sumClaude.AICreditsAmount != 0 || sumClaude.AICreditsMinUse != 50 {
+		t.Fatalf("expected GOOGLE_ONE_AI credits=0 (proto3 omitted) minUse=50, got %+v", sumClaude)
+	}
+	if sumClaude.ActiveModelPool != "claude" || sumClaude.ActiveModelLabel != "Claude Opus 5.5 (High)" || !sumClaude.HasActiveModelQuota || sumClaude.ActiveModelFraction != 0.0 {
+		t.Fatalf("expected active model Claude Opus at 0.0, got %+v", sumClaude)
+	}
+	if !sumClaude.HasGeminiQuota || sumClaude.GeminiMinFraction != 0.85 || !sumClaude.HasClaudeQuota || sumClaude.ClaudeMinFraction != 0.0 {
+		t.Fatalf("expected GeminiMin=0.85 and ClaudeMin=0.0, got %+v", sumClaude)
+	}
+	if !sumClaude.LowCreditsWarning {
+		t.Fatalf("expected LowCreditsWarning=true when active Claude model is exhausted, got %+v", sumClaude)
+	}
+
+	mode = "gemini_with_credits"
+	sumGem, err := QueryUserStatusSummaryRPC(context.Background(), srv.URL, "csrf")
+	if err != nil {
+		t.Fatalf("QueryUserStatusSummaryRPC(gemini_with_credits) failed: %v", err)
+	}
+	if !sumGem.HasAICreditsInfo || sumGem.AICreditsAmount != 1450 || sumGem.AICreditsMinUse != 50 {
+		t.Fatalf("expected GOOGLE_ONE_AI credits=1450 minUse=50, got %+v", sumGem)
+	}
+	if sumGem.ActiveModelPool != "gemini" || sumGem.ActiveModelFraction != 0.62 || sumGem.LowCreditsWarning {
+		t.Fatalf("expected active Gemini pool at 0.62 with LowCreditsWarning=false, got %+v", sumGem)
+	}
+}
+
 func TestHybridTurnDetector_UsesRPCFirstAndFallsBackToSQLite(t *testing.T) {
 	now := time.Date(2026, 11, 29, 20, 40, 0, 0, time.UTC)
 

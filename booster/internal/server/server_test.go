@@ -386,15 +386,15 @@ func TestServer_PureGoSwitcherConfigAndManualSwitchEndpoints(t *testing.T) {
 	ts := httptest.NewServer(appSrv.Handler())
 	defer ts.Close()
 
-	// 1. Update dynamic config via POST /api/switcher/config
-	respCfg, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"quota_threshold":0.25,"prefer_high_weekly":true}`))
+	// 1. Update dynamic config via POST /api/switcher/config (including quota_pool_mode)
+	respCfg, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"quota_threshold":0.25,"prefer_high_weekly":true,"quota_pool_mode":"claude"}`))
 	if err != nil || respCfg.StatusCode != 200 {
 		t.Fatalf("POST /api/switcher/config failed: %v %v", respCfg, err)
 	}
 	var gotCfg switcher.Config
 	_ = json.NewDecoder(respCfg.Body).Decode(&gotCfg)
 	_ = respCfg.Body.Close()
-	if gotCfg.QuotaThreshold != 0.25 || !gotCfg.PreferHighWeekly {
+	if gotCfg.QuotaThreshold != 0.25 || !gotCfg.PreferHighWeekly || gotCfg.QuotaPoolMode != switcher.PoolModeClaude {
 		t.Fatalf("unexpected updated config: %+v", gotCfg)
 	}
 

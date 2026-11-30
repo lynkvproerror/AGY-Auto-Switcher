@@ -5,8 +5,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+)
+
+// QuotaPoolMode controls which model family quota pool governs automatic switching and candidate ranking.
+const (
+	PoolModeAuto   = "auto"
+	PoolModeGemini = "gemini"
+	PoolModeClaude = "claude"
+	PoolModeBoth   = "both"
 )
 
 // Config holds dynamic runtime settings for the Pure-Go account switcher.
@@ -15,19 +24,34 @@ type Config struct {
 	QuotaThreshold      float64 `json:"quota_threshold"`
 	LowCreditsThreshold int     `json:"low_credits_threshold"`
 	PreferHighWeekly    bool    `json:"prefer_high_weekly"`
+	QuotaPoolMode       string  `json:"quota_pool_mode"`
 	AutoResumeStalled   bool    `json:"auto_resume_stalled"`
 	PollIntervalSec     int     `json:"poll_interval_sec"`
 }
 
-// DefaultConfig returns the standard Pure-Go switcher configuration (20% threshold, Weekly DESC -> 5h DESC).
+// DefaultConfig returns the standard Pure-Go switcher configuration (20% threshold, Weekly DESC -> 5h DESC, auto pool).
 func DefaultConfig() Config {
 	return Config{
 		AutoSwitchEnabled:   true,
 		QuotaThreshold:      0.20,
 		LowCreditsThreshold: 50,
 		PreferHighWeekly:    true,
+		QuotaPoolMode:       PoolModeAuto,
 		AutoResumeStalled:   true,
 		PollIntervalSec:     180,
+	}
+}
+
+func normalizePoolMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case PoolModeGemini:
+		return PoolModeGemini
+	case PoolModeClaude, "3p":
+		return PoolModeClaude
+	case PoolModeBoth, "all":
+		return PoolModeBoth
+	default:
+		return PoolModeAuto
 	}
 }
 
@@ -42,6 +66,7 @@ func normalizeConfig(c Config) Config {
 	} else if c.LowCreditsThreshold > 10000 {
 		c.LowCreditsThreshold = 10000
 	}
+	c.QuotaPoolMode = normalizePoolMode(c.QuotaPoolMode)
 	if c.PollIntervalSec < 30 {
 		c.PollIntervalSec = 30
 	} else if c.PollIntervalSec > 3600 {

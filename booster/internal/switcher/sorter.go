@@ -9,7 +9,7 @@ import (
 	"as-oauth-booster/internal/vault"
 )
 
-// AccountQuota holds normalized remaining quota fractions and metadata for an account.
+// AccountQuota holds normalized remaining quota fractions, Google One AI credits, and metadata for an account.
 type AccountQuota struct {
 	Email                  string    `json:"email"`
 	Tier                   string    `json:"tier,omitempty"`
@@ -17,11 +17,16 @@ type AccountQuota struct {
 	FiveHourFraction       float64   `json:"five_hour_fraction"`
 	ClaudeWeeklyFraction   float64   `json:"claude_weekly_fraction"`
 	ClaudeFiveHourFraction float64   `json:"claude_five_hour_fraction"`
+	HasClaudeQuota         bool      `json:"has_claude_quota,omitempty"`
 	MinModelFraction       float64   `json:"min_model_fraction"`
+	AICreditsAmount        int       `json:"ai_credits_amount"`
+	AICreditsMinUse        int       `json:"ai_credits_min_use,omitempty"`
 	Status                 string    `json:"status,omitempty"`
 	ProjectID              string    `json:"project_id,omitempty"`
 	WeeklyReset            string    `json:"weekly_reset,omitempty"`
 	FiveHourReset          string    `json:"five_hour_reset,omitempty"`
+	ClaudeWeeklyReset      string    `json:"claude_weekly_reset,omitempty"`
+	ClaudeFiveHourReset    string    `json:"claude_five_hour_reset,omitempty"`
 	IsForbidden            bool      `json:"is_forbidden,omitempty"`
 	TosBlocked             bool      `json:"tos_blocked,omitempty"`
 	ErrorMessage           string    `json:"error_message,omitempty"`
@@ -37,14 +42,36 @@ type Candidate struct {
 	FiveHourFraction       float64   `json:"five_hour_fraction"`
 	ClaudeWeeklyFraction   float64   `json:"claude_weekly_fraction"`
 	ClaudeFiveHourFraction float64   `json:"claude_five_hour_fraction"`
+	HasClaudeQuota         bool      `json:"has_claude_quota,omitempty"`
 	MinModelFraction       float64   `json:"min_model_fraction"`
+	AICreditsAmount        int       `json:"ai_credits_amount"`
+	AICreditsMinUse        int       `json:"ai_credits_min_use,omitempty"`
 	QuotaStatus            string    `json:"quota_status,omitempty"`
 	WeeklyReset            string    `json:"weekly_reset,omitempty"`
 	FiveHourReset          string    `json:"five_hour_reset,omitempty"`
+	ClaudeWeeklyReset      string    `json:"claude_weekly_reset,omitempty"`
+	ClaudeFiveHourReset    string    `json:"claude_five_hour_reset,omitempty"`
 	LastUpdated            time.Time `json:"last_updated,omitempty"`
 	IsActive               bool      `json:"is_active"`
 	Eligible               bool      `json:"eligible"`
 	SkipReason             string    `json:"skip_reason,omitempty"`
+}
+
+// ResolveEffectivePool maps Config.QuotaPoolMode + the IDE's active model pool ("gemini"|"claude") to "gemini", "claude", or "both".
+func ResolveEffectivePool(mode string, activeModelPool string) string {
+	switch normalizePoolMode(mode) {
+	case PoolModeClaude:
+		return PoolModeClaude
+	case PoolModeGemini:
+		return PoolModeGemini
+	case PoolModeBoth:
+		return PoolModeBoth
+	default:
+		if strings.EqualFold(strings.TrimSpace(activeModelPool), PoolModeClaude) {
+			return PoolModeClaude
+		}
+		return PoolModeGemini
+	}
 }
 
 func tierRank(tier string) int {
@@ -58,32 +85,82 @@ func tierRank(tier string) int {
 	}
 }
 
-func compareCandidates(a, b Candidate, preferHighWeekly bool) bool {
+func poolMetricsForCandidate(c Candidate, pool string) (pWk, pFh, sWk, sFh float64) {
+	switch pool {
+	case PoolModeClaude:
+		return c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.WeeklyFraction, c.FiveHourFraction
+	case PoolModeBoth:
+		return math.Min(c.WeeklyFraction, c.ClaudeWeeklyFraction),
+			math.Min(c.FiveHourFraction, c.ClaudeFiveHourFraction),
+			c.WeeklyFraction + c.ClaudeWeeklyFraction,
+			c.FiveHourFraction + c.ClaudeFiveHourFraction
+	default:
+		return c.WeeklyFraction, c.FiveHourFraction, c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction
+	}
+}
+
+func compareWindowPair(wkA, fhA, wkB, fhB float64, preferHighWeekly bool) (decided bool, less bool) {
+	const eps = 1e-6
+	if preferHighWeekly {
+		if math.Abs(wkA-wkB) > eps {
+			return true, wkA > wkB
+		}
+		if math.Abs(fhA-fhB) > eps {
+			return true, fhA > fhB
+		}
+	} else {
+		if math.Abs(fhA-fhB) > eps {
+			return true, fhA > fhB
+		}
+		if math.Abs(wkA-wkB) > eps {
+			return true, wkA > wkB
+		}
+	}
+	return false, false
+}
+
+func compareCandidatesForPool(a, b Candidate, preferHighWeekly bool, pool string) bool {
 	ta, tb := tierRank(a.Tier), tierRank(b.Tier)
 	if ta != tb {
 		return ta > tb
 	}
-	const eps = 1e-6
-	if preferHighWeekly {
-		if math.Abs(a.WeeklyFraction-b.WeeklyFraction) > eps {
-			return a.WeeklyFraction > b.WeeklyFraction
-		}
-		if math.Abs(a.FiveHourFraction-b.FiveHourFraction) > eps {
-			return a.FiveHourFraction > b.FiveHourFraction
-		}
-	} else {
-		if math.Abs(a.FiveHourFraction-b.FiveHourFraction) > eps {
-			return a.FiveHourFraction > b.FiveHourFraction
-		}
-		if math.Abs(a.WeeklyFraction-b.WeeklyFraction) > eps {
-			return a.WeeklyFraction > b.WeeklyFraction
-		}
+	pWkA, pFhA, sWkA, sFhA := poolMetricsForCandidate(a, pool)
+	pWkB, pFhB, sWkB, sFhB := poolMetricsForCandidate(b, pool)
+	if ok, res := compareWindowPair(pWkA, pFhA, pWkB, pFhB, preferHighWeekly); ok {
+		return res
+	}
+	if ok, res := compareWindowPair(sWkA, sFhA, sWkB, sFhB, preferHighWeekly); ok {
+		return res
+	}
+	if a.AICreditsAmount != b.AICreditsAmount {
+		return a.AICreditsAmount > b.AICreditsAmount
 	}
 	return a.Email < b.Email
 }
 
-// BuildAccountViews builds a sorted slice of all accounts (active first, then eligible ranked, then disabled/ineligible)
-// for Control Center display.
+func isBelowPoolThreshold(wk, fh, cwk, cfh, threshold float64, pool string) bool {
+	switch pool {
+	case PoolModeClaude:
+		return cwk <= threshold || cfh <= threshold
+	case PoolModeBoth:
+		return wk <= threshold || fh <= threshold || cwk <= threshold || cfh <= threshold
+	default:
+		return wk <= threshold || fh <= threshold
+	}
+}
+
+func isAboveFallbackFloor(c Candidate, pool string) bool {
+	switch pool {
+	case PoolModeClaude:
+		return c.ClaudeWeeklyFraction > 0.02 && c.ClaudeFiveHourFraction > 0.02
+	case PoolModeBoth:
+		return c.WeeklyFraction > 0.02 && c.FiveHourFraction > 0.02 && c.ClaudeWeeklyFraction > 0.02 && c.ClaudeFiveHourFraction > 0.02
+	default:
+		return c.WeeklyFraction > 0.02 && c.FiveHourFraction > 0.02
+	}
+}
+
+// BuildAccountViews builds a sorted slice of all accounts using Config.QuotaPoolMode (defaulting auto -> gemini).
 func BuildAccountViews(
 	creds []vault.StoredCredential,
 	quotas map[string]AccountQuota,
@@ -91,6 +168,19 @@ func BuildAccountViews(
 	activeEmail string,
 	cfg Config,
 ) []Candidate {
+	return BuildAccountViewsForPool(creds, quotas, health, activeEmail, cfg, "")
+}
+
+// BuildAccountViewsForPool builds a sorted slice of all accounts (active first, then eligible ranked for the target pool, then disabled/ineligible).
+func BuildAccountViewsForPool(
+	creds []vault.StoredCredential,
+	quotas map[string]AccountQuota,
+	health map[string]vault.TokenHealth,
+	activeEmail string,
+	cfg Config,
+	activeModelPool string,
+) []Candidate {
+	pool := ResolveEffectivePool(cfg.QuotaPoolMode, activeModelPool)
 	activeNorm := strings.ToLower(strings.TrimSpace(activeEmail))
 	out := make([]Candidate, 0, len(creds))
 
@@ -120,8 +210,10 @@ func BuildAccountViews(
 		if hasQ {
 			wk = q.WeeklyFraction
 			fh = q.FiveHourFraction
-			cwk = q.ClaudeWeeklyFraction
-			cfh = q.ClaudeFiveHourFraction
+			if q.HasClaudeQuota || q.ClaudeWeeklyFraction > 0 || q.ClaudeFiveHourFraction > 0 || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "" {
+				cwk = q.ClaudeWeeklyFraction
+				cfh = q.ClaudeFiveHourFraction
+			}
 			minMod = q.MinModelFraction
 			if minMod <= 0 && (wk > 0 || fh > 0) {
 				minMod = math.Min(wk, fh)
@@ -137,9 +229,13 @@ func BuildAccountViews(
 			ClaudeWeeklyFraction:   cwk,
 			ClaudeFiveHourFraction: cfh,
 			MinModelFraction:       minMod,
+			AICreditsAmount:        q.AICreditsAmount,
+			AICreditsMinUse:        q.AICreditsMinUse,
 			QuotaStatus:            q.Status,
 			WeeklyReset:            q.WeeklyReset,
 			FiveHourReset:          q.FiveHourReset,
+			ClaudeWeeklyReset:      q.ClaudeWeeklyReset,
+			ClaudeFiveHourReset:    q.ClaudeFiveHourReset,
 			LastUpdated:            q.LastUpdated,
 			IsActive:               email == activeNorm,
 			Eligible:               true,
@@ -158,7 +254,7 @@ func BuildAccountViews(
 		case health != nil && health[email].Status == vault.HealthRevoked:
 			cand.Eligible = false
 			cand.SkipReason = "token_revoked"
-		case hasQ && (wk <= cfg.QuotaThreshold || fh <= cfg.QuotaThreshold):
+		case hasQ && isBelowPoolThreshold(wk, fh, cwk, cfh, cfg.QuotaThreshold, pool):
 			cand.Eligible = false
 			cand.SkipReason = "below_threshold"
 		}
@@ -173,13 +269,12 @@ func BuildAccountViews(
 		if out[i].Eligible != out[j].Eligible {
 			return out[i].Eligible
 		}
-		return compareCandidates(out[i], out[j], cfg.PreferHighWeekly)
+		return compareCandidatesForPool(out[i], out[j], cfg.PreferHighWeekly, pool)
 	})
 	return out
 }
 
-// RankCandidates returns eligible backup candidates sorted by Tier -> Weekly DESC -> 5h DESC (when PreferHighWeekly=true).
-// If every enabled candidate is below QuotaThreshold, falls back to enabled non-active accounts above 2% so switches do not stall when all accounts are low.
+// RankCandidates returns eligible backup candidates sorted using Config.QuotaPoolMode (defaulting auto -> gemini).
 func RankCandidates(
 	creds []vault.StoredCredential,
 	quotas map[string]AccountQuota,
@@ -187,25 +282,39 @@ func RankCandidates(
 	activeEmail string,
 	cfg Config,
 ) []Candidate {
-	all := BuildAccountViews(creds, quotas, health, activeEmail, cfg)
+	return RankCandidatesForPool(creds, quotas, health, activeEmail, cfg, "")
+}
+
+// RankCandidatesForPool returns eligible backup candidates sorted by Tier -> Pool Weekly DESC -> Pool 5h DESC (when PreferHighWeekly=true).
+// If every enabled candidate is below QuotaThreshold, falls back to enabled non-active accounts above 2% in the evaluated pool.
+func RankCandidatesForPool(
+	creds []vault.StoredCredential,
+	quotas map[string]AccountQuota,
+	health map[string]vault.TokenHealth,
+	activeEmail string,
+	cfg Config,
+	activeModelPool string,
+) []Candidate {
+	pool := ResolveEffectivePool(cfg.QuotaPoolMode, activeModelPool)
+	all := BuildAccountViewsForPool(creds, quotas, health, activeEmail, cfg, activeModelPool)
 	var eligible []Candidate
 	var fallback []Candidate
 	for _, c := range all {
 		if c.Eligible {
 			eligible = append(eligible, c)
-		} else if c.SkipReason == "below_threshold" && c.WeeklyFraction > 0.02 && c.FiveHourFraction > 0.02 {
+		} else if c.SkipReason == "below_threshold" && isAboveFallbackFloor(c, pool) {
 			c.Eligible = true
 			fallback = append(fallback, c)
 		}
 	}
 	sort.SliceStable(eligible, func(i, j int) bool {
-		return compareCandidates(eligible[i], eligible[j], cfg.PreferHighWeekly)
+		return compareCandidatesForPool(eligible[i], eligible[j], cfg.PreferHighWeekly, pool)
 	})
 	if len(eligible) > 0 {
 		return eligible
 	}
 	sort.SliceStable(fallback, func(i, j int) bool {
-		return compareCandidates(fallback[i], fallback[j], cfg.PreferHighWeekly)
+		return compareCandidatesForPool(fallback[i], fallback[j], cfg.PreferHighWeekly, pool)
 	})
 	return fallback
 }

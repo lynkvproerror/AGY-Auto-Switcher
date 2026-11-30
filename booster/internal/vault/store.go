@@ -381,6 +381,11 @@ func extractRefreshTokenFromRaw(raw []byte) (email string, tier string, status s
 	return cred.Email, cred.Tier, cred.Status, cred.SavedAt, ok
 }
 
+func isTemporaryStoreFilename(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(low, "acc_tmp_") || strings.Contains(low, ".tmp.") || strings.HasSuffix(low, ".tmp")
+}
+
 // ListAccountCredentials returns deduplicated stored OAuth credentials across all stores.
 func (m *MultiStore) ListAccountCredentials() ([]StoredCredential, error) {
 	m.mu.Lock()
@@ -393,7 +398,7 @@ func (m *MultiStore) ListAccountCredentials() ([]StoredCredential, error) {
 			continue
 		}
 		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+			if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
 				continue
 			}
 			raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
@@ -437,7 +442,7 @@ func (m *MultiStore) Inspect() (StoreOverview, error) {
 		entries, err := os.ReadDir(dir)
 		if err == nil {
 			for _, ent := range entries {
-				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
 					continue
 				}
 				raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
@@ -522,7 +527,7 @@ func (m *MultiStore) CleanupUnauthDrafts() (CleanupResult, error) {
 			continue
 		}
 		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+			if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
 				continue
 			}
 			raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
@@ -538,13 +543,23 @@ func (m *MultiStore) CleanupUnauthDrafts() (CleanupResult, error) {
 
 	var res CleanupResult
 	for _, dir := range m.storeDirs {
-		// Remove root JSON files without a valid refresh_token (if any broken/placeholder envelopes exist)
+		// Remove leftover atomic temporary files (acc_tmp_*.json / *.tmp.*) and root JSON files without a valid refresh_token
 		if rootEntries, err := os.ReadDir(dir); err == nil {
 			for _, ent := range rootEntries {
-				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				if ent.IsDir() {
 					continue
 				}
 				full := filepath.Join(dir, ent.Name())
+				if isTemporaryStoreFilename(ent.Name()) {
+					if os.Remove(full) == nil {
+						res.RemovedCount++
+						res.RemovedFiles = append(res.RemovedFiles, full)
+					}
+					continue
+				}
+				if !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+					continue
+				}
 				raw, readErr := os.ReadFile(full)
 				if readErr != nil {
 					continue
@@ -608,7 +623,7 @@ func (m *MultiStore) SyncExistingAccountsAcrossStores() (int, error) {
 			continue
 		}
 		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+			if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
 				continue
 			}
 			raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,7 @@ const defaultCloudCodeBaseURL = "https://daily-cloudcode-pa.googleapis.com"
 // TokenRefresher exchanges a refresh_token for a fresh access_token when an account's cached token is expired.
 type TokenRefresher func(ctx context.Context, refreshToken string) (oauthflow.AuthorizedAccount, error)
 
-// QuotaStore maintains live and disk-cached per-account quota fractions.
+// QuotaStore maintains live and disk-cached per-account quota fractions and Google One AI credit balances.
 type QuotaStore struct {
 	mu         sync.RWMutex
 	logDir     string
@@ -80,7 +81,7 @@ func (qs *QuotaStore) Snapshot() map[string]AccountQuota {
 	return out
 }
 
-// UpdateFromLiveSummary updates the active account's live MinModelFraction from localhost Connect-RPC GetUserStatus
+// UpdateFromLiveSummary updates the active account's live MinModelFraction and Google One AI credits from localhost Connect-RPC GetUserStatus
 // without overwriting canonical Weekly/5h bucket fractions fetched from Cloud Code.
 func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummary) {
 	if sum == nil || strings.TrimSpace(sum.Email) == "" {
@@ -90,38 +91,62 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 	qs.mu.Lock()
 	cur, exists := qs.byEmail[email]
 	if !exists {
+		gemMin := sum.MinModelFraction
+		if sum.HasGeminiQuota {
+			gemMin = sum.GeminiMinFraction
+		}
+		claudeMin := 1.0
+		if sum.HasClaudeQuota {
+			claudeMin = sum.ClaudeMinFraction
+		}
 		cur = AccountQuota{
 			Email:                  email,
 			Tier:                   "PRO",
-			WeeklyFraction:         sum.MinModelFraction,
-			FiveHourFraction:       sum.MinModelFraction,
-			ClaudeWeeklyFraction:   1.0,
-			ClaudeFiveHourFraction: 1.0,
+			WeeklyFraction:         gemMin,
+			FiveHourFraction:       gemMin,
+			ClaudeWeeklyFraction:   claudeMin,
+			ClaudeFiveHourFraction: claudeMin,
+			HasClaudeQuota:         sum.HasClaudeQuota,
 			MinModelFraction:       sum.MinModelFraction,
-			Status:                 classifyQuotaStatus(sum.MinModelFraction),
+			AICreditsAmount:        sum.AICreditsAmount,
+			AICreditsMinUse:        sum.AICreditsMinUse,
+			Status:                 classifyQuotaStatus(gemMin, claudeMin),
 			LastUpdated:            time.Now().UTC(),
 		}
 	} else {
 		cur.MinModelFraction = sum.MinModelFraction
+		if sum.HasAICreditsInfo {
+			cur.AICreditsAmount = sum.AICreditsAmount
+			cur.AICreditsMinUse = sum.AICreditsMinUse
+		}
 	}
 	qs.byEmail[email] = cur
 	qs.mu.Unlock()
 }
 
-func classifyQuotaStatus(minFrac float64) string {
+func classifyQuotaStatus(gemMin, claudeMin float64) string {
+	gemLow := gemMin <= 0.20
+	claudeLow := claudeMin <= 0.20
+	switch {
+	case gemLow && claudeLow:
+		return "Low Gemini & Claude"
+	case gemLow:
+		return "Low Gemini"
+	case claudeLow:
+		return "Low Claude"
+	}
+	minFrac := math.Min(gemMin, claudeMin)
 	switch {
 	case minFrac >= 0.999:
 		return "Pristine"
 	case minFrac > 0.50:
 		return "Plentiful"
-	case minFrac > 0.20:
-		return "Moderate"
 	default:
-		return "Low Gemini"
+		return "Moderate"
 	}
 }
 
-// HydrateFromDisk loads the newest *_quota_log.json file from logDir so startup has instant Weekly & 5h data.
+// HydrateFromDisk loads the newest *_quota_log.json file from logDir so startup has instant Weekly, 5h, Claude, and AI Credits data.
 func (qs *QuotaStore) HydrateFromDisk() int {
 	if strings.TrimSpace(qs.logDir) == "" {
 		return 0
@@ -147,6 +172,7 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 	}
 
 	type diskBucket struct {
+		ModelID          string  `json:"model_id"`
 		WeeklyFraction   float64 `json:"weekly_fraction"`
 		FiveHourFraction float64 `json:"five_hour_fraction"`
 		WeeklyReset      string  `json:"weekly_reset"`
@@ -154,16 +180,18 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 	}
 	var doc struct {
 		Matrix map[string]struct {
-			Email        string     `json:"email"`
-			Tier         string     `json:"tier"`
-			Gemini       diskBucket `json:"gemini"`
-			Claude       diskBucket `json:"claude"`
-			ProjectID    string     `json:"project_id"`
-			Status       string     `json:"status"`
-			IsForbidden  bool       `json:"is_forbidden"`
-			TosBlocked   bool       `json:"tos_blocked"`
-			ErrorMessage string     `json:"error_message"`
-			LastUpdated  time.Time  `json:"last_updated"`
+			Email           string     `json:"email"`
+			Tier            string     `json:"tier"`
+			Gemini          diskBucket `json:"gemini"`
+			Claude          diskBucket `json:"claude"`
+			AICreditsAmount int        `json:"ai_credits_amount"`
+			AICreditsMinUse int        `json:"ai_credits_min_use"`
+			ProjectID       string     `json:"project_id"`
+			Status          string     `json:"status"`
+			IsForbidden     bool       `json:"is_forbidden"`
+			TosBlocked      bool       `json:"tos_blocked"`
+			ErrorMessage    string     `json:"error_message"`
+			LastUpdated     time.Time  `json:"last_updated"`
 		} `json:"matrix"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
@@ -184,7 +212,11 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 		fh := clampFraction(item.Gemini.FiveHourFraction)
 		cwk := clampFraction(item.Claude.WeeklyFraction)
 		cfh := clampFraction(item.Claude.FiveHourFraction)
-		if item.Claude.WeeklyFraction == 0 && item.Claude.FiveHourFraction == 0 {
+		// Only default to 1.0 when reading older quota logs that had no Claude bucket entry at all;
+		// preserve genuine 0.0 exhausted Claude buckets when ModelID or ResetTime was recorded!
+		hasClaude := item.Claude.ModelID != "" || item.Claude.WeeklyReset != "" || item.Claude.FiveHourReset != "" ||
+			item.Claude.WeeklyFraction > 0 || item.Claude.FiveHourFraction > 0
+		if !hasClaude {
 			cwk = 1.0
 			cfh = 1.0
 		}
@@ -195,11 +227,16 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			FiveHourFraction:       fh,
 			ClaudeWeeklyFraction:   cwk,
 			ClaudeFiveHourFraction: cfh,
-			MinModelFraction:       math.Min(wk, fh),
+			HasClaudeQuota:         hasClaude,
+			MinModelFraction:       math.Min(math.Min(wk, fh), math.Min(cwk, cfh)),
+			AICreditsAmount:        item.AICreditsAmount,
+			AICreditsMinUse:        item.AICreditsMinUse,
 			Status:                 item.Status,
 			ProjectID:              item.ProjectID,
 			WeeklyReset:            item.Gemini.WeeklyReset,
 			FiveHourReset:          item.Gemini.FiveHourReset,
+			ClaudeWeeklyReset:      item.Claude.WeeklyReset,
+			ClaudeFiveHourReset:    item.Claude.FiveHourReset,
 			IsForbidden:            item.IsForbidden,
 			TosBlocked:             item.TosBlocked,
 			ErrorMessage:           item.ErrorMessage,
@@ -221,7 +258,7 @@ func clampFraction(v float64) float64 {
 	return v
 }
 
-// SaveToDisk writes the current quota matrix to logs/quota_log/YYYY-MM-DD_quota_log.json.
+// SaveToDisk writes the current quota matrix (including Gemini, Claude·GPT, and Google One AI credits) to logs/quota_log/YYYY-MM-DD_quota_log.json.
 func (qs *QuotaStore) SaveToDisk() error {
 	if strings.TrimSpace(qs.logDir) == "" {
 		return nil
@@ -236,16 +273,18 @@ func (qs *QuotaStore) SaveToDisk() error {
 		WeeklyReset       string  `json:"weekly_reset,omitempty"`
 	}
 	type logEntry struct {
-		Email        string    `json:"email"`
-		Tier         string    `json:"tier,omitempty"`
-		Gemini       logBucket `json:"gemini"`
-		Claude       logBucket `json:"claude"`
-		ProjectID    string    `json:"project_id,omitempty"`
-		Status       string    `json:"status"`
-		IsForbidden  bool      `json:"is_forbidden,omitempty"`
-		TosBlocked   bool      `json:"tos_blocked,omitempty"`
-		ErrorMessage string    `json:"error_message,omitempty"`
-		LastUpdated  time.Time `json:"last_updated"`
+		Email           string    `json:"email"`
+		Tier            string    `json:"tier,omitempty"`
+		Gemini          logBucket `json:"gemini"`
+		Claude          logBucket `json:"claude"`
+		AICreditsAmount int       `json:"ai_credits_amount"`
+		AICreditsMinUse int       `json:"ai_credits_min_use,omitempty"`
+		ProjectID       string    `json:"project_id,omitempty"`
+		Status          string    `json:"status"`
+		IsForbidden     bool      `json:"is_forbidden,omitempty"`
+		TosBlocked      bool      `json:"tos_blocked,omitempty"`
+		ErrorMessage    string    `json:"error_message,omitempty"`
+		LastUpdated     time.Time `json:"last_updated"`
 	}
 	matrix := make(map[string]logEntry, len(snap))
 	for email, q := range snap {
@@ -265,13 +304,17 @@ func (qs *QuotaStore) SaveToDisk() error {
 				RemainingFraction: q.ClaudeWeeklyFraction,
 				FiveHourFraction:  q.ClaudeFiveHourFraction,
 				WeeklyFraction:    q.ClaudeWeeklyFraction,
+				FiveHourReset:     q.ClaudeFiveHourReset,
+				WeeklyReset:       q.ClaudeWeeklyReset,
 			},
-			ProjectID:    q.ProjectID,
-			Status:       q.Status,
-			IsForbidden:  q.IsForbidden,
-			TosBlocked:   q.TosBlocked,
-			ErrorMessage: q.ErrorMessage,
-			LastUpdated:  q.LastUpdated,
+			AICreditsAmount: q.AICreditsAmount,
+			AICreditsMinUse: q.AICreditsMinUse,
+			ProjectID:       q.ProjectID,
+			Status:          q.Status,
+			IsForbidden:     q.IsForbidden,
+			TosBlocked:      q.TosBlocked,
+			ErrorMessage:    q.ErrorMessage,
+			LastUpdated:     q.LastUpdated,
 		}
 	}
 	doc := map[string]any{
@@ -283,8 +326,27 @@ func (qs *QuotaStore) SaveToDisk() error {
 	return writeJSONAtomicFile(filepath.Join(qs.logDir, fname), doc)
 }
 
+func parseCreditInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.Atoi(s)
+		return n, err == nil
+	case float64:
+		return int(x), true
+	case json.Number:
+		n, err := x.Int64()
+		return int(n), err == nil
+	default:
+		return 0, false
+	}
+}
+
 // FetchAccountQuota queries Cloud Code loadCodeAssist + retrieveUserQuotaSummary for a single account,
-// decoding nested groups[].buckets[].bucketId as well as proto3 omitted zero fractions.
+// decoding GOOGLE_ONE_AI credits, nested groups[].buckets[].bucketId, and proto3 omitted zero values.
 func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCredential, refresher TokenRefresher) (AccountQuota, error) {
 	email := strings.ToLower(strings.TrimSpace(cred.Email))
 	accessToken := strings.TrimSpace(cred.AccessToken)
@@ -301,18 +363,24 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 
 	projectID := strings.TrimSpace(cred.ProjectID)
 	tier := strings.ToUpper(strings.TrimSpace(cred.Tier))
+	aiCreditsAmt := 0
+	aiCreditsMinUse := 0
 
-	// 1. Resolve Cloud Code project & paid subscription tier via loadCodeAssist
+	// 1. Resolve Cloud Code project, paid subscription tier, and real GOOGLE_ONE_AI credits via loadCodeAssist
+	type rawCreditEntry struct {
+		CreditType                  string `json:"creditType"`
+		CreditAmount                any    `json:"creditAmount"`
+		MinimumCreditAmountForUsage any    `json:"minimumCreditAmountForUsage"`
+	}
+	type rawTier struct {
+		ID               string           `json:"id"`
+		Name             string           `json:"name"`
+		AvailableCredits []rawCreditEntry `json:"availableCredits"`
+	}
 	var caResp struct {
-		CloudProject any `json:"cloudaicompanionProject"`
-		CurrentTier  *struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"currentTier"`
-		PaidTier *struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"paidTier"`
+		CloudProject any      `json:"cloudaicompanionProject"`
+		CurrentTier  *rawTier `json:"currentTier"`
+		PaidTier     *rawTier `json:"paidTier"`
 	}
 	caReq := map[string]any{
 		"mode": "FULL_ELIGIBILITY_CHECK",
@@ -346,6 +414,35 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 		} else if caResp.CurrentTier != nil && (caResp.CurrentTier.Name != "" || caResp.CurrentTier.ID != "") {
 			tier = normalizeTierName(caResp.CurrentTier.Name, caResp.CurrentTier.ID)
 		}
+		for _, t := range []*rawTier{caResp.PaidTier, caResp.CurrentTier} {
+			if t == nil || len(t.AvailableCredits) == 0 {
+				continue
+			}
+			matched := false
+			for _, cr := range t.AvailableCredits {
+				ct := strings.ToUpper(strings.TrimSpace(cr.CreditType))
+				if ct != "" && ct != "GOOGLE_ONE_AI" && matched {
+					continue
+				}
+				matched = true
+				if amt, ok := parseCreditInt(cr.CreditAmount); ok {
+					aiCreditsAmt = amt
+				} else {
+					aiCreditsAmt = 0
+				}
+				if minUse, ok := parseCreditInt(cr.MinimumCreditAmountForUsage); ok {
+					aiCreditsMinUse = minUse
+				} else if aiCreditsMinUse == 0 {
+					aiCreditsMinUse = 50
+				}
+				if ct == "GOOGLE_ONE_AI" {
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
 	}
 	if projectID == "" {
 		projectID = "aicode-consumers"
@@ -362,13 +459,15 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	}
 	if statusCode == http.StatusForbidden {
 		q := AccountQuota{
-			Email:        email,
-			Tier:         tier,
-			ProjectID:    projectID,
-			IsForbidden:  true,
-			Status:       "Forbidden",
-			ErrorMessage: strings.TrimSpace(string(body)),
-			LastUpdated:  time.Now().UTC(),
+			Email:           email,
+			Tier:            tier,
+			AICreditsAmount: aiCreditsAmt,
+			AICreditsMinUse: aiCreditsMinUse,
+			ProjectID:       projectID,
+			IsForbidden:     true,
+			Status:          "Forbidden",
+			ErrorMessage:    strings.TrimSpace(string(body)),
+			LastUpdated:     time.Now().UTC(),
 		}
 		qs.Set(q)
 		return q, fmt.Errorf("quota forbidden (403) for %s", email)
@@ -417,8 +516,8 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	fh := 1.0
 	cwk := 1.0
 	cfh := 1.0
-	var wkReset, fhReset string
-	hasWk, hasFh := false, false
+	var wkReset, fhReset, cwkReset, cfhReset string
+	hasWk, hasFh, hasCwk, hasCfh := false, false, false, false
 
 	for _, b := range allBuckets {
 		id := strings.ToLower(firstNonEmpty(b.BucketID, b.BucketIDSnake, b.ModelID, b.ModelIDSnake, b.BucketName, b.BucketNameSnake))
@@ -451,8 +550,12 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 			hasFh = true
 		case id == "3p-weekly" || (strings.Contains(id, "weekly") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
 			cwk = frac
+			cwkReset = rst
+			hasCwk = true
 		case id == "3p-5h" || (strings.Contains(id, "5h") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
 			cfh = frac
+			cfhReset = rst
+			hasCfh = true
 		}
 	}
 	if !hasWk && hasFh {
@@ -460,8 +563,14 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	} else if !hasFh && hasWk {
 		fh = wk
 	}
+	if !hasCwk && hasCfh {
+		cwk = cfh
+	} else if !hasCfh && hasCwk {
+		cfh = cwk
+	}
 
 	minGem := math.Min(wk, fh)
+	minClaude := math.Min(cwk, cfh)
 	out := AccountQuota{
 		Email:                  email,
 		Tier:                   tier,
@@ -469,11 +578,16 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 		FiveHourFraction:       fh,
 		ClaudeWeeklyFraction:   cwk,
 		ClaudeFiveHourFraction: cfh,
-		MinModelFraction:       minGem,
-		Status:                 classifyQuotaStatus(minGem),
+		HasClaudeQuota:         hasCwk || hasCfh,
+		MinModelFraction:       math.Min(minGem, minClaude),
+		AICreditsAmount:        aiCreditsAmt,
+		AICreditsMinUse:        aiCreditsMinUse,
+		Status:                 classifyQuotaStatus(minGem, minClaude),
 		ProjectID:              projectID,
 		WeeklyReset:            wkReset,
 		FiveHourReset:          fhReset,
+		ClaudeWeeklyReset:      cwkReset,
+		ClaudeFiveHourReset:    cfhReset,
 		LastUpdated:            time.Now().UTC(),
 	}
 	qs.Set(out)

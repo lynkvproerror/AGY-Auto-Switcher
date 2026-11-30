@@ -173,6 +173,7 @@ func (s *Server) Handler() http.Handler {
 			QuotaThreshold      *float64 `json:"quota_threshold"`
 			LowCreditsThreshold *int     `json:"low_credits_threshold"`
 			PreferHighWeekly    *bool    `json:"prefer_high_weekly"`
+			QuotaPoolMode       *string  `json:"quota_pool_mode"`
 			AutoResumeStalled   *bool    `json:"auto_resume_stalled"`
 			PollIntervalSec     *int     `json:"poll_interval_sec"`
 		}
@@ -191,6 +192,9 @@ func (s *Server) Handler() http.Handler {
 		}
 		if patch.PreferHighWeekly != nil {
 			cur.PreferHighWeekly = *patch.PreferHighWeekly
+		}
+		if patch.QuotaPoolMode != nil {
+			cur.QuotaPoolMode = *patch.QuotaPoolMode
 		}
 		if patch.AutoResumeStalled != nil {
 			cur.AutoResumeStalled = *patch.AutoResumeStalled

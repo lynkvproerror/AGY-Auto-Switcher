@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,16 +46,19 @@ type SwitchEvent struct {
 	DurationMs int64     `json:"duration_ms"`
 }
 
-// EngineStatus exposes live configuration, state, active account, ranked candidates, and recent events.
+// EngineStatus exposes live configuration, state, active account, active model pool, ranked candidates, and recent events.
 type EngineStatus struct {
-	State          string        `json:"state"`
-	StatusMessage  string        `json:"status_message"`
-	ActiveEmail    string        `json:"active_email"`
-	LastError      string        `json:"last_error,omitempty"`
-	LastSwitchedAt time.Time     `json:"last_switched_at,omitempty"`
-	Config         Config        `json:"config"`
-	Accounts       []Candidate   `json:"accounts"`
-	Events         []SwitchEvent `json:"events"`
+	State            string        `json:"state"`
+	StatusMessage    string        `json:"status_message"`
+	ActiveEmail      string        `json:"active_email"`
+	ActiveModelLabel string        `json:"active_model_label,omitempty"`
+	ActiveModelPool  string        `json:"active_model_pool,omitempty"`
+	EffectivePool    string        `json:"effective_pool,omitempty"`
+	LastError        string        `json:"last_error,omitempty"`
+	LastSwitchedAt   time.Time     `json:"last_switched_at,omitempty"`
+	Config           Config        `json:"config"`
+	Accounts         []Candidate   `json:"accounts"`
+	Events           []SwitchEvent `json:"events"`
 }
 
 // EngineDeps wires external dependencies into the Pure-Go Switcher Engine (allowing full unit-test injection).
@@ -134,11 +138,14 @@ func (e *Engine) appendEvent(ev SwitchEvent) {
 // Status returns a complete live snapshot of the switcher engine and ranked account list.
 func (e *Engine) Status() EngineStatus {
 	cfg := e.deps.Config.Get()
-	var activeEmail string
+	var activeEmail, activeModelLabel, activeModelPool string
 	if sum := e.deps.QueryActiveSummary(); sum != nil {
 		activeEmail = strings.ToLower(strings.TrimSpace(sum.Email))
+		activeModelLabel = sum.ActiveModelLabel
+		activeModelPool = sum.ActiveModelPool
 		e.deps.Quotas.UpdateFromLiveSummary(sum)
 	}
+	effectivePool := ResolveEffectivePool(cfg.QuotaPoolMode, activeModelPool)
 
 	var creds []vault.StoredCredential
 	if e.deps.Store != nil {
@@ -148,34 +155,37 @@ func (e *Engine) Status() EngineStatus {
 	if e.deps.Health != nil {
 		healthSnap = e.deps.Health.Snapshot()
 	}
-	views := BuildAccountViews(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, cfg)
+	views := BuildAccountViewsForPool(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, cfg, activeModelPool)
 
 	e.stateMu.RLock()
 	st := EngineStatus{
-		State:          e.state,
-		StatusMessage:  e.statusMsg,
-		ActiveEmail:    activeEmail,
-		LastError:      e.lastErr,
-		LastSwitchedAt: e.lastSwitchedAt,
-		Config:         cfg,
-		Accounts:       views,
-		Events:         append([]SwitchEvent(nil), e.events...),
+		State:            e.state,
+		StatusMessage:    e.statusMsg,
+		ActiveEmail:      activeEmail,
+		ActiveModelLabel: activeModelLabel,
+		ActiveModelPool:  activeModelPool,
+		EffectivePool:    effectivePool,
+		LastError:        e.lastErr,
+		LastSwitchedAt:   e.lastSwitchedAt,
+		Config:           cfg,
+		Accounts:         views,
+		Events:           append([]SwitchEvent(nil), e.events...),
 	}
 	e.stateMu.RUnlock()
 	return st
 }
 
-// SwitchManual immediately switches to targetEmail (or smart-picks the #1 Weekly+5h candidate if targetEmail == ""),
+// SwitchManual immediately switches to targetEmail (or smart-picks the #1 Weekly+5h candidate for the active pool if targetEmail == ""),
 // bypassing IDLE_GATE so explicit operator commands never fail with a busy-gate error.
 func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchResult, error) {
 	e.switchMu.Lock()
 	defer e.switchMu.Unlock()
 
-	activeEmail := e.currentActiveEmail()
+	activeEmail, activePool := e.currentActiveContext()
 	target := strings.ToLower(strings.TrimSpace(targetEmail))
 	reason := "manual_click"
 	if target == "" {
-		cand, err := e.pickTopCandidate(activeEmail)
+		cand, err := e.pickTopCandidate(activeEmail, activePool)
 		if err != nil {
 			e.setState(StateIdle, "Không tìm thấy tài khoản dự phòng phù hợp", err.Error())
 			return SwitchResult{}, err
@@ -210,8 +220,8 @@ func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchRe
 	e.switchMu.Lock()
 	defer e.switchMu.Unlock()
 
-	activeEmail := e.currentActiveEmail()
-	cand, err := e.pickTopCandidate(activeEmail)
+	activeEmail, activePool := e.currentActiveContext()
+	cand, err := e.pickTopCandidate(activeEmail, activePool)
 	if err != nil {
 		e.setState(StateIdle, "Không còn tài khoản dự phòng đủ điều kiện để tự động chuyển", "")
 		return SwitchResult{}, err
@@ -220,15 +230,15 @@ func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchRe
 	return e.executeSwitchLocked(ctx, activeEmail, cand.Email, "auto", reason)
 }
 
-func (e *Engine) currentActiveEmail() string {
+func (e *Engine) currentActiveContext() (string, string) {
 	if sum := e.deps.QueryActiveSummary(); sum != nil {
 		e.deps.Quotas.UpdateFromLiveSummary(sum)
-		return strings.ToLower(strings.TrimSpace(sum.Email))
+		return strings.ToLower(strings.TrimSpace(sum.Email)), sum.ActiveModelPool
 	}
-	return ""
+	return "", ""
 }
 
-func (e *Engine) pickTopCandidate(activeEmail string) (Candidate, error) {
+func (e *Engine) pickTopCandidate(activeEmail string, activePool string) (Candidate, error) {
 	if e.deps.Store == nil {
 		return Candidate{}, errors.New("chưa cấu hình kho tài khoản")
 	}
@@ -240,11 +250,86 @@ func (e *Engine) pickTopCandidate(activeEmail string) (Candidate, error) {
 	if e.deps.Health != nil {
 		healthSnap = e.deps.Health.Snapshot()
 	}
-	ranked := RankCandidates(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, e.deps.Config.Get())
+	ranked := RankCandidatesForPool(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, e.deps.Config.Get(), activePool)
 	if len(ranked) == 0 {
 		return Candidate{}, errors.New("không có tài khoản dự phòng nào đang BẬT và hợp lệ")
 	}
 	return ranked[0], nil
+}
+
+// EvaluateAutoSwitchTrigger determines the effective model pool ("gemini" | "claude" | "both") and whether automatic switching should fire.
+// An overage Google One AI Credits balance of 0 does NOT trigger switching while regular subscription model quota remains above QuotaThreshold.
+func EvaluateAutoSwitchTrigger(
+	sum *idlegate.UserQuotaCreditsSummary,
+	quota AccountQuota,
+	hasQuota bool,
+	cfg Config,
+	quotaStalled bool,
+) (effectivePool string, reason string) {
+	var activePool string
+	if sum != nil {
+		activePool = sum.ActiveModelPool
+	}
+	effectivePool = ResolveEffectivePool(cfg.QuotaPoolMode, activePool)
+	if quotaStalled {
+		return effectivePool, "hết AI credits / quota trên phiên đang chạy"
+	}
+
+	var frac float64
+	hasFrac := false
+	switch effectivePool {
+	case PoolModeClaude:
+		if sum != nil && strings.EqualFold(sum.ActiveModelPool, PoolModeClaude) && sum.HasActiveModelQuota {
+			frac, hasFrac = sum.ActiveModelFraction, true
+		} else if sum != nil && sum.HasClaudeQuota {
+			frac, hasFrac = sum.ClaudeMinFraction, true
+		} else if hasQuota {
+			frac, hasFrac = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction), true
+		}
+	case PoolModeBoth:
+		var gemFrac, claudeFrac float64
+		hasGem, hasClaude := false, false
+		if sum != nil && sum.HasGeminiQuota {
+			gemFrac, hasGem = sum.GeminiMinFraction, true
+		} else if hasQuota {
+			gemFrac, hasGem = math.Min(quota.WeeklyFraction, quota.FiveHourFraction), true
+		}
+		if sum != nil && sum.HasClaudeQuota {
+			claudeFrac, hasClaude = sum.ClaudeMinFraction, true
+		} else if hasQuota {
+			claudeFrac, hasClaude = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction), true
+		}
+		switch {
+		case hasGem && hasClaude:
+			frac, hasFrac = math.Min(gemFrac, claudeFrac), true
+		case hasGem:
+			frac, hasFrac = gemFrac, true
+		case hasClaude:
+			frac, hasFrac = claudeFrac, true
+		}
+	default: // PoolModeGemini
+		if sum != nil && strings.EqualFold(sum.ActiveModelPool, PoolModeGemini) && sum.HasActiveModelQuota {
+			frac, hasFrac = sum.ActiveModelFraction, true
+		} else if sum != nil && sum.HasGeminiQuota {
+			frac, hasFrac = sum.GeminiMinFraction, true
+		} else if sum != nil && sum.HasModelQuota {
+			frac, hasFrac = sum.MinModelFraction, true
+		} else if hasQuota {
+			frac, hasFrac = math.Min(quota.WeeklyFraction, quota.FiveHourFraction), true
+		}
+	}
+
+	if hasFrac && frac <= cfg.QuotaThreshold {
+		switch effectivePool {
+		case PoolModeClaude:
+			return effectivePool, fmt.Sprintf("quota Claude·GPT %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+		case PoolModeBoth:
+			return effectivePool, fmt.Sprintf("quota Gemini/Claude %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+		default:
+			return effectivePool, fmt.Sprintf("quota Gemini %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+		}
+	}
+	return effectivePool, ""
 }
 
 func (e *Engine) executeSwitchLocked(ctx context.Context, fromEmail, targetEmail, mode, reason string) (SwitchResult, error) {
@@ -502,15 +587,8 @@ func (e *Engine) Run(ctx context.Context) {
 				quotaStalled = e.deps.IdleGate.Status().QuotaStalled
 			}
 
-			var reason string
-			switch {
-			case quotaStalled:
-				reason = "hết AI credits / quota trên phiên đang chạy"
-			case sum.MinModelFraction > 0 && sum.MinModelFraction <= cfg.QuotaThreshold:
-				reason = fmt.Sprintf("quota %.1f%% <= %.0f%%", sum.MinModelFraction*100, cfg.QuotaThreshold*100)
-			case sum.AvailablePromptCredits > 0 && sum.AvailablePromptCredits <= cfg.LowCreditsThreshold:
-				reason = fmt.Sprintf("prompt credits %d <= %d", sum.AvailablePromptCredits, cfg.LowCreditsThreshold)
-			}
+			accQuota, hasQuota := e.deps.Quotas.Get(sum.Email)
+			_, reason := EvaluateAutoSwitchTrigger(sum, accQuota, hasQuota, cfg, quotaStalled)
 			if reason != "" {
 				go func(r string) {
 					_, _ = e.TriggerAutoSwitch(ctx, r)

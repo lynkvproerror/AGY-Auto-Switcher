@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -218,17 +219,75 @@ func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken 
 	return active, nil
 }
 
-// UserQuotaCreditsSummary captures live AI credits and minimum model remaining quota from GetUserStatus.
+// UserQuotaCreditsSummary captures live Google One AI credits, active IDE model, and pool-separated remaining quotas from GetUserStatus.
 type UserQuotaCreditsSummary struct {
 	Email                  string  `json:"email"`
 	AvailablePromptCredits int     `json:"available_prompt_credits"`
 	AvailableFlowCredits   int     `json:"available_flow_credits"`
+	AICreditsAmount        int     `json:"ai_credits_amount"`
+	AICreditsMinUse        int     `json:"ai_credits_min_use"`
+	HasAICreditsInfo       bool    `json:"has_ai_credits_info"`
+	ActiveModelID          string  `json:"active_model_id,omitempty"`
+	ActiveModelLabel       string  `json:"active_model_label,omitempty"`
+	ActiveModelPool        string  `json:"active_model_pool,omitempty"`
+	ActiveModelFraction    float64 `json:"active_model_fraction"`
+	HasActiveModelQuota    bool    `json:"has_active_model_quota"`
+	GeminiMinFraction      float64 `json:"gemini_min_fraction"`
+	HasGeminiQuota         bool    `json:"has_gemini_quota"`
+	ClaudeMinFraction      float64 `json:"claude_min_fraction"`
+	HasClaudeQuota         bool    `json:"has_claude_quota"`
 	MinModelFraction       float64 `json:"min_model_fraction"`
+	HasModelQuota          bool    `json:"has_model_quota"`
 	LowCreditsWarning      bool    `json:"low_credits_warning"`
 }
 
-// QueryUserStatusSummaryRPC fetches live email, AI credits balance, and minimum model quota fraction via Connect-RPC.
+// ClassifyModelPool classifies a model label/identifier into "claude" (3P Claude & GPT pool) or "gemini".
+func ClassifyModelPool(label string, modelID string) string {
+	comb := strings.ToLower(strings.TrimSpace(label + " " + modelID))
+	if strings.Contains(comb, "claude") ||
+		strings.Contains(comb, "gpt") ||
+		strings.Contains(comb, "sonnet") ||
+		strings.Contains(comb, "opus") ||
+		strings.Contains(comb, "haiku") ||
+		strings.Contains(comb, "3p") ||
+		strings.Contains(comb, "anthropic") ||
+		strings.Contains(comb, "openai") {
+		return "claude"
+	}
+	return "gemini"
+}
+
+func parseProtoIntValue(v any) (int, bool) {
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.Atoi(s)
+		return n, err == nil
+	case float64:
+		return int(x), true
+	case json.Number:
+		n, err := x.Int64()
+		return int(n), err == nil
+	default:
+		return 0, false
+	}
+}
+
+// QueryUserStatusSummaryRPC fetches live email, Google One AI credits balance, active IDE model, and Gemini/Claude pool quota fractions via Connect-RPC.
 func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken string) (UserQuotaCreditsSummary, error) {
+	type rawCreditEntry struct {
+		CreditType                  string `json:"creditType"`
+		CreditAmount                any    `json:"creditAmount"`
+		MinimumCreditAmountForUsage any    `json:"minimumCreditAmountForUsage"`
+	}
+	type rawTierInfo struct {
+		ID               string           `json:"id"`
+		Name             string           `json:"name"`
+		AvailableCredits []rawCreditEntry `json:"availableCredits"`
+	}
 	var parsed struct {
 		UserStatus struct {
 			Email      string `json:"email"`
@@ -236,11 +295,24 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 				AvailablePromptCredits int `json:"availablePromptCredits"`
 				AvailableFlowCredits   int `json:"availableFlowCredits"`
 			} `json:"planStatus"`
+			UserTier               *rawTierInfo `json:"userTier"`
+			PaidTier               *rawTierInfo `json:"paidTier"`
+			CurrentTier            *rawTierInfo `json:"currentTier"`
 			CascadeModelConfigData struct {
+				DefaultOverrideModelConfig struct {
+					ModelOrAlias struct {
+						Model string `json:"model"`
+					} `json:"modelOrAlias"`
+				} `json:"defaultOverrideModelConfig"`
 				ClientModelConfigs []struct {
-					Label     string `json:"label"`
+					Label        string `json:"label"`
+					ModelOrAlias struct {
+						Model string `json:"model"`
+					} `json:"modelOrAlias"`
 					QuotaInfo *struct {
 						RemainingFraction *float64 `json:"remainingFraction"`
+						ResetTime         string   `json:"resetTime"`
+						IsExhausted       bool     `json:"isExhausted"`
 					} `json:"quotaInfo"`
 				} `json:"clientModelConfigs"`
 			} `json:"cascadeModelConfigData"`
@@ -257,23 +329,111 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 		Email:                  email,
 		AvailablePromptCredits: parsed.UserStatus.PlanStatus.AvailablePromptCredits,
 		AvailableFlowCredits:   parsed.UserStatus.PlanStatus.AvailableFlowCredits,
+		ActiveModelID:          strings.TrimSpace(parsed.UserStatus.CascadeModelConfigData.DefaultOverrideModelConfig.ModelOrAlias.Model),
 	}
-	hasFraction := false
-	minFraction := 0.0
-	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
-		if cfg.QuotaInfo == nil || cfg.QuotaInfo.RemainingFraction == nil {
+
+	for _, tier := range []*rawTierInfo{parsed.UserStatus.UserTier, parsed.UserStatus.PaidTier, parsed.UserStatus.CurrentTier} {
+		if tier == nil || len(tier.AvailableCredits) == 0 {
 			continue
 		}
-		frac := *cfg.QuotaInfo.RemainingFraction
-		if !hasFraction || frac < minFraction {
-			minFraction = frac
-			hasFraction = true
+		for _, cr := range tier.AvailableCredits {
+			ct := strings.ToUpper(strings.TrimSpace(cr.CreditType))
+			if ct != "" && ct != "GOOGLE_ONE_AI" && sum.HasAICreditsInfo {
+				continue
+			}
+			sum.HasAICreditsInfo = true
+			if amt, ok := parseProtoIntValue(cr.CreditAmount); ok {
+				sum.AICreditsAmount = amt
+			} else {
+				// Proto3 JSON omits creditAmount when its integer value is 0!
+				sum.AICreditsAmount = 0
+			}
+			if minUse, ok := parseProtoIntValue(cr.MinimumCreditAmountForUsage); ok {
+				sum.AICreditsMinUse = minUse
+			} else if sum.AICreditsMinUse == 0 {
+				sum.AICreditsMinUse = 50
+			}
+			if ct == "GOOGLE_ONE_AI" {
+				break
+			}
+		}
+		if sum.HasAICreditsInfo {
+			break
 		}
 	}
-	if hasFraction {
-		sum.MinModelFraction = minFraction
+
+	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
+		cfgID := strings.TrimSpace(cfg.ModelOrAlias.Model)
+		pool := ClassifyModelPool(cfg.Label, cfgID)
+
+		var frac float64
+		hasFrac := false
+		if cfg.QuotaInfo != nil {
+			switch {
+			case cfg.QuotaInfo.RemainingFraction != nil:
+				frac = *cfg.QuotaInfo.RemainingFraction
+				if frac < 0 {
+					frac = 0
+				} else if frac > 1 {
+					frac = 1
+				}
+				hasFrac = true
+			case cfg.QuotaInfo.IsExhausted || strings.TrimSpace(cfg.QuotaInfo.ResetTime) != "":
+				// Proto3 JSON omits remainingFraction when exhausted (0.0) while resetTime is populated!
+				frac = 0.0
+				hasFrac = true
+			}
+		}
+
+		if sum.ActiveModelID != "" && cfgID == sum.ActiveModelID {
+			sum.ActiveModelLabel = strings.TrimSpace(cfg.Label)
+			sum.ActiveModelPool = pool
+			if hasFrac {
+				sum.ActiveModelFraction = frac
+				sum.HasActiveModelQuota = true
+			}
+		}
+
+		if !hasFrac {
+			continue
+		}
+		if !sum.HasModelQuota || frac < sum.MinModelFraction {
+			sum.MinModelFraction = frac
+			sum.HasModelQuota = true
+		}
+		if pool == "claude" {
+			if !sum.HasClaudeQuota || frac < sum.ClaudeMinFraction {
+				sum.ClaudeMinFraction = frac
+				sum.HasClaudeQuota = true
+			}
+		} else {
+			if !sum.HasGeminiQuota || frac < sum.GeminiMinFraction {
+				sum.GeminiMinFraction = frac
+				sum.HasGeminiQuota = true
+			}
+		}
 	}
-	sum.LowCreditsWarning = sum.AvailablePromptCredits <= 50 || (hasFraction && sum.MinModelFraction <= 0.20)
+
+	if sum.ActiveModelPool == "" {
+		sum.ActiveModelPool = "gemini"
+	}
+	if !sum.HasActiveModelQuota {
+		switch {
+		case sum.ActiveModelPool == "claude" && sum.HasClaudeQuota:
+			sum.ActiveModelFraction = sum.ClaudeMinFraction
+			sum.HasActiveModelQuota = true
+		case sum.ActiveModelPool == "gemini" && sum.HasGeminiQuota:
+			sum.ActiveModelFraction = sum.GeminiMinFraction
+			sum.HasActiveModelQuota = true
+		case sum.HasModelQuota:
+			sum.ActiveModelFraction = sum.MinModelFraction
+			sum.HasActiveModelQuota = true
+		}
+	}
+
+	// Never raise LowCreditsWarning solely because Google One AI overage credits == 0 while active model pool > 20%.
+	sum.LowCreditsWarning = (sum.HasActiveModelQuota && sum.ActiveModelFraction <= 0.20) ||
+		(!sum.HasAICreditsInfo && sum.AvailablePromptCredits > 0 && sum.AvailablePromptCredits <= 50)
 	return sum, nil
 }
 

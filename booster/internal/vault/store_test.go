@@ -126,3 +126,58 @@ func TestMultiStoreSaveListAndCleanupDrafts(t *testing.T) {
 		t.Fatalf("SetAccountStatus(on) failed: %v", err)
 	}
 }
+
+func TestMultiStore_IgnoresAccTmpFilesAndCleansStaleTemps(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), "accounts_store", "antigravity")
+	storeMirror := filepath.Join(t.TempDir(), "release_pkg", "accounts_store", "antigravity")
+	mgr := vault.NewMultiStore([]string{storeDir, storeMirror})
+
+	if err := mgr.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "real.account@example.com",
+		AccessToken:  "ya29.real",
+		RefreshToken: "1//rt_real",
+		ExpiresIn:    3600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed leftover acc_tmp_*.json (with bogus/stale email or duplicate email) and *.tmp.* files
+	staleDup := filepath.Join(storeDir, "acc_tmp_1234_999.json")
+	staleOrphan := filepath.Join(storeDir, "acc_tmp_5678_111.json")
+	atomicTmp := filepath.Join(storeDir, "real.account@example.com.json.tmp.999")
+	_ = os.WriteFile(staleDup, []byte(`{"email":"real.account@example.com","saved_at":9999999999,"token_data":{"token":{"refresh_token":"1//stale_revoked"}}}`), 0o600)
+	_ = os.WriteFile(staleOrphan, []byte(`{"email":"ghost.tmp@example.com","saved_at":9999999999,"token_data":{"token":{"refresh_token":"1//ghost"}}}`), 0o600)
+	_ = os.WriteFile(atomicTmp, []byte(`{"email":"atomic.tmp@example.com","token_data":{"token":{"refresh_token":"1//atomic"}}}`), 0o600)
+
+	// 1. ListAccountCredentials & Inspect MUST ignore acc_tmp_* and *.tmp.* completely!
+	creds, err := mgr.ListAccountCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(creds) != 1 || creds[0].Email != "real.account@example.com" || creds[0].RefreshToken != "1//rt_real" {
+		t.Fatalf("expected only canonical real.account@example.com with 1//rt_real, got %+v", creds)
+	}
+
+	ov, err := mgr.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Accounts) != 1 || ov.Accounts[0].Email != "real.account@example.com" {
+		t.Fatalf("Inspect leaked temp files: %+v", ov.Accounts)
+	}
+
+	// 2. CleanupUnauthDrafts removes stale acc_tmp_*.json files while keeping real.account@example.com.json intact!
+	cleanRes, err := mgr.CleanupUnauthDrafts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleanRes.RemovedCount < 2 {
+		t.Fatalf("expected stale acc_tmp_*.json files removed, got %+v", cleanRes)
+	}
+	if _, statErr := os.Stat(staleDup); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s removed", staleDup)
+	}
+	if _, statErr := os.Stat(filepath.Join(storeDir, "real.account@example.com.json")); err != nil {
+		t.Fatalf("canonical account file must remain intact: %v", statErr)
+	}
+}

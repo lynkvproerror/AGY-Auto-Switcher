@@ -48,12 +48,12 @@
     .card h2 { margin: 0 0 6px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
     .card p.desc { margin: 0 0 12px; color: var(--muted); font-size: 13px; line-height: 1.45; }
     .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    input[type="text"], input[type="number"], textarea {
+    input[type="text"], input[type="number"], select, textarea {
       background: #080d19; color: var(--text); border: 1px solid var(--border);
       border-radius: 8px; padding: 8px 11px; font-size: 13px; font-family: inherit; outline: none;
     }
     input[type="text"] { width: 100%; }
-    input:focus, textarea:focus { border-color: var(--accent); }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     textarea { width: 100%; min-height: 84px; resize: vertical; font-family: Consolas, monospace; font-size: 12.5px; }
     button {
       cursor: pointer; border: none; border-radius: 8px; padding: 8px 14px;
@@ -148,9 +148,10 @@
           </div>
         </div>
         <div class="stat-pills">
-          <div class="pill">Prompt Credits: <b id="statPromptCredits">—</b></div>
-          <div class="pill">Flow Credits: <b id="statFlowCredits">—</b></div>
-          <div class="pill">Quota thấp nhất (RAM): <b id="statMinFrac">—</b></div>
+          <div class="pill">Model IDE: <b id="statActiveModel">—</b></div>
+          <div class="pill">Gemini (RAM): <b id="statGemFrac">—</b></div>
+          <div class="pill">Claude·GPT (RAM): <b id="statClaudeFrac">—</b></div>
+          <div class="pill" title="Số dư Google One AI overage credits thật (tối thiểu 50 để chạy vượt gói khi hết quota model)">Google AI Credits: <b id="statAICredits">—</b></div>
           <div class="pill">Safe Idle-Gate: <b id="statIdleGate">—</b></div>
         </div>
         <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -178,12 +179,17 @@
         </div>
         <div class="row" style="margin-top:12px;">
           <label style="font-size:12.5px;color:#cbd5e1;">Ngưỡng chuyển (%):
-            <input type="number" id="cfgThresholdPct" min="2" max="95" step="1" value="20" style="width:70px;margin-left:4px;">
+            <input type="number" id="cfgThresholdPct" min="2" max="95" step="1" value="20" style="width:68px;margin-left:4px;">
           </label>
-          <label style="font-size:12.5px;color:#cbd5e1;">Credits tối thiểu:
-            <input type="number" id="cfgLowCredits" min="0" max="5000" step="10" value="50" style="width:76px;margin-left:4px;">
+          <label style="font-size:12.5px;color:#cbd5e1;">Pool kiểm tra:
+            <select id="cfgPoolMode" onchange="saveSwitcherConfig()" style="margin-left:4px;">
+              <option value="auto">Tự động theo Model IDE</option>
+              <option value="both">Cả Gemini + Claude·GPT</option>
+              <option value="gemini">Chỉ Gemini</option>
+              <option value="claude">Chỉ Claude·GPT</option>
+            </select>
           </label>
-          <button class="btn-secondary" style="padding:7px 12px;" onclick="saveSwitcherConfig()">💾 Lưu cấu hình</button>
+          <button class="btn-secondary" style="padding:7px 12px;" onclick="saveSwitcherConfig()">💾 Lưu</button>
         </div>
       </div>
     </div>
@@ -192,7 +198,7 @@
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
         <div>
           <h2 style="margin:0;">📊 Danh sách Tài khoản &amp; Xếp hạng Ưu tiên (<span id="authCount">0</span>)</h2>
-          <p class="desc" style="margin:4px 0 0;">Xếp hạng động theo Tier → Quota Tuần cao → Quota 5h cao. Nút <b>[⚡ Chuyển]</b> luôn chạy ngay lập tức kể cả khi phiên khác đang bận.</p>
+          <p class="desc" style="margin:4px 0 0;">Đang xếp hạng theo Pool: <b id="effectivePoolLabel" style="color:#7dd3fc;">TỰ ĐỘNG</b> (Tier → Tuần cao → 5h cao). Nút <b>[⚡ Chuyển]</b> luôn chạy ngay lập tức.</p>
         </div>
         <div class="row">
           <button class="btn-secondary" id="btnCheckHealth" onclick="checkTokenHealth()">🩺 Kiểm tra Token</button>
@@ -209,12 +215,13 @@
               <th>Gói</th>
               <th>Gemini (Tuần / 5h)</th>
               <th>Claude·GPT (Tuần / 5h)</th>
+              <th>Google AI Credits</th>
               <th>Trạng thái</th>
               <th style="text-align:right;">Thao tác</th>
             </tr>
           </thead>
           <tbody id="accountsTbody">
-            <tr><td colspan="7" style="color:#64748b;text-align:center;padding:18px;">Đang tải danh sách tài khoản...</td></tr>
+            <tr><td colspan="8" style="color:#64748b;text-align:center;padding:18px;">Đang tải danh sách tài khoản...</td></tr>
           </tbody>
         </table>
       </div>
@@ -256,7 +263,7 @@
     let configDirty = false;
     let switchingBusy = false;
 
-    ['cfgThresholdPct', 'cfgLowCredits'].forEach(id => {
+    ['cfgThresholdPct', 'cfgPoolMode'].forEach(id => {
       document.getElementById(id).addEventListener('focus', () => { configDirty = true; });
       document.getElementById(id).addEventListener('blur', () => { setTimeout(() => { configDirty = false; }, 400); });
     });
@@ -313,16 +320,28 @@
         stBadge.textContent = sw.state || 'IDLE';
         stBadge.className = 'badge ' + (sw.state === 'WAITING_IDLE' || sw.state === 'SWITCHING' ? 'badge-warn' : 'badge-ok');
 
-        document.getElementById('statPromptCredits').textContent = cr.available_prompt_credits !== undefined ? cr.available_prompt_credits : '—';
-        document.getElementById('statFlowCredits').textContent = cr.available_flow_credits !== undefined ? cr.available_flow_credits : '—';
-        document.getElementById('statMinFrac').textContent = cr.min_model_fraction !== undefined ? Math.round(cr.min_model_fraction * 100) + '%' : '—';
+        const modLabel = cr.active_model_label || sw.active_model_label || (cr.active_model_pool ? cr.active_model_pool.toUpperCase() : '—');
+        const modPool = (cr.active_model_pool || sw.active_model_pool || '').toLowerCase();
+        document.getElementById('statActiveModel').textContent = modLabel + (modPool === 'claude' ? ' [Claude·GPT]' : (modPool === 'gemini' ? ' [Gemini]' : ''));
+        document.getElementById('statGemFrac').textContent = cr.has_gemini_quota ? Math.round((cr.gemini_min_fraction ?? 0) * 100) + '%' : (cr.min_model_fraction !== undefined ? Math.round(cr.min_model_fraction * 100) + '%' : '—');
+        document.getElementById('statClaudeFrac').textContent = cr.has_claude_quota ? Math.round((cr.claude_min_fraction ?? 0) * 100) + '%' : '—';
+        if (cr.has_ai_credits_info) {
+          const amt = cr.ai_credits_amount || 0;
+          document.getElementById('statAICredits').textContent = amt > 0 ? (amt.toLocaleString() + ' (khả dụng)') : '0 (dùng Quota gói)';
+        } else {
+          document.getElementById('statAICredits').textContent = '—';
+        }
+
+        const effPool = (sw.effective_pool || 'gemini').toLowerCase();
+        document.getElementById('effectivePoolLabel').textContent =
+          effPool === 'claude' ? 'CLAUDE · GPT (3P)' : (effPool === 'both' ? 'CẢ GEMINI & CLAUDE·GPT' : 'GEMINI');
 
         if (sw.config && !configDirty) {
           document.getElementById('cfgAutoSwitch').checked = !!sw.config.auto_switch_enabled;
           document.getElementById('cfgPreferWeekly').checked = !!sw.config.prefer_high_weekly;
           document.getElementById('cfgAutoResume').checked = !!sw.config.auto_resume_stalled;
           document.getElementById('cfgThresholdPct').value = Math.round((sw.config.quota_threshold || 0.20) * 100);
-          document.getElementById('cfgLowCredits').value = sw.config.low_credits_threshold ?? 50;
+          document.getElementById('cfgPoolMode').value = sw.config.quota_pool_mode || 'auto';
         }
 
         const list = sw.accounts || [];
@@ -333,7 +352,7 @@
 
         const tbody = document.getElementById('accountsTbody');
         if (list.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="7" style="color:#64748b;text-align:center;padding:18px;">Chưa có tài khoản nào trong kho.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="8" style="color:#64748b;text-align:center;padding:18px;">Chưa có tài khoản nào trong kho.</td></tr>';
         } else {
           tbody.innerHTML = list.map((a, idx) => {
             const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
@@ -348,8 +367,14 @@
             } else if (a.eligible) {
               stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
             } else {
-              stBadgeHtml = '<span class="badge badge-warn">Quota thấp</span>';
+              stBadgeHtml = '<span class="badge badge-warn">Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
             }
+
+            const aiCr = a.ai_credits_amount || 0;
+            const minUse = a.ai_credits_min_use || 50;
+            const aiCrHtml = aiCr > 0
+              ? '<span class="badge badge-ok" title="Tối thiểu ' + minUse + ' credits để chạy vượt gói">' + aiCr.toLocaleString() + '</span>'
+              : '<span style="color:#64748b;font-size:12px;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 <small>(Gói)</small></span>';
 
             const nextStatus = a.status === 'off' ? 'on' : 'off';
             const toggleLabel = a.status === 'off' ? 'Bật' : 'Tắt';
@@ -363,6 +388,7 @@
               '<td><b>' + (a.tier || 'PRO') + '</b></td>' +
               '<td>' + renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction) + '</td>' +
               '<td>' + renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1) + '</td>' +
+              '<td>' + aiCrHtml + '</td>' +
               '<td>' + stBadgeHtml + '</td>' +
               '<td style="text-align:right;white-space:nowrap;">' +
                 '<div style="display:inline-flex;gap:5px;align-items:center;">' +
@@ -388,13 +414,13 @@
     async function saveSwitcherConfig() {
       configDirty = false;
       const pct = parseFloat(document.getElementById('cfgThresholdPct').value || '20');
-      const lowCr = parseInt(document.getElementById('cfgLowCredits').value || '50', 10);
+      const poolMode = document.getElementById('cfgPoolMode').value || 'auto';
       const payload = {
         auto_switch_enabled: document.getElementById('cfgAutoSwitch').checked,
         prefer_high_weekly: document.getElementById('cfgPreferWeekly').checked,
         auto_resume_stalled: document.getElementById('cfgAutoResume').checked,
         quota_threshold: Math.max(0.02, Math.min(0.95, pct / 100.0)),
-        low_credits_threshold: isNaN(lowCr) ? 50 : lowCr
+        quota_pool_mode: poolMode
       };
       const res = await fetch('/api/switcher/config', {
         method: 'POST',
@@ -406,7 +432,7 @@
         showToast('❌ ' + (data.error || 'Lưu cấu hình thất bại'), true);
         return;
       }
-      showToast('⚙️ Đã cập nhật cấu hình động: ngưỡng ' + Math.round(data.quota_threshold * 100) + '%, ưu tiên ' + (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao') + '.', false);
+      showToast('⚙️ Đã lưu cấu hình: ngưỡng ' + Math.round(data.quota_threshold * 100) + '%, pool=' + data.quota_pool_mode + ', ưu tiên ' + (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao') + '.', false);
       refreshStatus();
     }
 

@@ -362,3 +362,197 @@ func TestEngine_ManualSwitchAndAutoSwitchWaitIdle(t *testing.T) {
 		t.Fatalf("unexpected timeline log content:\n%s", string(logRaw))
 	}
 }
+
+func TestQuotaStore_ParsesGoogleOneAICreditsAndPersistsZeroClaude(t *testing.T) {
+	qLogDir := filepath.Join(t.TempDir(), "quota_log")
+	creditBalance := "" // first request: omitted Proto3 zero!
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1internal:loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
+		credObj := map[string]any{
+			"creditType":                  "GOOGLE_ONE_AI",
+			"minimumCreditAmountForUsage": "50",
+		}
+		if creditBalance != "" {
+			credObj["creditAmount"] = creditBalance
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cloudaicompanionProject": "aicode-consumers",
+			"paidTier": map[string]any{
+				"id":               "g1-pro-tier",
+				"name":             "Google AI Pro",
+				"availableCredits": []any{credObj},
+			},
+		})
+	})
+	mux.HandleFunc("/v1internal:retrieveUserQuotaSummary", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"groups": []map[string]any{
+				{
+					"displayName": "Gemini Models",
+					"buckets": []map[string]any{
+						{"bucketId": "gemini-weekly", "remainingFraction": 0.90},
+						{"bucketId": "gemini-5h", "remainingFraction": 0.95},
+					},
+				},
+				{
+					"displayName": "Claude and GPT models",
+					"buckets": []map[string]any{
+						{"bucketId": "3p-weekly", "resetTime": "2026-12-03T00:00:00Z"},
+						{"bucketId": "3p-5h", "resetTime": "2026-11-30T08:00:00Z"},
+					},
+				},
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	qs := switcher.NewQuotaStore(qLogDir, srv.URL)
+	qZero, err := qs.FetchAccountQuota(context.Background(), vault.StoredCredential{
+		Email:       "zero.credits@example.com",
+		AccessToken: "ya29.ok",
+		Expiry:      time.Now().Add(time.Hour),
+	}, nil)
+	if err != nil {
+		t.Fatalf("FetchAccountQuota(zero) failed: %v", err)
+	}
+	if qZero.AICreditsAmount != 0 || qZero.AICreditsMinUse != 50 {
+		t.Fatalf("expected AICreditsAmount=0 AICreditsMinUse=50, got %+v", qZero)
+	}
+	if qZero.ClaudeWeeklyFraction != 0.0 || qZero.ClaudeFiveHourFraction != 0.0 {
+		t.Fatalf("expected exhausted Claude 0.0/0.0, got %+v", qZero)
+	}
+
+	creditBalance = "1280"
+	qPaid, err := qs.FetchAccountQuota(context.Background(), vault.StoredCredential{
+		Email:       "paid.credits@example.com",
+		AccessToken: "ya29.ok",
+		Expiry:      time.Now().Add(time.Hour),
+	}, nil)
+	if err != nil {
+		t.Fatalf("FetchAccountQuota(paid) failed: %v", err)
+	}
+	if qPaid.AICreditsAmount != 1280 || qPaid.AICreditsMinUse != 50 {
+		t.Fatalf("expected AICreditsAmount=1280 AICreditsMinUse=50, got %+v", qPaid)
+	}
+
+	// Verify HydrateFromDisk preserves AICreditsAmount AND does NOT overwrite 0.0 Claude quota with 1.0!
+	qsReload := switcher.NewQuotaStore(qLogDir, srv.URL)
+	if n := qsReload.HydrateFromDisk(); n != 2 {
+		t.Fatalf("expected 2 hydrated entries, got %d", n)
+	}
+	reZero, ok := qsReload.Get("zero.credits@example.com")
+	if !ok || reZero.ClaudeWeeklyFraction != 0.0 || reZero.ClaudeFiveHourFraction != 0.0 || reZero.AICreditsMinUse != 50 {
+		t.Fatalf("expected hydrated 0.0 Claude quota and minUse=50 preserved, got %+v", reZero)
+	}
+	rePaid, ok := qsReload.Get("paid.credits@example.com")
+	if !ok || rePaid.AICreditsAmount != 1280 {
+		t.Fatalf("expected hydrated AICreditsAmount=1280, got %+v", rePaid)
+	}
+}
+
+func TestRankCandidatesForPool_ClaudeGeminiAndBothModes(t *testing.T) {
+	creds := []vault.StoredCredential{
+		{Email: "active@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt0"},
+		{Email: "gem_top_claude_zero@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt1"},
+		{Email: "claude_mid_wk@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt2"},
+		{Email: "claude_top_wk@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt3"},
+	}
+	quotas := map[string]switcher.AccountQuota{
+		"active@example.com":              {Email: "active@example.com", Tier: "PRO", WeeklyFraction: 0.90, FiveHourFraction: 0.90, ClaudeWeeklyFraction: 0.05, ClaudeFiveHourFraction: 0.05, HasClaudeQuota: true},
+		"gem_top_claude_zero@example.com": {Email: "gem_top_claude_zero@example.com", Tier: "PRO", WeeklyFraction: 0.99, FiveHourFraction: 0.99, ClaudeWeeklyFraction: 0.0, ClaudeFiveHourFraction: 0.0, HasClaudeQuota: true},
+		"claude_mid_wk@example.com":       {Email: "claude_mid_wk@example.com", Tier: "PRO", WeeklyFraction: 0.40, FiveHourFraction: 0.40, ClaudeWeeklyFraction: 0.65, ClaudeFiveHourFraction: 0.98, HasClaudeQuota: true},
+		"claude_top_wk@example.com":       {Email: "claude_top_wk@example.com", Tier: "PRO", WeeklyFraction: 0.50, FiveHourFraction: 0.50, ClaudeWeeklyFraction: 0.92, ClaudeFiveHourFraction: 0.85, HasClaudeQuota: true},
+	}
+
+	// 1. Auto mode with active Claude model -> filters out gem_top_claude_zero (0% Claude) and ranks claude_top_wk (92%) first!
+	rankedClaude := switcher.RankCandidatesForPool(creds, quotas, nil, "active@example.com", switcher.Config{
+		QuotaThreshold:   0.20,
+		PreferHighWeekly: true,
+		QuotaPoolMode:    switcher.PoolModeAuto,
+	}, "claude")
+	if len(rankedClaude) != 2 || rankedClaude[0].Email != "claude_top_wk@example.com" || rankedClaude[1].Email != "claude_mid_wk@example.com" {
+		t.Fatalf("expected [claude_top_wk, claude_mid_wk] for Claude pool, got %+v", rankedClaude)
+	}
+
+	// 2. Auto mode with active Gemini model -> ranks gem_top_claude_zero (99% Gemini) first!
+	rankedGemini := switcher.RankCandidatesForPool(creds, quotas, nil, "active@example.com", switcher.Config{
+		QuotaThreshold:   0.20,
+		PreferHighWeekly: true,
+		QuotaPoolMode:    switcher.PoolModeAuto,
+	}, "gemini")
+	if len(rankedGemini) != 3 || rankedGemini[0].Email != "gem_top_claude_zero@example.com" {
+		t.Fatalf("expected gem_top_claude_zero first for Gemini pool, got %+v", rankedGemini)
+	}
+
+	// 3. Both mode -> requires BOTH Gemini > 20% AND Claude > 20%, ranking min(GemWk, ClaudeWk) DESC!
+	rankedBoth := switcher.RankCandidatesForPool(creds, quotas, nil, "active@example.com", switcher.Config{
+		QuotaThreshold:   0.20,
+		PreferHighWeekly: true,
+		QuotaPoolMode:    switcher.PoolModeBoth,
+	}, "gemini")
+	if len(rankedBoth) != 2 || rankedBoth[0].Email != "claude_top_wk@example.com" {
+		t.Fatalf("expected [claude_top_wk, claude_mid_wk] in PoolModeBoth, got %+v", rankedBoth)
+	}
+}
+
+func TestEvaluateAutoSwitchTrigger_ClaudePoolAndZeroAICreditsNoFalseTrigger(t *testing.T) {
+	cfg := switcher.DefaultConfig() // QuotaThreshold=0.20, QuotaPoolMode="auto"
+
+	// 1. Zero Google One AI Credits + stubbed low prompt credits MUST NOT false-trigger while active Gemini pool is 80%
+	pool, reason := switcher.EvaluateAutoSwitchTrigger(&idlegate.UserQuotaCreditsSummary{
+		Email:                  "pro@example.com",
+		AvailablePromptCredits: 10, // even if stubbed low
+		AICreditsAmount:        0,
+		AICreditsMinUse:        50,
+		HasAICreditsInfo:       true,
+		ActiveModelPool:        "gemini",
+		ActiveModelFraction:    0.80,
+		HasActiveModelQuota:    true,
+		GeminiMinFraction:      0.80,
+		HasGeminiQuota:         true,
+		ClaudeMinFraction:      1.0,
+		HasClaudeQuota:         true,
+	}, switcher.AccountQuota{}, false, cfg, false)
+	if pool != "gemini" || reason != "" {
+		t.Fatalf("expected zero trigger when Gemini=80%% and AICredits=0, got pool=%q reason=%q", pool, reason)
+	}
+
+	// 2. Active model is Claude Opus at 0% (Proto3 zero!) while Gemini is 95% -> MUST trigger auto-switch on Claude pool!
+	pool2, reason2 := switcher.EvaluateAutoSwitchTrigger(&idlegate.UserQuotaCreditsSummary{
+		Email:               "pro@example.com",
+		AICreditsAmount:     0,
+		HasAICreditsInfo:    true,
+		ActiveModelPool:     "claude",
+		ActiveModelLabel:    "Claude Opus 5.5 (High)",
+		ActiveModelFraction: 0.0,
+		HasActiveModelQuota: true,
+		GeminiMinFraction:   0.95,
+		HasGeminiQuota:      true,
+		ClaudeMinFraction:   0.0,
+		HasClaudeQuota:      true,
+		MinModelFraction:    0.0,
+		HasModelQuota:       true,
+	}, switcher.AccountQuota{}, false, cfg, false)
+	if pool2 != "claude" || !strings.Contains(strings.ToLower(reason2), "claude") {
+		t.Fatalf("expected Claude auto-switch trigger when Claude=0%%, got pool=%q reason=%q", pool2, reason2)
+	}
+
+	// 3. PoolModeBoth triggers when Claude=12% even if active model is Gemini=90%
+	cfgBoth := cfg
+	cfgBoth.QuotaPoolMode = switcher.PoolModeBoth
+	pool3, reason3 := switcher.EvaluateAutoSwitchTrigger(&idlegate.UserQuotaCreditsSummary{
+		Email:               "pro@example.com",
+		ActiveModelPool:     "gemini",
+		ActiveModelFraction: 0.90,
+		HasActiveModelQuota: true,
+		GeminiMinFraction:   0.90,
+		HasGeminiQuota:      true,
+		ClaudeMinFraction:   0.12,
+		HasClaudeQuota:      true,
+	}, switcher.AccountQuota{}, false, cfgBoth, false)
+	if pool3 != "both" || reason3 == "" {
+		t.Fatalf("expected PoolModeBoth trigger when Claude=12%%, got pool=%q reason=%q", pool3, reason3)
+	}
+}

@@ -1,7 +1,9 @@
 package pecred
 
 import (
-	"crypto/sha256"
+	"bytes"
+	"debug/pe"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -16,20 +18,14 @@ type ClientCredentials struct {
 	ClientSecret string
 }
 
-const (
-	// Non-reversible SHA-256 prefixes disambiguating the production Antigravity Desktop client
-	// from staging/dev client IDs bundled in language_server.exe.
-	prodClientIDHashPrefix     = "bf00c418024ba6bf"
-	prodClientSecretHashPrefix = "1d2f041093fd95aa"
-)
-
 var (
-	reClientID     = regexp.MustCompile(`\d{10,}-[a-z0-9]{20,45}\.apps\.googleusercontent\.com`)
-	reClientSecret = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{28}`)
+	reClientID         = regexp.MustCompile(`\d{10,}-[a-z0-9]{20,45}\.apps\.googleusercontent\.com`)
+	reClientSecret     = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{28}`)
+	rePersonalAsarConf = regexp.MustCompile(`clientId:\s*['"](\d{10,}-[a-z0-9]{20,45}\.apps\.googleusercontent\.com)['"][^}]{0,320}https://www\.googleapis\.com/auth/aicode`)
 )
 
-// DiscoverCredentials locates OAuth client parameters natively from environment variables or
-// the installed Antigravity IDE language_server binary (with optional repo fallback for headless tests).
+// DiscoverCredentials locates OAuth client parameters dynamically from environment variables or
+// the installed Antigravity IDE (pairing app.asar's personal auth/aicode clientId with language_server.exe's PE .text references).
 func DiscoverCredentials(repoRoot string) (ClientCredentials, error) {
 	if envID, envSec := strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_ID")), strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_SECRET")); envID != "" && envSec != "" {
 		return ClientCredentials{ClientID: envID, ClientSecret: envSec}, nil
@@ -70,8 +66,7 @@ func DiscoverCredentials(repoRoot string) (ClientCredentials, error) {
 	return ClientCredentials{}, errors.New("không tìm thấy cài đặt Antigravity (language_server.exe) hoặc biến môi trường AS_OAUTH_CLIENT_ID")
 }
 
-// ExtractFromFile extracts OAuth client credentials from a compiled binary or environment overrides
-// without embedding static secrets in source code.
+// ExtractFromFile extracts OAuth client credentials dynamically from a binary (plus sibling app.asar scope metadata if present).
 func ExtractFromFile(binaryPath string) (ClientCredentials, error) {
 	if envID, envSec := strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_ID")), strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_SECRET")); envID != "" && envSec != "" {
 		return ClientCredentials{ClientID: envID, ClientSecret: envSec}, nil
@@ -81,33 +76,217 @@ func ExtractFromFile(binaryPath string) (ClientCredentials, error) {
 	if err != nil {
 		return ClientCredentials{}, fmt.Errorf("không thể đọc tệp nhị phân %s: %w", binaryPath, err)
 	}
-	return ExtractFromBytes(raw)
+
+	preferredCID := discoverPersonalClientIDNearBinary(binaryPath)
+	return extractWithPreferredClientID(raw, preferredCID)
 }
 
-func selectByHashPrefix(matches [][]byte, prefix string) string {
-	for _, m := range matches {
-		sum := fmt.Sprintf("%x", sha256.Sum256(m))
-		if strings.HasPrefix(sum, prefix) {
-			return string(m)
-		}
-	}
-	return string(matches[0])
-}
-
-// ExtractFromBytes extracts exact-length OAuth client parameters from raw binary bytes.
+// ExtractFromBytes extracts exact-length OAuth client parameters dynamically from raw binary bytes using PE code co-locality.
 func ExtractFromBytes(raw []byte) (ClientCredentials, error) {
-	cids := reClientID.FindAll(raw, -1)
-	if len(cids) == 0 {
+	return extractWithPreferredClientID(raw, "")
+}
+
+func discoverPersonalClientIDNearBinary(binaryPath string) string {
+	if strings.TrimSpace(binaryPath) == "" {
+		return ""
+	}
+	// Check ../app.asar relative to resources/bin/language_server.exe using SIMD bytes.Index
+	resDir := filepath.Dir(filepath.Dir(binaryPath))
+	asarPath := filepath.Join(resDir, "app.asar")
+	raw, err := os.ReadFile(asarPath)
+	if err != nil {
+		return ""
+	}
+	needle := []byte("https://www.googleapis.com/auth/aicode")
+	offset := 0
+	for offset < len(raw) {
+		idx := bytes.Index(raw[offset:], needle)
+		if idx < 0 {
+			break
+		}
+		absPos := offset + idx
+		winStart := absPos - 400
+		if winStart < 0 {
+			winStart = 0
+		}
+		winEnd := absPos + len(needle) + 64
+		if winEnd > len(raw) {
+			winEnd = len(raw)
+		}
+		if m := rePersonalAsarConf.FindSubmatch(raw[winStart:winEnd]); len(m) >= 2 {
+			return string(m[1])
+		}
+		offset = absPos + len(needle)
+	}
+	return ""
+}
+
+type peCodePair struct {
+	ClientID     string
+	ClientSecret string
+	Delta        int64
+}
+
+func extractWithPreferredClientID(raw []byte, preferredCID string) (ClientCredentials, error) {
+	cidLocs := reClientID.FindAllIndex(raw, -1)
+	if len(cidLocs) == 0 {
 		return ClientCredentials{}, errors.New("không tìm thấy OAuth client_id trong tệp nhị phân")
 	}
-
-	secs := reClientSecret.FindAll(raw, -1)
-	if len(secs) == 0 {
+	secLocs := reClientSecret.FindAllIndex(raw, -1)
+	if len(secLocs) == 0 {
 		return ClientCredentials{}, errors.New("không tìm thấy OAuth client_secret (35 byte) trong tệp nhị phân")
 	}
 
+	// Fast path when binary contains a single (ClientID, ClientSecret) pair
+	if len(cidLocs) == 1 && len(secLocs) == 1 {
+		return ClientCredentials{
+			ClientID:     string(raw[cidLocs[0][0]:cidLocs[0][1]]),
+			ClientSecret: string(raw[secLocs[0][0]:secLocs[0][1]]),
+		}, nil
+	}
+
+	// Dynamic PE .text RIP-relative LEA co-location analysis (zero static hashes/offsets)
+	if pairs := extractColocatedPairsFromPE(raw, cidLocs, secLocs); len(pairs) > 0 {
+		if preferredCID != "" {
+			for i := len(pairs) - 1; i >= 0; i-- {
+				if pairs[i].ClientID == preferredCID {
+					return ClientCredentials{
+						ClientID:     pairs[i].ClientID,
+						ClientSecret: pairs[i].ClientSecret,
+					}, nil
+				}
+			}
+		}
+		// Without app.asar, select the tightest oauth2.Config struct initialization pair (delta <= 32 bytes)
+		var best *peCodePair
+		for i := range pairs {
+			if pairs[i].Delta > 0 && pairs[i].Delta <= 32 {
+				best = &pairs[i]
+			}
+		}
+		if best != nil {
+			return ClientCredentials{
+				ClientID:     best.ClientID,
+				ClientSecret: best.ClientSecret,
+			}, nil
+		}
+		last := pairs[len(pairs)-1]
+		return ClientCredentials{
+			ClientID:     last.ClientID,
+			ClientSecret: last.ClientSecret,
+		}, nil
+	}
+
+	if preferredCID != "" {
+		for i, loc := range cidLocs {
+			cid := string(raw[loc[0]:loc[1]])
+			if cid == preferredCID && i < len(secLocs) {
+				return ClientCredentials{
+					ClientID:     cid,
+					ClientSecret: string(raw[secLocs[i][0]:secLocs[i][1]]),
+				}, nil
+			}
+		}
+	}
+
 	return ClientCredentials{
-		ClientID:     selectByHashPrefix(cids, prodClientIDHashPrefix),
-		ClientSecret: selectByHashPrefix(secs, prodClientSecretHashPrefix),
+		ClientID:     string(raw[cidLocs[0][0]:cidLocs[0][1]]),
+		ClientSecret: string(raw[secLocs[0][0]:secLocs[0][1]]),
 	}, nil
+}
+
+// extractColocatedPairsFromPE parses x86-64 PE sections via Go's standard debug/pe package and matches
+// RIP-relative LEA instructions loading ClientID and ClientSecret side-by-side in the same function/init block.
+func extractColocatedPairsFromPE(raw []byte, cidLocs [][]int, secLocs [][]int) []peCodePair {
+	peFile, err := pe.NewFile(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	defer peFile.Close()
+
+	opt64, ok := peFile.OptionalHeader.(*pe.OptionalHeader64)
+	if !ok {
+		return nil
+	}
+	imageBase := opt64.ImageBase
+
+	fileOffToVA := func(foff uint32) (uint64, bool) {
+		for _, s := range peFile.Sections {
+			if foff >= s.Offset && foff < s.Offset+s.Size {
+				return imageBase + uint64(s.VirtualAddress) + uint64(foff-s.Offset), true
+			}
+		}
+		return 0, false
+	}
+
+	cidByVA := make(map[uint64]string, len(cidLocs))
+	for _, loc := range cidLocs {
+		if va, ok := fileOffToVA(uint32(loc[0])); ok {
+			cidByVA[va] = string(raw[loc[0]:loc[1]])
+		}
+	}
+	secByVA := make(map[uint64]string, len(secLocs))
+	for _, loc := range secLocs {
+		if va, ok := fileOffToVA(uint32(loc[0])); ok {
+			secByVA[va] = string(raw[loc[0]:loc[1]])
+		}
+	}
+	if len(cidByVA) == 0 || len(secByVA) == 0 {
+		return nil
+	}
+
+	type codeRef struct {
+		instrVA uint64
+		val     string
+	}
+	var cidRefs []codeRef
+	var secRefs []codeRef
+
+	for _, s := range peFile.Sections {
+		if s.Name != ".text" || int(s.Offset+s.Size) > len(raw) {
+			continue
+		}
+		text := raw[s.Offset : s.Offset+s.Size]
+		secBaseVA := imageBase + uint64(s.VirtualAddress)
+		limit := len(text) - 7
+		for i := 0; i <= limit; i++ {
+			rex := text[i]
+			if (rex != 0x48 && rex != 0x4C) || text[i+1] != 0x8D {
+				continue
+			}
+			modrm := text[i+2]
+			if (modrm & 0xC7) != 0x05 {
+				continue
+			}
+			disp := int64(int32(binary.LittleEndian.Uint32(text[i+3 : i+7])))
+			instrVA := secBaseVA + uint64(i)
+			targetVA := uint64(int64(instrVA) + 7 + disp)
+			if cid, isCID := cidByVA[targetVA]; isCID {
+				cidRefs = append(cidRefs, codeRef{instrVA: instrVA, val: cid})
+			} else if sec, isSec := secByVA[targetVA]; isSec {
+				secRefs = append(secRefs, codeRef{instrVA: instrVA, val: sec})
+			}
+		}
+	}
+
+	var pairs []peCodePair
+	for _, cr := range cidRefs {
+		var bestSec string
+		bestDelta := int64(9999)
+		for _, sr := range secRefs {
+			delta := int64(sr.instrVA) - int64(cr.instrVA)
+			if delta > 0 && delta <= 160 && delta < bestDelta {
+				bestDelta = delta
+				bestSec = sr.val
+			}
+		}
+		if bestSec != "" {
+			pairs = append(pairs, peCodePair{
+				ClientID:     cr.val,
+				ClientSecret: bestSec,
+				Delta:        bestDelta,
+			})
+		}
+	}
+	return pairs
 }

@@ -56,4 +56,7 @@ func TestExtractAndDiscoverCredentials_NativeIDEAndSynthetic(t *testing.T) {
 	if strings.Contains(string(srcBytes), ".apps.googleusercontent.com\"") && strings.Contains(string(srcBytes), "1071") {
 		t.Fatal("source hygiene violation: hardcoded client ID found in extractor.go")
 	}
+	if strings.Contains(string(srcBytes), "prodClientIDHashPrefix") || strings.Contains(string(srcBytes), "sha256") {
+		t.Fatal("expected zero static SHA-256 hex prefixes in extractor.go")
+	}
 }

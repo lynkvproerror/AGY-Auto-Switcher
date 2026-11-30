@@ -543,8 +543,13 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	prevMsg := e.Status().StatusMessage
-	e.setState(StateRefreshingQuota, "🔄 Đang cập nhật quota các tài khoản...", "")
+	e.stateMu.RLock()
+	wasIdle := e.state == StateIdle
+	prevMsg := e.statusMsg
+	e.stateMu.RUnlock()
+	if wasIdle {
+		e.setState(StateRefreshingQuota, "🔄 Đang cập nhật quota các tài khoản...", "")
+	}
 	updated := 0
 	for i, c := range creds {
 		if ctx.Err() != nil {
@@ -563,7 +568,12 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 			}
 		}
 	}
-	e.setState(StateIdle, prevMsg, "")
+	e.stateMu.Lock()
+	if e.state == StateRefreshingQuota {
+		e.state = StateIdle
+		e.statusMsg = prevMsg
+	}
+	e.stateMu.Unlock()
 	return updated, nil
 }
 

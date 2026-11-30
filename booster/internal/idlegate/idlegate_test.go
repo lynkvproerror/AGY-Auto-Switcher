@@ -372,3 +372,67 @@ func TestQueryProcessCommandLineWin32_ReadsCurrentProcess(t *testing.T) {
 		t.Fatalf("expected non-empty command line for current test PID %d", os.Getpid())
 	}
 }
+
+func TestInspectBrainMidTurnTurns_ProtectsInterStepPauseUnlessTerminalQuotaOrDone(t *testing.T) {
+	now := time.Now().UTC()
+	writeTranscript := func(root, convID string, mtime time.Time, lines ...string) {
+		p := filepath.Join(root, convID, ".system_generated", "logs", "transcript.jsonl")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := strings.Join(lines, "\n") + "\n"
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, mtime, mtime)
+	}
+
+	// 1. Recent tool output (MODEL/GENERIC DONE) awaiting next planner step -> mid-turn BUSY!
+	brainBusy := t.TempDir()
+	writeTranscript(brainBusy, "conv-mid", now.Add(-4*time.Second),
+		`{"step_index":10,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file"}]}`,
+		`{"step_index":11,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"`+now.Add(-4*time.Second).Format(time.RFC3339)+`"}`,
+	)
+	if n := InspectBrainMidTurnTurns(brainBusy, now, 20*time.Second); n != 1 {
+		t.Fatalf("expected 1 mid-turn conversation after recent tool output, got %d", n)
+	}
+
+	// 2. Clean planner text-only reply (no tool_calls) -> turn genuinely completed -> 0!
+	brainDone := t.TempDir()
+	writeTranscript(brainDone, "conv-done", now.Add(-4*time.Second),
+		`{"step_index":12,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"All done"}`,
+	)
+	if n := InspectBrainMidTurnTurns(brainDone, now, 20*time.Second); n != 0 {
+		t.Fatalf("expected 0 mid-turn count after final PLANNER_RESPONSE, got %d", n)
+	}
+
+	// 3. Quota exhaustion error -> must NOT block switch -> 0!
+	brainQuota := t.TempDir()
+	writeTranscript(brainQuota, "conv-quota", now.Add(-3*time.Second),
+		`{"step_index":13,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"HTTP 429 RESOURCE_EXHAUSTED quota exhausted"}`,
+	)
+	if n := InspectBrainMidTurnTurns(brainQuota, now, 20*time.Second); n != 0 {
+		t.Fatalf("expected 0 mid-turn count on quota error so switch proceeds, got %d", n)
+	}
+
+	// 4. Stale GENERIC entry (> 20s) -> timed out -> 0!
+	brainStale := t.TempDir()
+	writeTranscript(brainStale, "conv-stale", now.Add(-45*time.Second),
+		`{"step_index":14,"source":"MODEL","type":"GENERIC","status":"DONE"}`,
+	)
+	if n := InspectBrainMidTurnTurns(brainStale, now, 20*time.Second); n != 0 {
+		t.Fatalf("expected 0 mid-turn count for stale transcript, got %d", n)
+	}
+
+	// Wire through Detector.WithMidTurnChecker cleanly
+	det := NewDetector(
+		WithProcessScanner(func() ([]ProcessInfo, error) { return nil, nil }),
+		WithHybridTurnQuerier(func(time.Time) (int, string, error) { return 0, TurnSourceLanguageServerRPC, nil }),
+		WithMidTurnChecker(func(n time.Time) (int, error) { return InspectBrainMidTurnTurns(brainBusy, n, 20*time.Second), nil }),
+		WithClock(func() time.Time { return now }),
+	)
+	st := det.Probe()
+	if !st.Busy || st.ActiveTurnCount != 1 {
+		t.Fatalf("expected Detector BUSY from mid-turn inter-step pause, got %+v", st)
+	}
+}

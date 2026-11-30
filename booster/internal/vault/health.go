@@ -31,9 +31,11 @@ type TokenRefreshFn func(ctx context.Context, refreshToken string) (oauthflow.Au
 
 // HealthMonitor periodically verifies and proactively refreshes expiring OAuth tokens across stores.
 type HealthMonitor struct {
-	store         *MultiStore
-	refreshFn     TokenRefreshFn
-	refreshMargin time.Duration
+	store             *MultiStore
+	refreshFn         TokenRefreshFn
+	refreshMargin     time.Duration
+	startupDelay      time.Duration
+	transientBackoffs []time.Duration
 
 	mu     sync.RWMutex
 	states map[string]TokenHealth
@@ -42,10 +44,27 @@ type HealthMonitor struct {
 // NewHealthMonitor constructs a TokenHealthMonitor wired to store and refreshFn.
 func NewHealthMonitor(store *MultiStore, refreshFn TokenRefreshFn) *HealthMonitor {
 	return &HealthMonitor{
-		store:         store,
-		refreshFn:     refreshFn,
-		refreshMargin: 10 * time.Minute,
-		states:        map[string]TokenHealth{},
+		store:             store,
+		refreshFn:         refreshFn,
+		refreshMargin:     10 * time.Minute,
+		startupDelay:      4 * time.Second,
+		transientBackoffs: []time.Duration{10 * time.Second, 30 * time.Second, 60 * time.Second},
+		states:            map[string]TokenHealth{},
+	}
+}
+
+// SetTimings overrides startup delay and transient network backoff schedule (used by unit tests).
+func (h *HealthMonitor) SetTimings(startup time.Duration, backoffs []time.Duration) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if startup > 0 {
+		h.startupDelay = startup
+	}
+	if len(backoffs) > 0 {
+		h.transientBackoffs = append([]time.Duration(nil), backoffs...)
 	}
 }
 
@@ -156,28 +175,53 @@ func (h *HealthMonitor) CheckAll(ctx context.Context, force bool) map[string]Tok
 	return nextStates
 }
 
+func shouldRetryTransientBatch(snap map[string]TokenHealth) bool {
+	if len(snap) == 0 {
+		return false
+	}
+	netCount := 0
+	for _, st := range snap {
+		switch st.Status {
+		case HealthHealthy, HealthRefreshed, HealthRevoked:
+			return false
+		case HealthNetworkError:
+			netCount++
+		}
+	}
+	return netCount == len(snap)
+}
+
 // Run performs an initial check shortly after startup and repeats on interval until ctx is cancelled.
+// When all accounts hit transient network errors (e.g. OS wake-up DNS outage), bounded quick retries run automatically.
 func (h *HealthMonitor) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 15 * time.Minute
 	}
-	initTimer := time.NewTimer(4 * time.Second)
-	select {
-	case <-ctx.Done():
-		initTimer.Stop()
-		return
-	case <-initTimer.C:
-		h.CheckAll(ctx, false)
+	h.mu.RLock()
+	startup := h.startupDelay
+	backoffs := append([]time.Duration(nil), h.transientBackoffs...)
+	h.mu.RUnlock()
+	if startup <= 0 {
+		startup = 4 * time.Second
 	}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	nextWait := startup
+	retryIdx := 0
 	for {
+		timer := time.NewTimer(nextWait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			h.CheckAll(ctx, false)
+		case <-timer.C:
+		}
+		snap := h.CheckAll(ctx, false)
+		if shouldRetryTransientBatch(snap) && retryIdx < len(backoffs) {
+			nextWait = backoffs[retryIdx]
+			retryIdx++
+		} else {
+			retryIdx = 0
+			nextWait = interval
 		}
 	}
 }

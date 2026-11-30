@@ -34,15 +34,21 @@ type TurnQuerier func(freshSince time.Time) (int, error)
 // HybridTurnQuerier returns active running conversation count plus telemetry source identifier.
 type HybridTurnQuerier func(freshSince time.Time) (int, string, error)
 
+// MidTurnChecker reports conversations currently in a brief pause between tool completion and next planner step.
+type MidTurnChecker func(now time.Time) (int, error)
+
 // DetectorOption customizes Detector dependencies for production or testing.
 type DetectorOption func(*Detector)
 
 // Detector checks Antigravity child processes and live conversation state for active RAN/turns.
 type Detector struct {
-	scanProcs       ProcessScanner
-	queryHybrid     HybridTurnQuerier
-	clock           func() time.Time
-	turnFreshWindow time.Duration
+	scanProcs         ProcessScanner
+	queryHybrid       HybridTurnQuerier
+	midTurnCheck      MidTurnChecker
+	customTurnQuerier bool
+	customMidTurn     bool
+	clock             func() time.Time
+	turnFreshWindow   time.Duration
 }
 
 // WithProcessScanner injects a custom process scanner.
@@ -58,6 +64,7 @@ func WithProcessScanner(fn ProcessScanner) DetectorOption {
 func WithTurnQuerier(fn TurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
+			d.customTurnQuerier = true
 			d.queryHybrid = func(cutoff time.Time) (int, string, error) {
 				n, err := fn(cutoff)
 				return n, TurnSourceSQLiteFallback, err
@@ -70,7 +77,18 @@ func WithTurnQuerier(fn TurnQuerier) DetectorOption {
 func WithHybridTurnQuerier(fn HybridTurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
+			d.customTurnQuerier = true
 			d.queryHybrid = fn
+		}
+	}
+}
+
+// WithMidTurnChecker injects an inter-step transcript pause checker.
+func WithMidTurnChecker(fn MidTurnChecker) DetectorOption {
+	return func(d *Detector) {
+		if fn != nil {
+			d.customMidTurn = true
+			d.midTurnCheck = fn
 		}
 	}
 }
@@ -89,6 +107,7 @@ func NewDetector(opts ...DetectorOption) *Detector {
 	d := &Detector{
 		scanProcs:       defaultScanProcesses,
 		queryHybrid:     defaultQueryLiveTurns,
+		midTurnCheck:    defaultQueryMidTurnTurns,
 		clock:           time.Now,
 		turnFreshWindow: 90 * time.Second,
 	}
@@ -96,6 +115,9 @@ func NewDetector(opts ...DetectorOption) *Detector {
 		if opt != nil {
 			opt(d)
 		}
+	}
+	if d.customTurnQuerier && !d.customMidTurn {
+		d.midTurnCheck = nil
 	}
 	return d
 }
@@ -123,6 +145,14 @@ func (d *Detector) Probe() State {
 			}
 		}
 	}
+	if state.ActiveTurnCount == 0 && d.midTurnCheck != nil {
+		if mid, err := d.midTurnCheck(now); err == nil && mid > 0 {
+			state.ActiveTurnCount = mid
+			if state.TurnSource == "" || state.TurnSource == TurnSourceLanguageServerRPC || state.TurnSource == TurnSourceSQLiteFallback {
+				state.TurnSource = TurnSourceTranscriptMidTurn
+			}
+		}
+	}
 
 	switch {
 	case state.ActiveRanCount > 0 && state.ActiveTurnCount > 0:
@@ -131,6 +161,9 @@ func (d *Detector) Probe() State {
 	case state.ActiveRanCount > 0:
 		state.Busy = true
 		state.Reason = "Đang chạy lệnh RAN trong Antigravity"
+	case state.ActiveTurnCount > 0 && state.TurnSource == TurnSourceTranscriptMidTurn:
+		state.Busy = true
+		state.Reason = "Phiên Antigravity đang chuyển tiếp giữa các bước"
 	case state.ActiveTurnCount > 0:
 		state.Busy = true
 		state.Reason = "Phiên Antigravity đang xử lý (RUNNING)"

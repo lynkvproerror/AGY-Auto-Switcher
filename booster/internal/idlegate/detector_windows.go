@@ -278,6 +278,29 @@ func defaultConversationDBPath() string {
 	return filepath.Join(home, ".gemini", "antigravity", "conversation_summaries.db")
 }
 
+// DefaultDaemonDir returns ~/.gemini/antigravity/daemon where hub_*.json descriptors reside.
+func DefaultDaemonDir() string {
+	return defaultDaemonDir()
+}
+
+// DefaultBrainDir returns ~/.gemini/antigravity/brain where conversation transcripts live.
+func DefaultBrainDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity", "brain")
+}
+
+// IsProcessAlive reports whether pid is currently running on Windows.
+func IsProcessAlive(pid uint32) bool {
+	return isProcessAliveWin32(pid)
+}
+
+func defaultQueryMidTurnTurns(now time.Time) (int, error) {
+	return InspectBrainMidTurnTurns(DefaultBrainDir(), now, 20*time.Second), nil
+}
+
 func defaultDaemonDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

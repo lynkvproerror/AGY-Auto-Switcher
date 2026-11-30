@@ -22,8 +22,8 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("BuildProBinary failed: %v", err)
 	}
-	if res.PatchedSites != 20 {
-		t.Fatalf("expected 20 patched sites (12 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
+	if res.PatchedSites != 21 {
+		t.Fatalf("expected 21 patched sites (13 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
 	}
 	if !IsFullyPatchedProBinary(dstExe) {
 		t.Fatalf("expected IsFullyPatchedProBinary(%s) == true", dstExe)
@@ -120,6 +120,16 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	}
 	if !bytes.Contains(raw, []byte("<=10%")) || bytes.Contains(raw, []byte("<= 2%")) {
 		t.Fatalf("expected <=10%% strings and zero <= 2%% strings in patched binary")
+	}
+
+	// Verify Site 16: GetUserStatus endpoint slots [1..2] (0x1412f2770..0x1412f278f) point to Connect-RPC GetUserStatus
+	offEP, err := vaToFileOffset(raw, 0x1412F2770)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(UserStatusEndpointConnectRPC): %v", err)
+	}
+	wantEP, _ := hex.DecodeString("3cc53741010000003b000000000000003cc53741010000003b00000000000000")
+	if !bytes.Equal(raw[offEP:offEP+32], wantEP) {
+		t.Fatalf("0x1412F2770 endpoint table mismatch: got %x want %x", raw[offEP:offEP+32], wantEP)
 	}
 
 	// Verify idempotency on second pass

@@ -118,3 +118,49 @@ func TestHealthMonitor_RefreshesExpiringClassifiesRevokedAndPreservesOnNetworkEr
 		t.Fatalf("expected updated expiring@example.com access/refresh tokens persisted, got %+v", creds)
 	}
 }
+
+func TestHealthMonitor_SchedulesTransientRetryWhenAllAccountsHitNetworkError(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), "store_wakeup")
+	ms := vault.NewMultiStore([]string{storeDir})
+	if err := ms.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "wakeup@example.com",
+		AccessToken:  "ya29.old",
+		RefreshToken: "1//valid_rt",
+		Expiry:       time.Now().Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	attempt := 0
+	mon := vault.NewHealthMonitor(ms, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+		attempt++
+		if attempt == 1 {
+			return oauthflow.AuthorizedAccount{}, &oauthflow.TokenRefreshError{
+				Revoked: false,
+				Err:     errors.New("dial tcp: lookup oauth2.googleapis.com: no such host"),
+			}
+		}
+		return oauthflow.AuthorizedAccount{
+			Email:        "wakeup@example.com",
+			AccessToken:  "ya29.recovered",
+			RefreshToken: rt,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(1 * time.Hour),
+		}, nil
+	})
+	mon.SetTimings(5*time.Millisecond, []time.Duration{15 * time.Millisecond, 30 * time.Millisecond})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go mon.Run(ctx, 10*time.Second)
+
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		snap := mon.Snapshot()
+		if snap["wakeup@example.com"].Status == vault.HealthRefreshed {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected wake-up transient retry to recover wakeup@example.com cleanly before 10s interval; snapshot=%+v attempts=%d", mon.Snapshot(), attempt)
+}

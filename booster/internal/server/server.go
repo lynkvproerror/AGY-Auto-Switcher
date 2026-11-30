@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/vault"
@@ -26,6 +27,7 @@ type Server struct {
 	idleGate      *idlegate.Gate
 	deleteTracker *vault.DeleteSyncTracker
 	healthMonitor *vault.HealthMonitor
+	continuity    *guiwatch.ContinuityCoordinator
 	openBrowser   BrowserOpener
 }
 
@@ -51,6 +53,11 @@ func (s *Server) SetDeleteTracker(tracker *vault.DeleteSyncTracker) {
 // SetHealthMonitor attaches the background token health monitor to the HTTP server.
 func (s *Server) SetHealthMonitor(monitor *vault.HealthMonitor) {
 	s.healthMonitor = monitor
+}
+
+// SetContinuityCoordinator attaches post-switch RAM verification and conditional auto-resume telemetry.
+func (s *Server) SetContinuityCoordinator(coord *guiwatch.ContinuityCoordinator) {
+	s.continuity = coord
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -102,6 +109,11 @@ func (s *Server) Handler() http.Handler {
 		if s.healthMonitor != nil {
 			tokenHealth = s.healthMonitor.Snapshot()
 		}
+		var continuityStatus *guiwatch.ContinuityStatus
+		if s.continuity != nil {
+			cst := s.continuity.Status()
+			continuityStatus = &cst
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -111,6 +123,7 @@ func (s *Server) Handler() http.Handler {
 			"last_error":      lastErr,
 			"idle_gate":       gateStatus,
 			"token_health":    tokenHealth,
+			"continuity":      continuityStatus,
 		})
 	})
 

@@ -154,6 +154,11 @@ func main() {
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	defer cancelWatch()
 	timelineDirs := guiwatch.DiscoverTimelineDirs(*repoRoot, stores...)
+	historyDirs := guiwatch.DiscoverActiveThreadHistoryDirs(*repoRoot, stores...)
+	continuityCoord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		HistoryDirs: historyDirs,
+	})
+
 	watcher := guiwatch.NewTimelineWatcher(timelineDirs, vStore, func(targetEmail string) {
 		sess, startErr := flowMgr.StartBrowserSessionWithHint(*proxyURL, targetEmail)
 		if startErr != nil {
@@ -162,6 +167,9 @@ func main() {
 		}
 		fmt.Printf("[OAUTH-CLICK] Phát hiện bấm [Cần OAuth] trên thẻ %s -> Đang bật trình duyệt...\n", targetEmail)
 		_ = openBrowserURL(sess.AuthURL)
+	})
+	watcher.SetOnSwitchTransition(func(targetEmail string) {
+		continuityCoord.HandleSwitchTransition(watchCtx, targetEmail)
 	})
 	go watcher.Run(watchCtx, 75*time.Millisecond)
 
@@ -172,7 +180,7 @@ func main() {
 	// Start Safe Idle-Gate Switch coordinator so active RAN commands / turns never get interrupted mid-run.
 	idleGate, gateErr := idlegate.NewGate(idlegate.NewDetector(), idlegate.GateConfig{
 		PollInterval:    500 * time.Millisecond,
-		ReleaseDebounce: 1500 * time.Millisecond,
+		ReleaseDebounce: 6000 * time.Millisecond,
 		Enabled:         true,
 	})
 	if gateErr != nil {
@@ -196,6 +204,7 @@ func main() {
 	appSrv := server.New(vStore, flowMgr, openBrowserURL)
 	appSrv.SetIdleGate(idleGate)
 	appSrv.SetDeleteTracker(delTracker)
+	appSrv.SetContinuityCoordinator(continuityCoord)
 
 	healthMon := vault.NewHealthMonitor(vStore, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 		return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)

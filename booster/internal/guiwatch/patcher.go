@@ -67,6 +67,11 @@ const (
 	// across Antigravity model_quota/sorter/telemetry-cache & Codex evaluator depletion checks.
 	// Raise from 0.02 (2%) -> 0.10 (10%) = 9a9999999999b93f.
 	quotaDepleteThresholdVA = uint64(0x1413A93E0)
+
+	// Site 16: .rdata endpoint slice slots [1..2] at 0x1412F2770..0x1412F278F (legacy "/GetUserStatus"
+	// and "/user_status" return HTML on Antigravity 2.35.1). Point both slots to the live JSON Connect-RPC
+	// endpoint "/exa.language_server_pb.LanguageServerService/GetUserStatus" (0x14137C53C, len 59).
+	userStatusEndpointTableVA = uint64(0x1412F2770)
 )
 
 type codePatchSite struct {
@@ -155,6 +160,12 @@ var (
 			va:      quotaDepleteThresholdVA,
 			orig:    mustHex("7b14ae47e17a943f"),
 			patched: mustHex("9a9999999999b93f"),
+		},
+		{
+			name:    "UserStatusEndpointConnectRPC",
+			va:      userStatusEndpointTableVA,
+			orig:    mustHex("f2f03341010000000e00000000000000c5be3341010000000c00000000000000"),
+			patched: mustHex("3cc53741010000003b000000000000003cc53741010000003b00000000000000"),
 		},
 	}
 

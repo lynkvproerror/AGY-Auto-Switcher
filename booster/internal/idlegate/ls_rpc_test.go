@@ -3,8 +3,11 @@ package idlegate
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -83,6 +86,123 @@ func TestQueryCascadeTrajectoriesRPC_CountsOnlyFreshRunningAndIgnoresWaitingIdle
 
 	if _, authErr := QueryCascadeTrajectoriesRPC(context.Background(), tsSrv.URL, "wrong-csrf", now.Add(-90*time.Second)); authErr == nil {
 		t.Fatal("expected error when csrf token mismatches")
+	}
+}
+
+func TestConnectRPC_UserStatusLoadAndSendResumeMessage(t *testing.T) {
+	var loadCalledWith string
+	var sendPayload map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Csrf-Token") != "tok-123" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "next.user@example.com",
+				"name":  "Next User",
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeID string `json:"cascadeId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		loadCalledWith = body.CascadeID
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&sendPayload)
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	email, err := QueryUserStatusRPC(context.Background(), srv.URL, "tok-123")
+	if err != nil || email != "next.user@example.com" {
+		t.Fatalf("QueryUserStatusRPC failed: email=%q err=%v", email, err)
+	}
+
+	if err := LoadTrajectoryRPC(context.Background(), srv.URL, "tok-123", "conv-abc"); err != nil {
+		t.Fatalf("LoadTrajectoryRPC failed: %v", err)
+	}
+	if loadCalledWith != "conv-abc" {
+		t.Fatalf("expected LoadTrajectory cascadeId=conv-abc, got %q", loadCalledWith)
+	}
+
+	if err := SendUserCascadeMessageRPC(context.Background(), srv.URL, "tok-123", "conv-abc", "Continue task", "MODEL_PLACEHOLDER_M427"); err != nil {
+		t.Fatalf("SendUserCascadeMessageRPC failed: %v", err)
+	}
+	if sendPayload["cascadeId"] != "conv-abc" {
+		t.Fatalf("unexpected cascadeId in SendUserCascadeMessage: %+v", sendPayload)
+	}
+	items, _ := sendPayload["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["text"] != "Continue task" {
+		t.Fatalf("unexpected items payload: %+v", sendPayload["items"])
+	}
+	cc, _ := sendPayload["cascadeConfig"].(map[string]any)
+	pc, _ := cc["plannerConfig"].(map[string]any)
+	rm, _ := pc["requestedModel"].(map[string]any)
+	if pc["planModel"] != "MODEL_PLACEHOLDER_M427" || rm["model"] != "MODEL_PLACEHOLDER_M427" {
+		t.Fatalf("unexpected cascadeConfig.plannerConfig: %+v", cc)
+	}
+}
+
+func TestWaitForAccountEmailAcrossHubs_PollsUntilTargetEmailHydrated(t *testing.T) {
+	polls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetUserStatus":
+			polls++
+			if polls < 3 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"userStatus": map[string]any{"email": "old@example.com"}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"userStatus": map[string]any{"email": "target@example.com"}})
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					"conv-1": map[string]any{
+						"status":           "CASCADE_RUN_STATUS_IDLE",
+						"lastModifiedTime": time.Now().UTC().Format(time.RFC3339Nano),
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	daemonDir := t.TempDir()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubFile := filepath.Join(daemonDir, "hub_test.json")
+	if err := os.WriteFile(hubFile, []byte(fmt.Sprintf(`{"pid":555,"httpPort":%s,"csrfToken":"csrf-xyz"}`, portStr)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	hub, email, err := WaitForAccountEmailAcrossHubs(ctx, daemonDir, func(pid uint32) bool { return pid == 555 }, "target@example.com", 15*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForAccountEmailAcrossHubs failed: %v", err)
+	}
+	if email != "target@example.com" || hub.PID != 555 || polls < 3 {
+		t.Fatalf("unexpected hub verification result: hub=%+v email=%q polls=%d", hub, email, polls)
+	}
+	trajs, err := QueryCascadeTrajectoriesDetailedRPC(ctx, srv.URL, "csrf-xyz")
+	if err != nil || trajs["conv-1"].Status != "CASCADE_RUN_STATUS_IDLE" {
+		t.Fatalf("QueryCascadeTrajectoriesDetailedRPC failed: trajs=%+v err=%v", trajs, err)
 	}
 }
 

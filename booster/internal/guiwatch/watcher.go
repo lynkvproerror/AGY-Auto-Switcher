@@ -16,9 +16,10 @@ import (
 // TimelineWatcher tails AS Auto Switcher's switch_timeline logs in real time and immediately
 // launches browser OAuth (with login_hint) whenever the user clicks a [Cần OAuth] card button.
 type TimelineWatcher struct {
-	timelineDirs []string
-	store        *vault.MultiStore
-	onNeedOAuth  func(email string)
+	timelineDirs       []string
+	store              *vault.MultiStore
+	onNeedOAuth        func(email string)
+	onSwitchTransition func(email string)
 
 	mu            sync.Mutex
 	offsets       map[string]int64
@@ -28,6 +29,10 @@ type TimelineWatcher struct {
 
 // DiscoverTimelineDirs returns all switch_timeline log directories that AS Auto Switcher may write to.
 func DiscoverTimelineDirs(repoRoot string, storeDirs ...string) []string {
+	return discoverSubLogDirs(repoRoot, "switch_timeline", storeDirs...)
+}
+
+func discoverSubLogDirs(repoRoot string, subDir string, storeDirs ...string) []string {
 	var dirs []string
 	seen := map[string]bool{}
 	add := func(p string) {
@@ -48,26 +53,33 @@ func DiscoverTimelineDirs(repoRoot string, storeDirs ...string) []string {
 			continue
 		}
 		p1 := filepath.Dir(s)
-		add(filepath.Join(p1, "logs", "switch_timeline"))
+		add(filepath.Join(p1, "logs", subDir))
 		p2 := filepath.Dir(p1)
-		add(filepath.Join(p2, "logs", "switch_timeline"))
+		add(filepath.Join(p2, "logs", subDir))
 	}
 
 	if envData := strings.TrimSpace(os.Getenv("AS_DATA_DIR")); envData != "" {
-		add(filepath.Join(envData, "logs", "switch_timeline"))
-		add(filepath.Join(envData, "accounts_store", "logs", "switch_timeline"))
+		add(filepath.Join(envData, "logs", subDir))
+		add(filepath.Join(envData, "accounts_store", "logs", subDir))
 	}
-	add(filepath.Join(repoRoot, "logs", "switch_timeline"))
-	add(filepath.Join(repoRoot, "accounts_store", "logs", "switch_timeline"))
-	add(filepath.Join(repoRoot, "release_pkg", "accounts_store", "logs", "switch_timeline"))
-	add(filepath.Join(repoRoot, "release_pkg", "logs", "switch_timeline"))
-	add(filepath.Join(repoRoot, "sandbox_runtime", "logs", "switch_timeline"))
-	add(filepath.Join(repoRoot, "sandbox_runtime", "as_data", "logs", "switch_timeline"))
+	add(filepath.Join(repoRoot, "logs", subDir))
+	add(filepath.Join(repoRoot, "accounts_store", "logs", subDir))
+	add(filepath.Join(repoRoot, "release_pkg", "accounts_store", "logs", subDir))
+	add(filepath.Join(repoRoot, "release_pkg", "logs", subDir))
+	add(filepath.Join(repoRoot, "sandbox_runtime", "logs", subDir))
+	add(filepath.Join(repoRoot, "sandbox_runtime", "as_data", "logs", subDir))
 	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
-		add(filepath.Join(localApp, "Programs", "AS_Auto_Switcher", "accounts_store", "logs", "switch_timeline"))
-		add(filepath.Join(localApp, "Programs", "AS_Auto_Switcher", "logs", "switch_timeline"))
+		add(filepath.Join(localApp, "Programs", "AS_Auto_Switcher", "accounts_store", "logs", subDir))
+		add(filepath.Join(localApp, "Programs", "AS_Auto_Switcher", "logs", subDir))
 	}
 	return dirs
+}
+
+// SetOnSwitchTransition attaches a callback fired when a switch executes WINCRED_WRITE/KILL_LS.
+func (w *TimelineWatcher) SetOnSwitchTransition(fn func(email string)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.onSwitchTransition = fn
 }
 
 // NewTimelineWatcher creates a real-time [Cần OAuth] click watcher.
@@ -162,6 +174,14 @@ func (w *TimelineWatcher) pollOnce() {
 						w.lastTarget[full] = targetEmail
 						w.mu.Unlock()
 						w.handleCandidateEmail(targetEmail, false)
+					} else if strings.Contains(line, "[KILL_LS") {
+						w.mu.Lock()
+						switchTarget := w.lastTarget[full]
+						cb := w.onSwitchTransition
+						w.mu.Unlock()
+						if switchTarget != "" && cb != nil {
+							go cb(switchTarget)
+						}
 					} else if isRevokedAuthSwitchFailure(line) {
 						w.mu.Lock()
 						revokedTarget := w.lastTarget[full]

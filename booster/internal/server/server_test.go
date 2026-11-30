@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/server"
@@ -278,6 +279,8 @@ func TestServer_WaitIdleAndCheckHealthEndpoints(t *testing.T) {
 	appSrv := server.New(vStore, flowMgr, nil)
 	appSrv.SetIdleGate(gate)
 	appSrv.SetHealthMonitor(mon)
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{DaemonDir: t.TempDir()})
+	appSrv.SetContinuityCoordinator(coord)
 	ts := httptest.NewServer(appSrv.Handler())
 	defer ts.Close()
 
@@ -315,10 +318,14 @@ func TestServer_WaitIdleAndCheckHealthEndpoints(t *testing.T) {
 	}
 	var statusBody struct {
 		TokenHealth map[string]vault.TokenHealth `json:"token_health"`
+		Continuity  *guiwatch.ContinuityStatus   `json:"continuity"`
 	}
 	_ = json.NewDecoder(respStatus.Body).Decode(&statusBody)
 	_ = respStatus.Body.Close()
 	if statusBody.TokenHealth["health.api@example.com"].Status != vault.HealthRevoked {
 		t.Fatalf("expected revoked health status in /api/status, got %+v", statusBody.TokenHealth)
+	}
+	if statusBody.Continuity == nil || !statusBody.Continuity.Enabled {
+		t.Fatalf("expected continuity.enabled=true in /api/status, got %+v", statusBody.Continuity)
 	}
 }

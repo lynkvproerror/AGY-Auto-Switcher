@@ -22,8 +22,8 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("BuildProBinary failed: %v", err)
 	}
-	if res.PatchedSites != 24 {
-		t.Fatalf("expected 24 patched sites (16 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
+	if res.PatchedSites != 25 {
+		t.Fatalf("expected 25 patched sites (17 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
 	}
 	if !IsFullyPatchedProBinary(dstExe) {
 		t.Fatalf("expected IsFullyPatchedProBinary(%s) == true", dstExe)
@@ -109,17 +109,35 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 		t.Fatalf("Site 14 bytes mismatch: got %x want %x", raw[off14:off14+uint32(len(want14))], want14)
 	}
 
-	// Verify 10% (0.10) quota threshold float64 at 0x1413A93E0 and "<=10%" diagnostic strings
+	// Verify 20% (0.20) quota threshold float64 at 0x1413A93E0 and "<=20%" diagnostic strings
 	offThresh, err := vaToFileOffset(raw, 0x1413A93E0)
 	if err != nil {
-		t.Fatalf("vaToFileOffset(QuotaDepleteThreshold10Pct): %v", err)
+		t.Fatalf("vaToFileOffset(QuotaDepleteThreshold20Pct): %v", err)
 	}
-	want10Pct, _ := hex.DecodeString("9a9999999999b93f")
-	if !bytes.Equal(raw[offThresh:offThresh+8], want10Pct) {
-		t.Fatalf("0x1413A93E0 threshold bytes mismatch: got %x want %x", raw[offThresh:offThresh+8], want10Pct)
+	want20Pct, _ := hex.DecodeString("9a9999999999c93f")
+	if !bytes.Equal(raw[offThresh:offThresh+8], want20Pct) {
+		t.Fatalf("0x1413A93E0 threshold bytes mismatch: got %x want %x", raw[offThresh:offThresh+8], want20Pct)
 	}
-	if !bytes.Contains(raw, []byte("<=10%")) || bytes.Contains(raw, []byte("<= 2%")) {
-		t.Fatalf("expected <=10%% strings and zero <= 2%% strings in patched binary")
+	if !bytes.Contains(raw, []byte("<=20%")) || bytes.Contains(raw, []byte("<= 2%")) {
+		t.Fatalf("expected <=20%% strings and zero <= 2%% strings in patched binary")
+	}
+
+	// Verify Site 18: PreferHighWeeklyQuotaDesc flips WeeklyFraction comparator (0x1409EA26F) from ASC to DESC
+	// and preserves FiveHourFraction DESC comparator (0x1409EA23D).
+	offWk, err := vaToFileOffset(raw, 0x1409EA26F)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(PreferHighWeeklyQuotaDesc): %v", err)
+	}
+	wantDescCmp, _ := hex.DecodeString("660f2ed10f97c0")
+	if !bytes.Equal(raw[offWk:offWk+uint32(len(wantDescCmp))], wantDescCmp) {
+		t.Fatalf("0x1409EA26F Weekly DESC comparator mismatch: got %x want %x", raw[offWk:offWk+uint32(len(wantDescCmp))], wantDescCmp)
+	}
+	off5h, err := vaToFileOffset(raw, 0x1409EA23D)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(FiveHourDescCmp): %v", err)
+	}
+	if !bytes.Equal(raw[off5h:off5h+uint32(len(wantDescCmp))], wantDescCmp) {
+		t.Fatalf("0x1409EA23D 5h DESC comparator mismatch: got %x want %x", raw[off5h:off5h+uint32(len(wantDescCmp))], wantDescCmp)
 	}
 
 	// Verify Site 16: GetUserStatus endpoint slots [1..2] (0x1412f2770..0x1412f278f) point to Connect-RPC GetUserStatus

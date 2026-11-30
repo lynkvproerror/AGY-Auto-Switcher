@@ -22,13 +22,14 @@ type BrowserOpener func(url string) error
 
 // Server exposes the local Web Dashboard and JSON API for AS OAuth Booster.
 type Server struct {
-	store         *vault.MultiStore
-	flow          *oauthflow.Manager
-	idleGate      *idlegate.Gate
-	deleteTracker *vault.DeleteSyncTracker
-	healthMonitor *vault.HealthMonitor
-	continuity    *guiwatch.ContinuityCoordinator
-	openBrowser   BrowserOpener
+	store          *vault.MultiStore
+	flow           *oauthflow.Manager
+	idleGate       *idlegate.Gate
+	deleteTracker  *vault.DeleteSyncTracker
+	healthMonitor  *vault.HealthMonitor
+	continuity     *guiwatch.ContinuityCoordinator
+	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
+	openBrowser    BrowserOpener
 }
 
 // New constructs an AS OAuth Booster HTTP server.
@@ -58,6 +59,11 @@ func (s *Server) SetHealthMonitor(monitor *vault.HealthMonitor) {
 // SetContinuityCoordinator attaches post-switch RAM verification and conditional auto-resume telemetry.
 func (s *Server) SetContinuityCoordinator(coord *guiwatch.ContinuityCoordinator) {
 	s.continuity = coord
+}
+
+// SetCreditsQuerier attaches the live AI credits and minimum model quota summary reader for /api/status.
+func (s *Server) SetCreditsQuerier(fn func() *idlegate.UserQuotaCreditsSummary) {
+	s.creditsQuerier = fn
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -114,6 +120,10 @@ func (s *Server) Handler() http.Handler {
 			cst := s.continuity.Status()
 			continuityStatus = &cst
 		}
+		var creditsStatus *idlegate.UserQuotaCreditsSummary
+		if s.creditsQuerier != nil {
+			creditsStatus = s.creditsQuerier()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -124,6 +134,7 @@ func (s *Server) Handler() http.Handler {
 			"idle_gate":       gateStatus,
 			"token_health":    tokenHealth,
 			"continuity":      continuityStatus,
+			"credits_status":  creditsStatus,
 		})
 	})
 

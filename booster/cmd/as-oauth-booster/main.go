@@ -205,6 +205,7 @@ func main() {
 	appSrv.SetIdleGate(idleGate)
 	appSrv.SetDeleteTracker(delTracker)
 	appSrv.SetContinuityCoordinator(continuityCoord)
+	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 
 	healthMon := vault.NewHealthMonitor(vStore, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 		return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)

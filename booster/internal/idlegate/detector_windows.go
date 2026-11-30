@@ -301,6 +301,26 @@ func defaultQueryMidTurnTurns(now time.Time) (int, error) {
 	return InspectBrainMidTurnTurns(DefaultBrainDir(), now, 20*time.Second), nil
 }
 
+func defaultQueryQuotaStalled(now time.Time) (bool, error) {
+	_, stalled := InspectBrainTurnActivity(DefaultBrainDir(), now, 60*time.Second)
+	return stalled, nil
+}
+
+// QueryDefaultUserStatusSummary fetches the live account's email, credits balance, and min model fraction
+// across active Antigravity language_server hubs. Returns nil if no live hub responds.
+func QueryDefaultUserStatusSummary() *UserQuotaCreditsSummary {
+	hubs := ParseLiveDaemonHubs(defaultDaemonDir(), isProcessAliveWin32)
+	for _, hub := range hubs {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		sum, err := QueryUserStatusSummaryRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken)
+		cancel()
+		if err == nil && sum.Email != "" {
+			return &sum
+		}
+	}
+	return nil
+}
+
 func defaultDaemonDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

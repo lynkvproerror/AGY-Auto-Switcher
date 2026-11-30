@@ -218,21 +218,72 @@ func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken 
 	return active, nil
 }
 
-// QueryUserStatusRPC fetches the authenticated email loaded inside a live language_server Connect-RPC instance.
-func QueryUserStatusRPC(ctx context.Context, baseURL string, csrfToken string) (string, error) {
+// UserQuotaCreditsSummary captures live AI credits and minimum model remaining quota from GetUserStatus.
+type UserQuotaCreditsSummary struct {
+	Email                  string  `json:"email"`
+	AvailablePromptCredits int     `json:"available_prompt_credits"`
+	AvailableFlowCredits   int     `json:"available_flow_credits"`
+	MinModelFraction       float64 `json:"min_model_fraction"`
+	LowCreditsWarning      bool    `json:"low_credits_warning"`
+}
+
+// QueryUserStatusSummaryRPC fetches live email, AI credits balance, and minimum model quota fraction via Connect-RPC.
+func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken string) (UserQuotaCreditsSummary, error) {
 	var parsed struct {
 		UserStatus struct {
-			Email string `json:"email"`
+			Email      string `json:"email"`
+			PlanStatus struct {
+				AvailablePromptCredits int `json:"availablePromptCredits"`
+				AvailableFlowCredits   int `json:"availableFlowCredits"`
+			} `json:"planStatus"`
+			CascadeModelConfigData struct {
+				ClientModelConfigs []struct {
+					Label     string `json:"label"`
+					QuotaInfo *struct {
+						RemainingFraction *float64 `json:"remainingFraction"`
+					} `json:"quotaInfo"`
+				} `json:"clientModelConfigs"`
+			} `json:"cascadeModelConfigData"`
 		} `json:"userStatus"`
 	}
 	if err := postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/GetUserStatus", csrfToken, struct{}{}, &parsed); err != nil {
-		return "", err
+		return UserQuotaCreditsSummary{}, err
 	}
 	email := strings.TrimSpace(parsed.UserStatus.Email)
 	if email == "" {
-		return "", fmt.Errorf("GetUserStatus returned empty email")
+		return UserQuotaCreditsSummary{}, fmt.Errorf("GetUserStatus returned empty email")
 	}
-	return email, nil
+	sum := UserQuotaCreditsSummary{
+		Email:                  email,
+		AvailablePromptCredits: parsed.UserStatus.PlanStatus.AvailablePromptCredits,
+		AvailableFlowCredits:   parsed.UserStatus.PlanStatus.AvailableFlowCredits,
+	}
+	hasFraction := false
+	minFraction := 0.0
+	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
+		if cfg.QuotaInfo == nil || cfg.QuotaInfo.RemainingFraction == nil {
+			continue
+		}
+		frac := *cfg.QuotaInfo.RemainingFraction
+		if !hasFraction || frac < minFraction {
+			minFraction = frac
+			hasFraction = true
+		}
+	}
+	if hasFraction {
+		sum.MinModelFraction = minFraction
+	}
+	sum.LowCreditsWarning = sum.AvailablePromptCredits <= 50 || (hasFraction && sum.MinModelFraction <= 0.20)
+	return sum, nil
+}
+
+// QueryUserStatusRPC fetches the authenticated email loaded inside a live language_server Connect-RPC instance.
+func QueryUserStatusRPC(ctx context.Context, baseURL string, csrfToken string) (string, error) {
+	sum, err := QueryUserStatusSummaryRPC(ctx, baseURL, csrfToken)
+	if err != nil {
+		return "", err
+	}
+	return sum.Email, nil
 }
 
 // LoadTrajectoryRPC ensures a snapshotted cascade conversation is hydrated in the restarted language_server.
@@ -328,21 +379,21 @@ func WaitForAccountEmailAcrossHubs(ctx context.Context, daemonDir string, isAliv
 	}
 }
 
-// InspectBrainMidTurnTurns checks recent conversation transcripts for an intermediate step gap
-// (tool output finished cleanly and waiting for the next planner step), ignoring quota errors and completed turns.
-func InspectBrainMidTurnTurns(brainDir string, now time.Time, maxAge time.Duration) int {
+// InspectBrainTurnActivity inspects recent conversation transcripts and reports:
+// (1) midTurnCount: conversations paused cleanly between tool completion and the next planner step,
+// (2) quotaStalled: whether any recent transcript ended with terminal AI credits or quota exhaustion.
+func InspectBrainTurnActivity(brainDir string, now time.Time, maxAge time.Duration) (midTurnCount int, quotaStalled bool) {
 	if strings.TrimSpace(brainDir) == "" {
-		return 0
+		return 0, false
 	}
 	if maxAge <= 0 {
 		maxAge = 20 * time.Second
 	}
 	entries, err := os.ReadDir(brainDir)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	cutoff := now.Add(-maxAge)
-	count := 0
 	for _, ent := range entries {
 		if !ent.IsDir() {
 			continue
@@ -352,23 +403,44 @@ func InspectBrainMidTurnTurns(brainDir string, now time.Time, maxAge time.Durati
 		if statErr != nil || info.ModTime().Before(cutoff) {
 			continue
 		}
-		if isTranscriptTailMidTurn(tp) {
-			count++
+		mid, stalled := inspectTranscriptTail(tp)
+		if mid {
+			midTurnCount++
+		}
+		if stalled {
+			quotaStalled = true
 		}
 	}
-	return count
+	return midTurnCount, quotaStalled
 }
 
-func isTranscriptTailMidTurn(path string) bool {
+// InspectBrainMidTurnTurns checks recent conversation transcripts for an intermediate step gap
+// (tool output finished cleanly and waiting for the next planner step), ignoring quota errors and completed turns.
+func InspectBrainMidTurnTurns(brainDir string, now time.Time, maxAge time.Duration) int {
+	mid, _ := InspectBrainTurnActivity(brainDir, now, maxAge)
+	return mid
+}
+
+func isQuotaOrCreditsExhaustionLine(rawLower string) bool {
+	return strings.Contains(rawLower, "ai credits balance is too low") ||
+		strings.Contains(rawLower, "too low to continue") ||
+		strings.Contains(rawLower, "resource_exhausted") ||
+		strings.Contains(rawLower, "quota exhausted") ||
+		strings.Contains(rawLower, "http 429") ||
+		strings.Contains(rawLower, "status 429") ||
+		strings.Contains(rawLower, "too many requests")
+}
+
+func inspectTranscriptTail(path string) (midTurn bool, quotaStalled bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil || info.Size() == 0 {
-		return false
+		return false, false
 	}
 	const tailWindow int64 = 32 * 1024
 	start := info.Size() - tailWindow
@@ -376,11 +448,11 @@ func isTranscriptTailMidTurn(path string) bool {
 		start = 0
 	}
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return false
+		return false, false
 	}
 	buf, err := io.ReadAll(f)
 	if err != nil {
-		return false
+		return false, false
 	}
 	lines := bytes.Split(bytes.TrimSpace(buf), []byte{'\n'})
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -398,16 +470,19 @@ func isTranscriptTailMidTurn(path string) bool {
 		if json.Unmarshal(line, &step) != nil {
 			continue
 		}
-		if step.Type == "ERROR_MESSAGE" || step.Type == "USER_INPUT" {
-			return false
+		if step.Type == "ERROR_MESSAGE" {
+			return false, isQuotaOrCreditsExhaustionLine(strings.ToLower(string(line)))
+		}
+		if step.Type == "USER_INPUT" {
+			return false, false
 		}
 		if step.Source == "MODEL" && step.Type == "GENERIC" && step.Status == "DONE" && strings.TrimSpace(step.Error) == "" {
-			return true
+			return true, false
 		}
 		if step.Type == "PLANNER_RESPONSE" && len(step.ToolCalls) > 0 {
-			return true
+			return true, false
 		}
-		return false
+		return false, false
 	}
-	return false
+	return false, false
 }

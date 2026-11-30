@@ -22,6 +22,7 @@ type State struct {
 	ActiveRanCount  int       `json:"active_ran_count"`
 	ActiveTurnCount int       `json:"active_turn_count"`
 	TurnSource      string    `json:"turn_source,omitempty"`
+	QuotaStalled    bool      `json:"quota_stalled,omitempty"`
 	CheckedAt       time.Time `json:"checked_at"`
 }
 
@@ -37,6 +38,9 @@ type HybridTurnQuerier func(freshSince time.Time) (int, string, error)
 // MidTurnChecker reports conversations currently in a brief pause between tool completion and next planner step.
 type MidTurnChecker func(now time.Time) (int, error)
 
+// QuotaStalledChecker reports whether a live conversation halted cleanly due to AI credits/quota exhaustion.
+type QuotaStalledChecker func(now time.Time) (bool, error)
+
 // DetectorOption customizes Detector dependencies for production or testing.
 type DetectorOption func(*Detector)
 
@@ -45,8 +49,10 @@ type Detector struct {
 	scanProcs         ProcessScanner
 	queryHybrid       HybridTurnQuerier
 	midTurnCheck      MidTurnChecker
+	quotaStalledCheck QuotaStalledChecker
 	customTurnQuerier bool
 	customMidTurn     bool
+	customQuotaStall  bool
 	clock             func() time.Time
 	turnFreshWindow   time.Duration
 }
@@ -93,6 +99,16 @@ func WithMidTurnChecker(fn MidTurnChecker) DetectorOption {
 	}
 }
 
+// WithQuotaStalledChecker injects a terminal AI-credits/quota stall checker.
+func WithQuotaStalledChecker(fn QuotaStalledChecker) DetectorOption {
+	return func(d *Detector) {
+		if fn != nil {
+			d.customQuotaStall = true
+			d.quotaStalledCheck = fn
+		}
+	}
+}
+
 // WithClock injects a custom wall-clock source for deterministic testing.
 func WithClock(fn func() time.Time) DetectorOption {
 	return func(d *Detector) {
@@ -105,11 +121,12 @@ func WithClock(fn func() time.Time) DetectorOption {
 // NewDetector creates a Detector wired to Windows process + live RPC (SQLite fallback) defaults unless overridden.
 func NewDetector(opts ...DetectorOption) *Detector {
 	d := &Detector{
-		scanProcs:       defaultScanProcesses,
-		queryHybrid:     defaultQueryLiveTurns,
-		midTurnCheck:    defaultQueryMidTurnTurns,
-		clock:           time.Now,
-		turnFreshWindow: 90 * time.Second,
+		scanProcs:         defaultScanProcesses,
+		queryHybrid:       defaultQueryLiveTurns,
+		midTurnCheck:      defaultQueryMidTurnTurns,
+		quotaStalledCheck: defaultQueryQuotaStalled,
+		clock:             time.Now,
+		turnFreshWindow:   90 * time.Second,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -118,6 +135,9 @@ func NewDetector(opts ...DetectorOption) *Detector {
 	}
 	if d.customTurnQuerier && !d.customMidTurn {
 		d.midTurnCheck = nil
+	}
+	if d.customTurnQuerier && !d.customQuotaStall {
+		d.quotaStalledCheck = nil
 	}
 	return d
 }
@@ -151,6 +171,11 @@ func (d *Detector) Probe() State {
 			if state.TurnSource == "" || state.TurnSource == TurnSourceLanguageServerRPC || state.TurnSource == TurnSourceSQLiteFallback {
 				state.TurnSource = TurnSourceTranscriptMidTurn
 			}
+		}
+	}
+	if state.ActiveRanCount == 0 && state.ActiveTurnCount == 0 && d.quotaStalledCheck != nil {
+		if stalled, err := d.quotaStalledCheck(now); err == nil && stalled {
+			state.QuotaStalled = true
 		}
 	}
 

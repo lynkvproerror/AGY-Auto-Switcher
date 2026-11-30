@@ -65,7 +65,7 @@ const (
 
 	// Site 15: .rdata float64 constant 0.02 (0x1413A93E0, file offset 0x13A79E0), referenced
 	// across Antigravity model_quota/sorter/telemetry-cache & Codex evaluator depletion checks.
-	// Raise from 0.02 (2%) -> 0.10 (10%) = 9a9999999999b93f.
+	// Raise from 0.02 (2%) -> 0.20 (20%) = 9a9999999999c93f.
 	quotaDepleteThresholdVA = uint64(0x1413A93E0)
 
 	// Site 16: .rdata endpoint slice slots [1..2] at 0x1412F2770..0x1412F278F (legacy "/GetUserStatus"
@@ -79,6 +79,10 @@ const (
 	manualSwitchGateHookVA  = uint64(0x1409E322F)
 	manualSwitchGateCaveVA  = uint64(0x1409E3425)
 	manualSwitchGateRdataVA = uint64(0x141E5A9D8)
+
+	// Site 18: SortCandidatesBurnDownWithTier.func1 (0x1409EA26F) compared WeeklyFraction ascending (ucomisd xmm1, xmm2).
+	// Flip to ucomisd xmm2, xmm1 so highest WeeklyFraction sorts first, breaking ties by highest FiveHourFraction (0x1409EA23D).
+	preferHighWeeklyQuotaDescVA = uint64(0x1409EA26F)
 )
 
 type codePatchSite struct {
@@ -163,10 +167,10 @@ var (
 			patched: mustHex("4883f9780f8478ffffff"),
 		},
 		{
-			name:    "QuotaDepleteThreshold10Pct",
+			name:    "QuotaDepleteThreshold20Pct",
 			va:      quotaDepleteThresholdVA,
 			orig:    mustHex("7b14ae47e17a943f"),
-			patched: mustHex("9a9999999999b93f"),
+			patched: mustHex("9a9999999999c93f"),
 		},
 		{
 			name:    "UserStatusEndpointConnectRPC",
@@ -191,6 +195,12 @@ var (
 			va:      manualSwitchGateRdataVA,
 			orig:    mustHex("000000000000000000000000000000000000000000000000"),
 			patched: mustHex("e8a9e5410100000008000000000000004147594d616e5377"),
+		},
+		{
+			name:    "PreferHighWeeklyQuotaDesc",
+			va:      preferHighWeeklyQuotaDescVA,
+			orig:    mustHex("660f2eca0f97c0"),
+			patched: mustHex("660f2ed10f97c0"),
 		},
 	}
 
@@ -221,9 +231,9 @@ var (
 			patched:  []byte("\xe2\x9a\xa1AGY Auto Switcher"),
 		},
 		{
-			errLabel: "ngưỡng thông báo quota <=10%",
+			errLabel: "ngưỡng thông báo quota <=20%",
 			orig:     []byte("<= 2%"),
-			patched:  []byte("<=10%"),
+			patched:  []byte("<=20%"),
 		},
 	}
 

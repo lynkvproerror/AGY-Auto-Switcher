@@ -25,8 +25,8 @@ func TestPatchClickableOAuthBinary_RealExe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildProBinary failed: %v", err)
 	}
-	if !res.AlreadyPatched && res.PatchedSites != 24 {
-		t.Fatalf("expected 24 patched sites (16 code/rodata + 6 text/branding + 2 icon packs), got %+v", res)
+	if !res.AlreadyPatched && res.PatchedSites != 25 {
+		t.Fatalf("expected 25 patched sites (17 code/rodata + 6 text/branding + 2 icon packs), got %+v", res)
 	}
 
 	// Verify patched binary is a valid executable that runs --version cleanly (exit 0)

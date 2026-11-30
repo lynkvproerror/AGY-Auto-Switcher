@@ -185,8 +185,12 @@ func (g *Gate) EvaluateOnce() {
 	elapsed := now.Sub(idleSince)
 	g.mu.Unlock()
 
-	if currentlyLocked && elapsed >= g.cfg.ReleaseDebounce {
-		g.releaseLock("Antigravity đã IDLE — cho phép đổi tài khoản an toàn")
+	if currentlyLocked && (st.QuotaStalled || elapsed >= g.cfg.ReleaseDebounce) {
+		reason := "Antigravity đã IDLE — cho phép đổi tài khoản an toàn"
+		if st.QuotaStalled {
+			reason = "Phát hiện hết AI credits / quota — mở khóa IDLE_GATE ngay lập tức"
+		}
+		g.releaseLock(reason)
 		return
 	}
 	if !currentlyLocked {

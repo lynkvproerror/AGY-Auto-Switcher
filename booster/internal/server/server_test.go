@@ -281,6 +281,14 @@ func TestServer_WaitIdleAndCheckHealthEndpoints(t *testing.T) {
 	appSrv.SetHealthMonitor(mon)
 	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{DaemonDir: t.TempDir()})
 	appSrv.SetContinuityCoordinator(coord)
+	appSrv.SetCreditsQuerier(func() *idlegate.UserQuotaCreditsSummary {
+		return &idlegate.UserQuotaCreditsSummary{
+			Email:                  "active@example.com",
+			AvailablePromptCredits: 500,
+			AvailableFlowCredits:   100,
+			MinModelFraction:       0.45,
+		}
+	})
 	ts := httptest.NewServer(appSrv.Handler())
 	defer ts.Close()
 
@@ -317,8 +325,9 @@ func TestServer_WaitIdleAndCheckHealthEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	var statusBody struct {
-		TokenHealth map[string]vault.TokenHealth `json:"token_health"`
-		Continuity  *guiwatch.ContinuityStatus   `json:"continuity"`
+		TokenHealth   map[string]vault.TokenHealth        `json:"token_health"`
+		Continuity    *guiwatch.ContinuityStatus          `json:"continuity"`
+		CreditsStatus *idlegate.UserQuotaCreditsSummary   `json:"credits_status"`
 	}
 	_ = json.NewDecoder(respStatus.Body).Decode(&statusBody)
 	_ = respStatus.Body.Close()
@@ -327,5 +336,8 @@ func TestServer_WaitIdleAndCheckHealthEndpoints(t *testing.T) {
 	}
 	if statusBody.Continuity == nil || !statusBody.Continuity.Enabled {
 		t.Fatalf("expected continuity.enabled=true in /api/status, got %+v", statusBody.Continuity)
+	}
+	if statusBody.CreditsStatus == nil || statusBody.CreditsStatus.AvailablePromptCredits != 500 {
+		t.Fatalf("expected credits_status in /api/status, got %+v", statusBody.CreditsStatus)
 	}
 }

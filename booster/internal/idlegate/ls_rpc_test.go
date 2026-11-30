@@ -220,6 +220,38 @@ func TestSendUserCascadeMessageRPC_ToleratesSlowHydrationBeyond1500ms(t *testing
 	}
 }
 
+func TestQueryUserStatusSummaryRPC_ExtractsCreditsAndMinFraction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "credits.check@example.com",
+				"planStatus": map[string]any{
+					"availablePromptCredits": 35,
+					"availableFlowCredits":   12,
+				},
+				"cascadeModelConfigData": map[string]any{
+					"clientModelConfigs": []any{
+						map[string]any{"label": "Gemini 4 Carbon", "quotaInfo": map[string]any{"remainingFraction": 0.42}},
+						map[string]any{"label": "Gemini 4 Neon", "quotaInfo": map[string]any{"remainingFraction": 0.18}},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	sum, err := QueryUserStatusSummaryRPC(context.Background(), srv.URL, "csrf")
+	if err != nil {
+		t.Fatalf("QueryUserStatusSummaryRPC failed: %v", err)
+	}
+	if sum.Email != "credits.check@example.com" || sum.AvailablePromptCredits != 35 || sum.AvailableFlowCredits != 12 {
+		t.Fatalf("unexpected credits summary: %+v", sum)
+	}
+	if sum.MinModelFraction < 0.179 || sum.MinModelFraction > 0.181 || !sum.LowCreditsWarning {
+		t.Fatalf("expected min_model_fraction=0.18 and low_credits_warning=true, got %+v", sum)
+	}
+}
+
 func TestHybridTurnDetector_UsesRPCFirstAndFallsBackToSQLite(t *testing.T) {
 	now := time.Date(2026, 11, 29, 20, 40, 0, 0, time.UTC)
 

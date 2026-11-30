@@ -436,3 +436,58 @@ func TestInspectBrainMidTurnTurns_ProtectsInterStepPauseUnlessTerminalQuotaOrDon
 		t.Fatalf("expected Detector BUSY from mid-turn inter-step pause, got %+v", st)
 	}
 }
+
+func TestGate_UnlocksImmediatelyWhenAICreditsOrQuotaStalled(t *testing.T) {
+	now := time.Now().UTC()
+	brainStalled := t.TempDir()
+	tp := filepath.Join(brainStalled, "conv-credits", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"step_index":20,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"Your AI credits balance is too low to continue."}` + "\n"
+	if err := os.WriteFile(tp, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mid, stalled := InspectBrainTurnActivity(brainStalled, now, 20*time.Second)
+	if mid != 0 || !stalled {
+		t.Fatalf("expected mid=0 and stalled=true on AI credits exhaustion, got mid=%d stalled=%v", mid, stalled)
+	}
+
+	busy := true
+	stalledFlag := false
+	det := NewDetector(
+		WithProcessScanner(func() ([]ProcessInfo, error) { return nil, nil }),
+		WithHybridTurnQuerier(func(time.Time) (int, string, error) {
+			if busy {
+				return 1, TurnSourceLanguageServerRPC, nil
+			}
+			return 0, TurnSourceLanguageServerRPC, nil
+		}),
+		WithQuotaStalledChecker(func(time.Time) (bool, error) { return stalledFlag, nil }),
+		WithClock(func() time.Time { return now }),
+	)
+	gate, err := NewGate(det, GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASQuotaStallUnlock_%d`, time.Now().UnixNano()),
+		PollInterval:    20 * time.Millisecond,
+		ReleaseDebounce: 10 * time.Second, // Very long debounce that MUST be bypassed on quota stall!
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewGate: %v", err)
+	}
+	defer gate.Close()
+
+	gate.EvaluateOnce()
+	if !gate.Status().GateLocked {
+		t.Fatal("expected gate locked while BUSY")
+	}
+
+	busy = false
+	stalledFlag = true
+	gate.EvaluateOnce()
+	stGate := gate.Status()
+	if stGate.GateLocked {
+		t.Fatalf("expected immediate unlock on QuotaStalled despite 10s ReleaseDebounce, still locked: %+v", stGate)
+	}
+}

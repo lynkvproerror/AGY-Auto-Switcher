@@ -350,12 +350,24 @@ func parseCreditInt(v any) (int, bool) {
 func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCredential, refresher TokenRefresher) (AccountQuota, error) {
 	email := strings.ToLower(strings.TrimSpace(cred.Email))
 	accessToken := strings.TrimSpace(cred.AccessToken)
-	if (accessToken == "" || (!cred.Expiry.IsZero() && time.Until(cred.Expiry) < 3*time.Minute)) && refresher != nil && cred.RefreshToken != "" {
+	didRefresh := false
+	tryRefresh := func() error {
+		if refresher == nil || strings.TrimSpace(cred.RefreshToken) == "" {
+			return fmt.Errorf("missing refresh_token for %s", email)
+		}
 		refreshed, err := refresher(ctx, cred.RefreshToken)
 		if err != nil {
+			return err
+		}
+		didRefresh = true
+		accessToken = strings.TrimSpace(refreshed.AccessToken)
+		return nil
+	}
+
+	if (accessToken == "" || cred.Expiry.IsZero() || time.Until(cred.Expiry) < 5*time.Minute) && refresher != nil && cred.RefreshToken != "" {
+		if err := tryRefresh(); err != nil {
 			return AccountQuota{}, err
 		}
-		accessToken = strings.TrimSpace(refreshed.AccessToken)
 	}
 	if accessToken == "" {
 		return AccountQuota{}, fmt.Errorf("missing access_token for %s", email)
@@ -397,8 +409,15 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	if projectID != "" {
 		caReq["cloudaicompanionProject"] = projectID
 	}
-	if statusCode, body, err := qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", accessToken, caReq); err == nil && statusCode == http.StatusOK {
-		_ = json.Unmarshal(body, &caResp)
+	caStatus, caBody, caErr := qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", accessToken, caReq)
+	if caErr == nil && caStatus == http.StatusUnauthorized && !didRefresh {
+		if rErr := tryRefresh(); rErr != nil {
+			return AccountQuota{}, rErr
+		}
+		caStatus, caBody, caErr = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", accessToken, caReq)
+	}
+	if caErr == nil && caStatus == http.StatusOK {
+		_ = json.Unmarshal(caBody, &caResp)
 		switch v := caResp.CloudProject.(type) {
 		case string:
 			if strings.TrimSpace(v) != "" {
@@ -454,6 +473,12 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	// 2. Fetch canonical quota groups & buckets via retrieveUserQuotaSummary
 	qReq := map[string]any{"project": projectID}
 	statusCode, body, err := qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", accessToken, qReq)
+	if err == nil && statusCode == http.StatusUnauthorized && !didRefresh {
+		if rErr := tryRefresh(); rErr != nil {
+			return AccountQuota{}, rErr
+		}
+		statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", accessToken, qReq)
+	}
 	if err != nil {
 		return AccountQuota{}, err
 	}

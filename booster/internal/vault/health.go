@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,6 +78,118 @@ func (h *HealthMonitor) Snapshot() map[string]TokenHealth {
 		out[k] = v
 	}
 	return out
+}
+
+// RecordOutcome updates the live TokenHealth state for a single account after a refresh or quota check.
+func (h *HealthMonitor) RecordOutcome(email string, expiry time.Time, refreshed bool, err error) {
+	if h == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(email))
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	var next TokenHealth
+	if err == nil {
+		status := HealthHealthy
+		msg := ""
+		if refreshed {
+			status = HealthRefreshed
+			msg = "Đã kiểm tra & làm mới token thành công"
+		}
+		next = TokenHealth{
+			Email:     key,
+			Status:    status,
+			Message:   msg,
+			ExpiresAt: expiry,
+			CheckedAt: now,
+		}
+	} else {
+		var tokErr *oauthflow.TokenRefreshError
+		low := strings.ToLower(err.Error())
+		isRevoked := (errors.As(err, &tokErr) && tokErr.Revoked) ||
+			strings.Contains(low, "invalid_grant") ||
+			strings.Contains(low, "http 401")
+		status := HealthNetworkError
+		if isRevoked {
+			status = HealthRevoked
+		}
+		next = TokenHealth{
+			Email:     key,
+			Status:    status,
+			Message:   err.Error(),
+			ExpiresAt: expiry,
+			CheckedAt: now,
+		}
+	}
+	h.mu.Lock()
+	h.states[key] = next
+	h.mu.Unlock()
+}
+
+// CheckAccount validates or refreshes a single credential (e.g. a disabled account skipped by quota polling) and records its TokenHealth.
+func (h *HealthMonitor) CheckAccount(ctx context.Context, c StoredCredential, force bool) TokenHealth {
+	if h == nil {
+		return TokenHealth{}
+	}
+	key := strings.ToLower(strings.TrimSpace(c.Email))
+	now := time.Now()
+	h.mu.RLock()
+	prev := h.states[key]
+	h.mu.RUnlock()
+
+	needsRefresh := force ||
+		c.AccessToken == "" ||
+		c.Expiry.IsZero() ||
+		now.Add(h.refreshMargin).After(c.Expiry) ||
+		prev.Status == HealthRevoked ||
+		prev.Status == HealthNetworkError
+
+	if !needsRefresh || h.refreshFn == nil {
+		st := HealthHealthy
+		if h.refreshFn == nil && (c.AccessToken == "" || c.Expiry.IsZero()) {
+			st = HealthUnchecked
+		}
+		res := TokenHealth{
+			Email:     key,
+			Status:    st,
+			ExpiresAt: c.Expiry,
+			CheckedAt: now,
+		}
+		h.mu.Lock()
+		h.states[key] = res
+		h.mu.Unlock()
+		return res
+	}
+
+	refreshed, refErr := h.refreshFn(ctx, c.RefreshToken)
+	if refErr == nil && h.store != nil {
+		finalRT := refreshed.RefreshToken
+		if finalRT == "" {
+			finalRT = c.RefreshToken
+		}
+		wasOff := strings.EqualFold(c.Status, "off")
+		_ = h.store.SaveAuthenticatedAccount(AccountInput{
+			Email:        c.Email,
+			AccessToken:  refreshed.AccessToken,
+			RefreshToken: finalRT,
+			IDToken:      refreshed.IDToken,
+			ExpiresIn:    refreshed.ExpiresIn,
+			Expiry:       refreshed.Expiry,
+			Tier:         c.Tier,
+			ProjectID:    c.ProjectID,
+		})
+		if wasOff {
+			_ = h.store.SetAccountStatus(c.Email, "off")
+		}
+		h.RecordOutcome(key, refreshed.Expiry, true, nil)
+	} else {
+		h.RecordOutcome(key, c.Expiry, false, refErr)
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.states[key]
 }
 
 // CheckAll inspects all authenticated store accounts. When force is false, accounts whose access_token

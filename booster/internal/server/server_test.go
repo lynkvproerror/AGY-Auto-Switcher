@@ -417,3 +417,28 @@ func TestServer_PureGoSwitcherConfigAndManualSwitchEndpoints(t *testing.T) {
 	}
 	_ = respTog.Body.Close()
 }
+
+func TestControlCenterUI_UnifiedRefreshButton(t *testing.T) {
+	vStore := vault.NewMultiStore([]string{filepath.Join(t.TempDir(), "store")})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	_ = resp.Body.Close()
+	html := buf.String()
+
+	if !strings.Contains(html, "🔄 Cập nhật toàn bộ") {
+		t.Fatal("expected Control Center UI to display renamed unified button '🔄 Cập nhật toàn bộ'")
+	}
+	if strings.Contains(html, "🩺 Kiểm tra Token") || strings.Contains(html, "🔄 Đồng bộ kho") || strings.Contains(html, "Làm mới tất cả Quota") {
+		t.Fatal("expected redundant buttons ('🩺 Kiểm tra Token', '🔄 Đồng bộ kho', 'Làm mới tất cả Quota') to be removed from UI")
+	}
+}

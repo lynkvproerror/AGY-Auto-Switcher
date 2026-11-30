@@ -646,3 +646,129 @@ func TestEngine_SmartSwitchFailoverAlreadyActiveNoOpAndPreSwitchSnapshot(t *test
 			smartRes, snapshottedBeforeRecycle, resumedThreadsCount)
 	}
 }
+
+func TestUnifiedRefresh_SyncsStoresRetries401AndUpdatesHealth(t *testing.T) {
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "store_a")
+	storeB := filepath.Join(tmp, "store_b")
+
+	// Seed an account ONLY in storeA first to verify unified RefreshQuotas("") syncs it into storeB!
+	onlyA := vault.NewMultiStore([]string{storeA})
+	if err := onlyA.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "stale401@example.com",
+		AccessToken:  "ya29.stale_cached_tok",
+		RefreshToken: "1//valid_rt_401",
+		ExpiresIn:    3600,
+		Expiry:       time.Now().Add(45 * time.Minute),
+		Tier:         "PRO",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := onlyA.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "revoked_on@example.com",
+		AccessToken:  "",
+		RefreshToken: "1//revoked_on_rt",
+		Tier:         "PRO",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := onlyA.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "revoked_off@example.com",
+		AccessToken:  "",
+		RefreshToken: "1//revoked_off_rt",
+		Tier:         "PRO",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = onlyA.SetAccountStatus("revoked_off@example.com", "off")
+
+	// Mock Cloud Code server rejecting ya29.stale_cached_tok with 401 and accepting ya29.fresh_401
+	ccMux := http.NewServeMux()
+	ccMux.HandleFunc("/v1internal:loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ya29.fresh_401" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cloudaicompanionProject": "proj-unified",
+			"paidTier": map[string]any{
+				"id":   "g1-pro-tier",
+				"name": "Google AI Pro",
+				"availableCredits": []map[string]any{
+					{"creditType": "GOOGLE_ONE_AI", "creditAmount": "250", "minimumCreditAmountForUsage": "50"},
+				},
+			},
+		})
+	})
+	ccMux.HandleFunc("/v1internal:retrieveUserQuotaSummary", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ya29.fresh_401" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"groups": []map[string]any{
+				{
+					"buckets": []map[string]any{
+						{"bucketId": "gemini-weekly", "remainingFraction": 0.88},
+						{"bucketId": "gemini-5h", "remainingFraction": 0.77},
+						{"bucketId": "3p-weekly", "remainingFraction": 0.95},
+						{"bucketId": "3p-5h", "remainingFraction": 0.90},
+					},
+				},
+			},
+		})
+	})
+	ccSrv := httptest.NewServer(ccMux)
+	defer ccSrv.Close()
+
+	vStore := vault.NewMultiStore([]string{storeA, storeB})
+	refresher := func(_ context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+		if strings.Contains(rt, "revoked") {
+			return oauthflow.AuthorizedAccount{}, &oauthflow.TokenRefreshError{
+				StatusCode: 400,
+				Revoked:    true,
+				Err:        fmt.Errorf("invalid_grant"),
+			}
+		}
+		return oauthflow.AuthorizedAccount{
+			AccessToken:  "ya29.fresh_401",
+			RefreshToken: rt,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+		}, nil
+	}
+	healthMon := vault.NewHealthMonitor(vStore, refresher)
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "quota_log"), ccSrv.URL)
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:     vStore,
+		Config:    switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:    qs,
+		Health:    healthMon,
+		Refresher: refresher,
+	})
+
+	updated, err := eng.RefreshQuotas(context.Background(), "")
+	if err != nil {
+		t.Fatalf("RefreshQuotas failed: %v", err)
+	}
+	if updated != 1 {
+		t.Fatalf("expected 1 healthy enabled account quota updated (401 retried), got %d", updated)
+	}
+
+	// Verify storeB received synchronized account files automatically!
+	if _, statErr := os.Stat(filepath.Join(storeB, "stale401@example.com.json")); statErr != nil {
+		t.Fatalf("expected RefreshQuotas to sync accounts across stores into storeB, got %v", statErr)
+	}
+
+	// Verify TokenHealth snapshot reflects refreshed stale401 AND revoked status for both ON and OFF accounts!
+	hSnap := healthMon.Snapshot()
+	if hSnap["stale401@example.com"].Status != vault.HealthRefreshed && hSnap["stale401@example.com"].Status != vault.HealthHealthy {
+		t.Fatalf("expected stale401 health to be refreshed/healthy after 401 retry, got %+v", hSnap["stale401@example.com"])
+	}
+	if hSnap["revoked_on@example.com"].Status != vault.HealthRevoked {
+		t.Fatalf("expected revoked_on health to be revoked, got %+v", hSnap["revoked_on@example.com"])
+	}
+	if hSnap["revoked_off@example.com"].Status != vault.HealthRevoked {
+		t.Fatalf("expected disabled revoked_off health to also be marked revoked, got %+v", hSnap["revoked_off@example.com"])
+	}
+}

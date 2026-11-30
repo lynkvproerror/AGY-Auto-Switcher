@@ -144,7 +144,7 @@
           </div>
           <div class="row">
             <button class="btn-primary" id="btnSmartSwitch" onclick="switchAccount('')">⚡ Chuyển thông minh ngay</button>
-            <button class="btn-secondary" id="btnRefreshAllQuota" onclick="refreshQuota('')">🔄 Làm mới tất cả Quota</button>
+            <button class="btn-secondary" id="btnRefreshAllQuota" onclick="refreshQuota('')" title="Đồng bộ kho, kiểm tra/làm mới Token và cập nhật Quota (Gemini, Claude·GPT) &amp; Google AI Credits">🔄 Cập nhật toàn bộ</button>
           </div>
         </div>
         <div class="stat-pills">
@@ -199,10 +199,6 @@
         <div>
           <h2 style="margin:0;">📊 Danh sách Tài khoản &amp; Xếp hạng Ưu tiên (<span id="authCount">0</span>)</h2>
           <p class="desc" style="margin:4px 0 0;">Đang xếp hạng theo Pool: <b id="effectivePoolLabel" style="color:#7dd3fc;">TỰ ĐỘNG</b> (Tier → Tuần cao → 5h cao). Nút <b>[⚡ Chuyển]</b> luôn chạy ngay lập tức.</p>
-        </div>
-        <div class="row">
-          <button class="btn-secondary" id="btnCheckHealth" onclick="checkTokenHealth()">🩺 Kiểm tra Token</button>
-          <button class="btn-secondary" onclick="syncAllStores()">🔄 Đồng bộ kho</button>
         </div>
       </div>
 
@@ -319,6 +315,12 @@
         const stBadge = document.getElementById('engineStateBadge');
         stBadge.textContent = sw.state || 'IDLE';
         stBadge.className = 'badge ' + (sw.state === 'WAITING_IDLE' || sw.state === 'SWITCHING' ? 'badge-warn' : 'badge-ok');
+        const btnRefAll = document.getElementById('btnRefreshAllQuota');
+        if (btnRefAll) {
+          const isRefreshing = sw.state === 'REFRESHING_QUOTA';
+          btnRefAll.disabled = isRefreshing;
+          btnRefAll.textContent = isRefreshing ? '⏳ Đang cập nhật...' : '🔄 Cập nhật toàn bộ';
+        }
 
         const modLabel = cr.active_model_label || sw.active_model_label || (cr.active_model_pool ? cr.active_model_pool.toUpperCase() : '—');
         const modPool = (cr.active_model_pool || sw.active_model_pool || '').toLowerCase();
@@ -477,6 +479,11 @@
     }
 
     async function refreshQuota(email) {
+      const btn = !email ? document.getElementById('btnRefreshAllQuota') : null;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Đang cập nhật...';
+      }
       const res = await fetch('/api/switcher/refresh-quota', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -484,10 +491,14 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast('❌ ' + (data.error || 'Làm mới quota thất bại'), true);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '🔄 Cập nhật toàn bộ';
+        }
+        showToast('❌ ' + (data.error || 'Cập nhật thất bại'), true);
         return;
       }
-      showToast(email ? ('🔄 Đã cập nhật quota cho ' + email) : '🔄 Đang cập nhật tuần tự quota tất cả tài khoản ở chế độ nền...', false);
+      showToast(email ? ('🔄 Đã kiểm tra Token & cập nhật Quota/Credits cho ' + email) : '🔄 Đang đồng bộ kho, kiểm tra Token & cập nhật Quota/Credits toàn bộ tài khoản...', false);
       refreshStatus();
     }
 
@@ -582,36 +593,6 @@
       if (res.ok) {
         showToast('🧹 Đã dọn sạch ' + data.removed_count + ' thẻ nháp!', false);
         refreshStatus();
-      }
-    }
-
-    async function syncAllStores() {
-      const res = await fetch('/api/store/sync-all', { method: 'POST', body: '{}' });
-      const data = await res.json();
-      if (res.ok) {
-        showToast('🔄 Đã đồng bộ ' + data.copied_count + ' tệp tài khoản!', false);
-        refreshStatus();
-      }
-    }
-
-    async function checkTokenHealth() {
-      const btn = document.getElementById('btnCheckHealth');
-      btn.disabled = true;
-      try {
-        const res = await fetch('/api/accounts/check-health', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ force: true })
-        });
-        const data = await res.json();
-        if (res.ok) {
-          const vals = Object.values(data.token_health || {});
-          const revoked = vals.filter(x => x.status === 'revoked').length;
-          showToast('🩺 Kiểm tra ' + vals.length + ' tài khoản: ' + (vals.length - revoked) + ' tốt, ' + revoked + ' cần Re-OAuth.', revoked > 0);
-          refreshStatus();
-        }
-      } finally {
-        btn.disabled = false;
       }
     }
 

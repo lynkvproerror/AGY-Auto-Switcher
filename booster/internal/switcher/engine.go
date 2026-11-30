@@ -340,7 +340,13 @@ func (e *Engine) prepareCredential(ctx context.Context, targetEmail string) (vau
 			if wasOff {
 				_ = e.deps.Store.SetAccountStatus(cred.Email, "off")
 			}
+			if e.deps.Health != nil {
+				e.deps.Health.RecordOutcome(cred.Email, cred.Expiry, true, nil)
+			}
 		} else if refErr != nil {
+			if e.deps.Health != nil {
+				e.deps.Health.RecordOutcome(cred.Email, cred.Expiry, false, refErr)
+			}
 			lowErr := strings.ToLower(refErr.Error())
 			if strings.Contains(lowErr, "invalid_grant") {
 				return vault.StoredCredential{}, fmt.Errorf("token của %s đã hết hạn/bị thu hồi (cần Re-OAuth): %w", targetEmail, refErr)
@@ -497,18 +503,23 @@ func (e *Engine) logTimeline(now time.Time, elapsed time.Duration, tag string, m
 	}
 }
 
-// RefreshQuotas polls Cloud Code quota for a specific email (or all enabled accounts staggered when email == "").
+// RefreshQuotas performs the unified account refresh pipeline:
+// 1) Synchronizes accounts across mirrored stores (when email == ""),
+// 2) Validates/refreshes OAuth tokens (updating HealthMonitor for both ON and OFF accounts, including 401 retry),
+// 3) Fetches live Gemini + Claude·GPT quotas and Google One AI Credits.
 func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 	if e.deps.Store == nil {
 		return 0, errors.New("chưa cấu hình kho tài khoản")
 	}
-	wrapRefresher := func(cred vault.StoredCredential) TokenRefresher {
+	makeRefresher := func(cred vault.StoredCredential, didRefresh *bool, latestExpiry *time.Time) TokenRefresher {
 		if e.deps.Refresher == nil {
 			return nil
 		}
 		return func(rCtx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 			acc, err := e.deps.Refresher(rCtx, rt)
 			if err == nil && strings.TrimSpace(acc.AccessToken) != "" {
+				*didRefresh = true
+				*latestExpiry = acc.Expiry
 				_ = e.deps.Store.SaveAuthenticatedAccount(vault.AccountInput{
 					Email:        cred.Email,
 					AccessToken:  acc.AccessToken,
@@ -532,12 +543,19 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		_, err = e.deps.Quotas.FetchAccountQuota(ctx, cred, wrapRefresher(cred))
+		didRefresh := false
+		latestExpiry := cred.Expiry
+		_, err = e.deps.Quotas.FetchAccountQuota(ctx, cred, makeRefresher(cred, &didRefresh, &latestExpiry))
+		if e.deps.Health != nil {
+			e.deps.Health.RecordOutcome(cred.Email, latestExpiry, didRefresh, err)
+		}
 		if err != nil {
 			return 0, err
 		}
 		return 1, nil
 	}
+
+	_, _ = e.deps.Store.SyncExistingAccountsAcrossStores()
 
 	creds, err := e.deps.Store.ListAccountCredentials()
 	if err != nil {
@@ -548,7 +566,7 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 	prevMsg := e.statusMsg
 	e.stateMu.RUnlock()
 	if wasIdle {
-		e.setState(StateRefreshingQuota, "🔄 Đang cập nhật quota các tài khoản...", "")
+		e.setState(StateRefreshingQuota, "🔄 Đang đồng bộ kho, kiểm tra Token & cập nhật Quota/Credits...", "")
 	}
 	updated := 0
 	for i, c := range creds {
@@ -556,9 +574,18 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 			break
 		}
 		if strings.EqualFold(c.Status, "off") {
+			if e.deps.Health != nil {
+				e.deps.Health.CheckAccount(ctx, c, false)
+			}
 			continue
 		}
-		if _, fErr := e.deps.Quotas.FetchAccountQuota(ctx, c, wrapRefresher(c)); fErr == nil {
+		didRefresh := false
+		latestExpiry := c.Expiry
+		_, fErr := e.deps.Quotas.FetchAccountQuota(ctx, c, makeRefresher(c, &didRefresh, &latestExpiry))
+		if e.deps.Health != nil {
+			e.deps.Health.RecordOutcome(c.Email, latestExpiry, didRefresh, fErr)
+		}
+		if fErr == nil {
 			updated++
 		}
 		if i < len(creds)-1 {

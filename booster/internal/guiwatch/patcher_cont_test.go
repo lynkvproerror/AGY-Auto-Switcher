@@ -22,8 +22,8 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("BuildProBinary failed: %v", err)
 	}
-	if res.PatchedSites != 21 {
-		t.Fatalf("expected 21 patched sites (13 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
+	if res.PatchedSites != 24 {
+		t.Fatalf("expected 24 patched sites (16 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
 	}
 	if !IsFullyPatchedProBinary(dstExe) {
 		t.Fatalf("expected IsFullyPatchedProBinary(%s) == true", dstExe)
@@ -130,6 +130,24 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	wantEP, _ := hex.DecodeString("3cc53741010000003b000000000000003cc53741010000003b00000000000000")
 	if !bytes.Equal(raw[offEP:offEP+32], wantEP) {
 		t.Fatalf("0x1412F2770 endpoint table mismatch: got %x want %x", raw[offEP:offEP+32], wantEP)
+	}
+
+	// Verify Site 17: ExecuteSwitchWithGate uses dedicated manual mutex ("AGYManSw") instead of Booster CallerBoundary
+	offHook, err := vaToFileOffset(raw, 0x1409E322F)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(ManualSwitchGateHook): %v", err)
+	}
+	wantHook, _ := hex.DecodeString("e9f1010000909090909090")
+	if !bytes.Equal(raw[offHook:offHook+uint32(len(wantHook))], wantHook) {
+		t.Fatalf("0x1409E322F manual hook mismatch: got %x want %x", raw[offHook:offHook+uint32(len(wantHook))], wantHook)
+	}
+	offRd, err := vaToFileOffset(raw, 0x141E5A9D8)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(ManualSwitchGateRdata): %v", err)
+	}
+	wantRd, _ := hex.DecodeString("e8a9e5410100000008000000000000004147594d616e5377")
+	if !bytes.Equal(raw[offRd:offRd+uint32(len(wantRd))], wantRd) {
+		t.Fatalf("0x141E5A9D8 manual rdata mismatch: got %x want %x", raw[offRd:offRd+uint32(len(wantRd))], wantRd)
 	}
 
 	// Verify idempotency on second pass

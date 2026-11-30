@@ -207,7 +207,7 @@ func (c *ContinuityCoordinator) HandleSwitchTransition(ctx context.Context, targ
 }
 
 func resumeSingleThread(ctx context.Context, baseURL string, csrfToken string, th activeThreadRecord, prompt string) error {
-	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	_ = idlegate.LoadTrajectoryRPC(callCtx, baseURL, csrfToken, th.ThreadID)
 	return idlegate.SendUserCascadeMessageRPC(callCtx, baseURL, csrfToken, th.ThreadID, prompt, th.Model)

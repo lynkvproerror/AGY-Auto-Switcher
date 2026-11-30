@@ -72,6 +72,13 @@ const (
 	// and "/user_status" return HTML on Antigravity 2.35.1). Point both slots to the live JSON Connect-RPC
 	// endpoint "/exa.language_server_pb.LanguageServerService/GetUserStatus" (0x14137C53C, len 59).
 	userStatusEndpointTableVA = uint64(0x1412F2770)
+
+	// Site 17: ExecuteSwitchWithGate (0x1409E322F) handles explicit UI manual switch clicks.
+	// Redirect its NewSwitchGate("") call through alignment cave (0x1409E3425) with dedicated mutex "AGYManSw"
+	// (0x141E5A9D8..0x141E5A9EF) so manual clicks keep inProcSem safety without being blocked by Booster's AutoSwitch CallerBoundary.
+	manualSwitchGateHookVA  = uint64(0x1409E322F)
+	manualSwitchGateCaveVA  = uint64(0x1409E3425)
+	manualSwitchGateRdataVA = uint64(0x141E5A9D8)
 )
 
 type codePatchSite struct {
@@ -166,6 +173,24 @@ var (
 			va:      userStatusEndpointTableVA,
 			orig:    mustHex("f2f03341010000000e00000000000000c5be3341010000000c00000000000000"),
 			patched: mustHex("3cc53741010000003b000000000000003cc53741010000003b00000000000000"),
+		},
+		{
+			name:    "ManualSwitchGateHook",
+			va:      manualSwitchGateHookVA,
+			orig:    mustHex("31c031db89d9e806f8ffff"),
+			patched: mustHex("e9f1010000909090909090"),
+		},
+		{
+			name:    "ManualSwitchGateCave",
+			va:      manualSwitchGateCaveVA,
+			orig:    mustHex("cccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+			patched: mustHex("488d05ac754701bb01000000b901000000e805f6ffffe9fafdffff"),
+		},
+		{
+			name:    "ManualSwitchGateRdata",
+			va:      manualSwitchGateRdataVA,
+			orig:    mustHex("000000000000000000000000000000000000000000000000"),
+			patched: mustHex("e8a9e5410100000008000000000000004147594d616e5377"),
 		},
 	}
 

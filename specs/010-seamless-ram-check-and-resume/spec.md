@@ -20,6 +20,7 @@
 - **AC-3:** Given an active agent conversation just finished a tool step and is briefly transitioning before emitting the next planner step or waiting for final completion, When the idle-gate detector evaluates busy state during that inter-step pause (without a terminal quota error), Then the gate remains BUSY and does not unlock prematurely; if a terminal quota error stops the turn and no child command is running, the gate allows switching.
 - **AC-4:** Given all stored accounts fail token refresh simultaneously due to transient offline/wake-up DNS or socket suspension errors, When the health monitor runs its scheduled check, Then it schedules bounded automatic recovery retries so account health recovers promptly once connectivity returns without waiting for the full background interval.
 - **AC-5:** Given operators inspect the web status endpoint after switches or wake-ups, When querying runtime status, Then the latest continuity verification and auto-resume events are surfaced cleanly alongside idle-gate and token-health telemetry.
+- **AC-6:** Given the background Idle-Gate lock is held while an agent conversation is running and the operator clicks a manual switch button in the desktop UI, When manual switch executes, Then it uses its dedicated manual mutex without raising `"Switch gate is currently busy with another operation"`, while long continuation RPC requests allow up to 15 seconds for large trajectory hydration.
 
 ## Clarifications & Open Questions
 - Resolved: All 4 pillars match user approval (`Triển khai`); no open blockers remain.

@@ -29,3 +29,13 @@
   - **Covers:** AC-1, AC-2, AC-3, AC-4, AC-5
   - **Files:** `specs/010-seamless-ram-check-and-resume/spec.md`, `specs/010-seamless-ram-check-and-resume/tasks.md`
   - **Verify:** `go test -v -count=1 ./...`, `--prepare-pro`, `sdd_helper.py audit`, `git push`
+
+- [x] **T7:** Isolate manual UI `ExecuteSwitchWithGate` (`Site 17`: `ManualSwitchGateHook/Cave/Rdata` -> `AGYManSw`) from AutoSwitch `CallerBoundary` lock
+  - **Covers:** AC-6
+  - **Files:** `booster/internal/guiwatch/patcher.go`, `booster/internal/guiwatch/patcher_cont_test.go`, `booster/internal/guiwatch/guiwatch_test.go`
+  - **Verify:** `cd booster && go test -v -count=1 ./internal/guiwatch` && `--prepare-pro` (`patched=24`)
+
+- [x] **T8:** Expand `LoadTrajectoryRPC` / `SendUserCascadeMessageRPC` timeout to `15s` for large trajectory hydration
+  - **Covers:** AC-2, AC-6
+  - **Files:** `booster/internal/guiwatch/continuity.go`, `booster/internal/idlegate/ls_rpc.go`, `booster/internal/idlegate/ls_rpc_test.go`
+  - **Verify:** `cd booster && go test -v -count=1 ./...`

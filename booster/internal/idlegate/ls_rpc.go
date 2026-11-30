@@ -29,6 +29,10 @@ var sharedRPCHTTPClient = &http.Client{
 	Timeout: 1500 * time.Millisecond,
 }
 
+var sharedLongRPCHTTPClient = &http.Client{
+	Timeout: 15 * time.Second,
+}
+
 // LanguageServerHub describes a live Antigravity language_server Connect-RPC endpoint discovered on disk.
 type LanguageServerHub struct {
 	PID       uint32
@@ -124,6 +128,13 @@ func isActiveRunningCascadeStatus(status string) bool {
 }
 
 func postConnectRPC(ctx context.Context, baseURL string, path string, csrfToken string, reqBody any, respOut any) error {
+	return postConnectRPCWithClient(ctx, sharedRPCHTTPClient, baseURL, path, csrfToken, reqBody, respOut)
+}
+
+func postConnectRPCWithClient(ctx context.Context, client *http.Client, baseURL string, path string, csrfToken string, reqBody any, respOut any) error {
+	if client == nil {
+		client = sharedRPCHTTPClient
+	}
 	var rawBody []byte
 	if reqBody == nil {
 		rawBody = []byte("{}")
@@ -145,7 +156,7 @@ func postConnectRPC(ctx context.Context, baseURL string, path string, csrfToken 
 	req.Header.Set("X-Csrf-Token", csrfToken)
 	req.Header.Set("x-codeium-csrf-token", csrfToken)
 
-	resp, err := sharedRPCHTTPClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -229,7 +240,7 @@ func LoadTrajectoryRPC(ctx context.Context, baseURL string, csrfToken string, ca
 	payload := struct {
 		CascadeID string `json:"cascadeId"`
 	}{CascadeID: strings.TrimSpace(cascadeID)}
-	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/LoadTrajectory", csrfToken, payload, nil)
+	return postConnectRPCWithClient(ctx, sharedLongRPCHTTPClient, baseURL, "/exa.language_server_pb.LanguageServerService/LoadTrajectory", csrfToken, payload, nil)
 }
 
 // SendUserCascadeMessageRPC dispatches a continuation prompt to a conversation on a live language_server.
@@ -260,7 +271,7 @@ func SendUserCascadeMessageRPC(ctx context.Context, baseURL string, csrfToken st
 			},
 		}
 	}
-	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", csrfToken, payload, nil)
+	return postConnectRPCWithClient(ctx, sharedLongRPCHTTPClient, baseURL, "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", csrfToken, payload, nil)
 }
 
 // WaitForAccountEmailAcrossHubs polls live hub_*.json instances until one reports expectedEmail via GetUserStatus.

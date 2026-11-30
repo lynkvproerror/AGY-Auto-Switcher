@@ -206,6 +206,20 @@ func TestWaitForAccountEmailAcrossHubs_PollsUntilTargetEmailHydrated(t *testing.
 	}
 }
 
+func TestSendUserCascadeMessageRPC_ToleratesSlowHydrationBeyond1500ms(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1650 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := SendUserCascadeMessageRPC(ctx, srv.URL, "tok", "conv-slow", "Resume", ""); err != nil {
+		t.Fatalf("expected SendUserCascadeMessageRPC to succeed across >1500ms hydration delay, got %v", err)
+	}
+}
+
 func TestHybridTurnDetector_UsesRPCFirstAndFallsBackToSQLite(t *testing.T) {
 	now := time.Date(2026, 11, 29, 20, 40, 0, 0, time.UTC)
 

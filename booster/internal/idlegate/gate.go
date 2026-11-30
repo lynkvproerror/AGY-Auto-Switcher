@@ -24,18 +24,20 @@ type GateConfig struct {
 
 // GateStatus summarizes live Safe Idle-Gate Switch state for /api/status and dashboard UI.
 type GateStatus struct {
-	Enabled         bool              `json:"enabled"`
-	Busy            bool              `json:"busy"`
-	GateLocked      bool              `json:"gate_locked"`
-	Reason          string            `json:"reason"`
-	ActiveRanPIDs   []uint32          `json:"active_ran_pids"`
-	ActiveRanCount  int               `json:"active_ran_count"`
-	ActiveTurnCount int               `json:"active_turn_count"`
-	TurnSource      string            `json:"turn_source,omitempty"`
-	QuotaStalled    bool              `json:"quota_stalled,omitempty"`
-	MutexName       string            `json:"mutex_name"`
-	MutexError      string            `json:"mutex_error,omitempty"`
-	DeferredEvents  []TransitionEvent `json:"deferred_events"`
+	Enabled             bool              `json:"enabled"`
+	Busy                bool              `json:"busy"`
+	GateLocked          bool              `json:"gate_locked"`
+	Reason              string            `json:"reason"`
+	ActiveRanPIDs       []uint32          `json:"active_ran_pids"`
+	ActiveRanCount      int               `json:"active_ran_count"`
+	ActiveAgentCount    int               `json:"active_agent_count"`
+	ActiveSubagentCount int               `json:"active_subagent_count"`
+	ActiveTurnCount     int               `json:"active_turn_count"`
+	TurnSource          string            `json:"turn_source,omitempty"`
+	QuotaStalled        bool              `json:"quota_stalled,omitempty"`
+	MutexName           string            `json:"mutex_name"`
+	MutexError          string            `json:"mutex_error,omitempty"`
+	DeferredEvents      []TransitionEvent `json:"deferred_events"`
 }
 
 // Gate coordinates with AS_Auto_Switcher_Pro via Windows named mutex so active RAN/turns finish before switch.
@@ -111,18 +113,20 @@ func (g *Gate) Status() GateStatus {
 	}
 
 	return GateStatus{
-		Enabled:         g.enabled,
-		Busy:            g.lastState.Busy,
-		GateLocked:      g.locked,
-		Reason:          reason,
-		ActiveRanPIDs:   pidsCopy,
-		ActiveRanCount:  g.lastState.ActiveRanCount,
-		ActiveTurnCount: g.lastState.ActiveTurnCount,
-		TurnSource:      g.lastState.TurnSource,
-		QuotaStalled:    g.lastState.QuotaStalled,
-		MutexName:       g.cfg.MutexName,
-		MutexError:      g.mutexErr,
-		DeferredEvents:  eventsCopy,
+		Enabled:             g.enabled,
+		Busy:                g.lastState.Busy,
+		GateLocked:          g.locked,
+		Reason:              reason,
+		ActiveRanPIDs:       pidsCopy,
+		ActiveRanCount:      g.lastState.ActiveRanCount,
+		ActiveAgentCount:    g.lastState.ActiveAgentCount,
+		ActiveSubagentCount: g.lastState.ActiveSubagentCount,
+		ActiveTurnCount:     g.lastState.ActiveTurnCount,
+		TurnSource:          g.lastState.TurnSource,
+		QuotaStalled:        g.lastState.QuotaStalled,
+		MutexName:           g.cfg.MutexName,
+		MutexError:          g.mutexErr,
+		DeferredEvents:      eventsCopy,
 	}
 }
 

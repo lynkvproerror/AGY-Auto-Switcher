@@ -96,13 +96,13 @@ func NewContinuityCoordinator(cfg ContinuityConfig) *ContinuityCoordinator {
 		cfg.PollInterval = 400 * time.Millisecond
 	}
 	if cfg.SettleDelay <= 0 {
-		cfg.SettleDelay = 1800 * time.Millisecond
+		cfg.SettleDelay = 2600 * time.Millisecond
 	}
 	if cfg.SnapshotMaxAge <= 0 {
 		cfg.SnapshotMaxAge = 3 * time.Minute
 	}
 	if cfg.WakeupVerifyWindow <= 0 {
-		cfg.WakeupVerifyWindow = 3200 * time.Millisecond
+		cfg.WakeupVerifyWindow = 4500 * time.Millisecond
 	}
 	if strings.TrimSpace(cfg.ResumePrompt) == "" {
 		cfg.ResumePrompt = "Tài khoản đã được chuyển tự động thành công. Vui lòng tiếp tục công việc đang thực hiện."
@@ -502,6 +502,9 @@ func resumeAndVerifyThreadWakeup(
 					return ctx.Err()
 				case <-time.After(300 * time.Millisecond):
 				}
+				if preSendSteps > 0 && hasThreadAdvancedSinceSend(ctx, baseURL, csrfToken, th.ThreadID, preSendSteps, sendTime) {
+					return nil
+				}
 				continue
 			}
 			return err
@@ -513,25 +516,9 @@ func resumeAndVerifyThreadWakeup(
 			return nil
 		}
 		deadline := time.Now().Add(verifyWindow)
-		wokeUp := false
 		for time.Now().Before(deadline) {
-			pCtx, cancelP := context.WithTimeout(ctx, 1200*time.Millisecond)
-			curTrajs, tErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(pCtx, baseURL, csrfToken)
-			cancelP()
-			if tErr == nil {
-				cur, ok := curTrajs[th.ThreadID]
-				if !ok {
-					wokeUp = true
-					break
-				}
-				if cur.StepCount > preSendSteps {
-					wokeUp = true
-					break
-				}
-				if mod, mOK := idlegate.ParseTrajectoryTimestamp(cur.LastModifiedTime); mOK && mod.After(sendTime) {
-					wokeUp = true
-					break
-				}
+			if hasThreadAdvancedSinceSend(ctx, baseURL, csrfToken, th.ThreadID, preSendSteps, sendTime) {
+				return nil
 			}
 			select {
 			case <-ctx.Done():
@@ -539,11 +526,35 @@ func resumeAndVerifyThreadWakeup(
 			case <-time.After(pollInterval):
 			}
 		}
-		if wokeUp {
-			return nil
-		}
 	}
 	return nil
+}
+
+func hasThreadAdvancedSinceSend(
+	ctx context.Context,
+	baseURL string,
+	csrfToken string,
+	threadID string,
+	preSendSteps int,
+	sendTime time.Time,
+) bool {
+	pCtx, cancelP := context.WithTimeout(ctx, 1200*time.Millisecond)
+	curTrajs, tErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(pCtx, baseURL, csrfToken)
+	cancelP()
+	if tErr != nil {
+		return false
+	}
+	cur, ok := curTrajs[threadID]
+	if !ok {
+		return true
+	}
+	if cur.StepCount > preSendSteps {
+		return true
+	}
+	if mod, mOK := idlegate.ParseTrajectoryTimestamp(cur.LastModifiedTime); mOK && mod.After(sendTime) {
+		return true
+	}
+	return false
 }
 
 func isResumableThreadReason(reason string) bool {

@@ -120,9 +120,6 @@ func NewEngine(deps EngineDeps) *Engine {
 	if deps.QueryActiveSummary == nil {
 		deps.QueryActiveSummary = idlegate.QueryDefaultUserStatusSummary
 	}
-	if deps.MaxAutoWaitIdle <= 0 {
-		deps.MaxAutoWaitIdle = 20 * time.Second
-	}
 	return &Engine{
 		deps:      deps,
 		state:     StateIdle,
@@ -229,9 +226,56 @@ func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchRe
 	return e.executePreparedSwitchLocked(ctx, activeEmail, cred, "manual", "manual_click")
 }
 
-// TriggerAutoSwitch waits calmly up to MaxAutoWaitIdle if IDLE_GATE is protecting a running agent session,
-// and if continuous multi-agent loops never become simultaneously idle within that budget, waits for a clean
-// subprocess step-boundary, snapshots all active conversations, switches before hitting 0% quota, and wakes them up.
+// AdaptiveSwitchPlan captures concurrency-aware proactive threshold headroom and safe switch timing budgets.
+type AdaptiveSwitchPlan struct {
+	EffectiveThreshold   float64
+	MaxIdleWait          time.Duration
+	SubagentSettleBudget time.Duration
+}
+
+// ComputeAdaptiveSwitchPlan dynamically adapts the proactive quota threshold and safe boundary wait window
+// according to how many root agents and child subagents are concurrently active.
+func ComputeAdaptiveSwitchPlan(cfg Config, activeAgents int, activeSubagents int, currentFrac float64) AdaptiveSwitchPlan {
+	base := cfg.QuotaThreshold
+	if base <= 0 {
+		base = 0.20
+	}
+	extraAgents := 0
+	if activeAgents > 1 {
+		extraAgents = activeAgents - 1
+	}
+	headroom := float64(extraAgents)*0.015 + float64(activeSubagents)*0.020
+	if headroom > 0.08 {
+		headroom = 0.08
+	}
+	eff := base + headroom
+	if eff > 0.95 {
+		eff = 0.95
+	}
+
+	var maxWait time.Duration
+	switch {
+	case currentFrac > 0 && currentFrac <= 0.06:
+		maxWait = 8 * time.Second
+	case activeAgents <= 1 && activeSubagents == 0:
+		maxWait = 30 * time.Second
+	default:
+		maxWait = 18 * time.Second
+	}
+
+	subBudget := 25 * time.Second
+	if currentFrac > 0 && currentFrac <= 0.07 {
+		subBudget = 4 * time.Second
+	}
+	return AdaptiveSwitchPlan{
+		EffectiveThreshold:   eff,
+		MaxIdleWait:          maxWait,
+		SubagentSettleBudget: subBudget,
+	}
+}
+
+// TriggerAutoSwitch adapts wait budgets to live agent/subagent counts, prioritizes letting active subagents
+// and child commands reach zero before cutting language_server, switches before hitting 0% quota, and wakes root agents.
 func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchResult, error) {
 	if !e.autoMu.TryLock() {
 		return SwitchResult{}, nil
@@ -241,11 +285,20 @@ func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchRe
 	if e.deps.IdleGate != nil {
 		gst := e.deps.IdleGate.Status()
 		if gst.Enabled && (gst.Busy || gst.GateLocked) {
-			waitBudget := e.deps.MaxAutoWaitIdle
-			if sum := e.deps.QueryActiveSummary(); sum != nil && sum.HasActiveModelQuota && sum.ActiveModelFraction <= 0.06 && waitBudget > 8*time.Second {
-				waitBudget = 8 * time.Second
+			curFrac := 0.20
+			if sum := e.deps.QueryActiveSummary(); sum != nil && sum.HasActiveModelQuota {
+				curFrac = sum.ActiveModelFraction
 			}
-			e.setState(StateWaitingIdle, fmt.Sprintf("⏳ Đang chờ điểm chuyển bước an toàn để tự động chuyển (%s)...", reason), "")
+			plan := ComputeAdaptiveSwitchPlan(e.deps.Config.Get(), gst.ActiveAgentCount, gst.ActiveSubagentCount, curFrac)
+			waitBudget := plan.MaxIdleWait
+			if e.deps.MaxAutoWaitIdle > 0 {
+				waitBudget = e.deps.MaxAutoWaitIdle
+			}
+			e.setState(
+				StateWaitingIdle,
+				fmt.Sprintf("⏳ Đang canh điểm chuyển an toàn (%d Agent, %d Subagent · %s)...", gst.ActiveAgentCount, gst.ActiveSubagentCount, reason),
+				"",
+			)
 			waitCtx, cancelWait := context.WithTimeout(ctx, waitBudget)
 			_, ok := e.deps.IdleGate.WaitUntilIdle(waitCtx)
 			cancelWait()
@@ -371,24 +424,50 @@ func (e *Engine) prepareCredential(ctx context.Context, targetEmail string) (vau
 	return cred, nil
 }
 
-func (e *Engine) waitBriefSubprocessSettle(ctx context.Context) {
+// waitOptimalSwitchBoundary waits for active subagents (highest protection priority) and fast child commands
+// (git/go/pwsh) to finish cleanly before recycling language_server.
+func (e *Engine) waitOptimalSwitchBoundary(ctx context.Context, mode string) {
 	if e.deps.IdleGate == nil {
 		return
 	}
 	gst := e.deps.IdleGate.Status()
-	if gst.ActiveRanCount <= 0 || gst.QuotaStalled {
+	if gst.QuotaStalled || (gst.ActiveRanCount <= 0 && gst.ActiveSubagentCount <= 0) {
 		return
 	}
-	// Give fast child commands (git/go/pwsh) up to 3.0s to exit cleanly before recycling language_server
-	deadline := time.Now().Add(3000 * time.Millisecond)
-	for time.Now().Before(deadline) {
+
+	subBudget := 25 * time.Second
+	if mode == "manual" {
+		subBudget = 6 * time.Second
+	}
+	if e.deps.MaxAutoWaitIdle > 0 && e.deps.MaxAutoWaitIdle < time.Second {
+		subBudget = 600 * time.Millisecond
+	}
+	if sum := e.deps.QueryActiveSummary(); sum != nil && sum.HasActiveModelQuota && sum.ActiveModelFraction <= 0.06 && subBudget > 4*time.Second {
+		subBudget = 4 * time.Second
+	}
+
+	ranDeadline := time.Now().Add(3000 * time.Millisecond)
+	subDeadline := time.Now().Add(subBudget)
+	pollStep := 150 * time.Millisecond
+	if e.deps.MaxAutoWaitIdle > 0 && e.deps.MaxAutoWaitIdle < time.Second {
+		pollStep = 20 * time.Millisecond
+	}
+
+	for {
+		cur := e.deps.IdleGate.Status()
+		if cur.QuotaStalled {
+			return
+		}
+		now := time.Now()
+		needSub := cur.ActiveSubagentCount > 0 && now.Before(subDeadline)
+		needRan := cur.ActiveRanCount > 0 && now.Before(ranDeadline)
+		if !needSub && !needRan {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(150 * time.Millisecond):
-		}
-		if e.deps.IdleGate.Status().ActiveRanCount == 0 {
-			return
+		case <-time.After(pollStep):
 		}
 	}
 }
@@ -399,7 +478,7 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 	e.setState(StateSwitching, fmt.Sprintf("⚡ Đang chuyển sang %s...", targetEmail), "")
 	e.logTimeline(start, 0, "SWITCH_START", fmt.Sprintf("Bắt đầu chuyển tài khoản (%s) từ %s sang %s", mode, nonEmptyEmail(fromEmail), targetEmail))
 
-	e.waitBriefSubprocessSettle(ctx)
+	e.waitOptimalSwitchBoundary(ctx, mode)
 
 	// 1. Snapshot active / mid-turn / error-stalled agent conversations BEFORE recycling language_server!
 	snapCount := 0
@@ -614,13 +693,26 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 }
 
 // EvaluateAutoSwitchTrigger determines the effective model pool ("gemini" | "claude" | "both") and whether automatic switching should fire.
-// An overage Google One AI Credits balance of 0 does NOT trigger switching while regular subscription model quota remains above QuotaThreshold.
 func EvaluateAutoSwitchTrigger(
 	sum *idlegate.UserQuotaCreditsSummary,
 	quota AccountQuota,
 	hasQuota bool,
 	cfg Config,
 	quotaStalled bool,
+) (effectivePool string, reason string) {
+	return EvaluateAutoSwitchTriggerWithCounts(sum, quota, hasQuota, cfg, quotaStalled, 1, 0)
+}
+
+// EvaluateAutoSwitchTriggerWithCounts evaluates automatic switch triggers while scaling proactive threshold headroom
+// dynamically based on the live number of running root agents and child subagents.
+func EvaluateAutoSwitchTriggerWithCounts(
+	sum *idlegate.UserQuotaCreditsSummary,
+	quota AccountQuota,
+	hasQuota bool,
+	cfg Config,
+	quotaStalled bool,
+	activeAgents int,
+	activeSubagents int,
 ) (effectivePool string, reason string) {
 	var activePool string
 	if sum != nil {
@@ -688,14 +780,15 @@ func EvaluateAutoSwitchTrigger(
 		}
 	}
 
-	if hasFrac && frac <= cfg.QuotaThreshold {
+	plan := ComputeAdaptiveSwitchPlan(cfg, activeAgents, activeSubagents, frac)
+	if hasFrac && frac <= plan.EffectiveThreshold {
 		switch effectivePool {
 		case PoolModeClaude:
-			return effectivePool, fmt.Sprintf("quota Claude·GPT %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+			return effectivePool, fmt.Sprintf("quota Claude·GPT %.1f%% <= %.1f%%", frac*100, plan.EffectiveThreshold*100)
 		case PoolModeBoth:
-			return effectivePool, fmt.Sprintf("quota Gemini/Claude %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+			return effectivePool, fmt.Sprintf("quota Gemini/Claude %.1f%% <= %.1f%%", frac*100, plan.EffectiveThreshold*100)
 		default:
-			return effectivePool, fmt.Sprintf("quota Gemini %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+			return effectivePool, fmt.Sprintf("quota Gemini %.1f%% <= %.1f%%", frac*100, plan.EffectiveThreshold*100)
 		}
 	}
 	return effectivePool, ""
@@ -768,12 +861,17 @@ func (e *Engine) Run(ctx context.Context) {
 			}
 
 			quotaStalled := false
+			activeAgents := 1
+			activeSubs := 0
 			if e.deps.IdleGate != nil {
-				quotaStalled = e.deps.IdleGate.Status().QuotaStalled
+				gst := e.deps.IdleGate.Status()
+				quotaStalled = gst.QuotaStalled
+				activeAgents = gst.ActiveAgentCount
+				activeSubs = gst.ActiveSubagentCount
 			}
 
 			accQuota, hasQuota := e.deps.Quotas.Get(sum.Email)
-			_, reason := EvaluateAutoSwitchTrigger(sum, accQuota, hasQuota, cfg, quotaStalled)
+			_, reason := EvaluateAutoSwitchTriggerWithCounts(sum, accQuota, hasQuota, cfg, quotaStalled, activeAgents, activeSubs)
 			if reason != "" {
 				go func(r string) {
 					_, _ = e.TriggerAutoSwitch(ctx, r)

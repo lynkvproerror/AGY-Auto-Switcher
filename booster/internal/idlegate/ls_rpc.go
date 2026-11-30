@@ -222,17 +222,17 @@ func QueryCascadeTrajectoriesDetailedRPC(ctx context.Context, baseURL string, cs
 	return out, nil
 }
 
-// QueryCascadeTrajectoriesRPC queries live in-memory trajectory statuses from language_server.exe
-// and returns the active RUNNING root conversation IDs modified at or after freshSince (excluding subagents).
-func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time) ([]string, error) {
+// QueryActiveAgentCountsRPC queries live in-memory trajectory statuses from language_server.exe
+// and returns separate sorted slices of active RUNNING root conversation IDs and child subagent IDs modified >= freshSince.
+func QueryActiveAgentCountsRPC(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time) ([]string, []string, error) {
 	trajs, err := QueryCascadeTrajectoriesDetailedRPC(ctx, baseURL, csrfToken)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	var active []string
+	var roots, subs []string
 	for id, traj := range trajs {
-		if IsSubagentTrajectory(id, traj) || !isActiveRunningCascadeStatus(traj.Status) {
+		if !isActiveRunningCascadeStatus(traj.Status) {
 			continue
 		}
 		if !freshSince.IsZero() && strings.TrimSpace(traj.LastModifiedTime) != "" {
@@ -241,10 +241,22 @@ func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken 
 				continue
 			}
 		}
-		active = append(active, id)
+		if IsSubagentTrajectory(id, traj) {
+			subs = append(subs, id)
+		} else {
+			roots = append(roots, id)
+		}
 	}
-	sort.Strings(active)
-	return active, nil
+	sort.Strings(roots)
+	sort.Strings(subs)
+	return roots, subs, nil
+}
+
+// QueryCascadeTrajectoriesRPC queries live in-memory trajectory statuses from language_server.exe
+// and returns the active RUNNING root conversation IDs modified at or after freshSince (excluding subagents).
+func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time) ([]string, error) {
+	roots, _, err := QueryActiveAgentCountsRPC(ctx, baseURL, csrfToken, freshSince)
+	return roots, err
 }
 
 // UserQuotaCreditsSummary captures live Google One AI credits, active IDE model, and pool-separated remaining quotas from GetUserStatus.

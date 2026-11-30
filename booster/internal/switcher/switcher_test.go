@@ -861,3 +861,100 @@ func TestAutoSwitch_BoundedWaitSwitchesAtStepBoundaryDuringContinuousMultiAgentR
 		t.Fatalf("expected switch to fresh@example.com with snapshot & resume during continuous multi-agent run, got res=%+v snapped=%v resumed=%q", res, snapped, resumed)
 	}
 }
+
+func TestAdaptiveMultiAgentSwitch_HeadroomAndSubagentCompletionPriority(t *testing.T) {
+	cfg := switcher.DefaultConfig() // QuotaThreshold = 0.20
+
+	// 1. Single agent (1 root, 0 subagents): threshold stays 20%, generous 30s idle wait
+	plan1 := switcher.ComputeAdaptiveSwitchPlan(cfg, 1, 0, 0.19)
+	if plan1.EffectiveThreshold < 0.199 || plan1.EffectiveThreshold > 0.201 || plan1.MaxIdleWait < 25*time.Second {
+		t.Fatalf("expected single-agent threshold=0.20 and wait>=25s, got %+v", plan1)
+	}
+
+	// 2. Heavy parallel workload (3 root agents + 2 subagents): proactive threshold increases above 25% so switch begins early!
+	planHeavy := switcher.ComputeAdaptiveSwitchPlan(cfg, 3, 2, 0.24)
+	if planHeavy.EffectiveThreshold < 0.26 {
+		t.Fatalf("expected heavy concurrency (3 agents + 2 subagents) to raise proactive threshold >= 26%%, got %+v", planHeavy)
+	}
+	_, reasonHeavy := switcher.EvaluateAutoSwitchTriggerWithCounts(&idlegate.UserQuotaCreditsSummary{
+		Email:               "cur@example.com",
+		ActiveModelPool:     "gemini",
+		ActiveModelFraction: 0.24,
+		HasActiveModelQuota: true,
+		GeminiMinFraction:   0.24,
+		HasGeminiQuota:      true,
+	}, switcher.AccountQuota{}, false, cfg, false, 3, 2)
+	if reasonHeavy == "" {
+		t.Fatal("expected 24% quota under 3 agents + 2 subagents to trigger proactive adaptive switch")
+	}
+
+	// 3. Subagent completion priority: while root agent loops continuously, switcher waits for ActiveSubagentCount -> 0 before cutting LS!
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"cur@example.com", "fresh@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "ya29." + em, RefreshToken: "1//rt_" + em, ExpiresIn: 3600, Expiry: time.Now().Add(time.Hour), Tier: "PRO",
+		})
+	}
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "")
+	qs.Set(switcher.AccountQuota{Email: "fresh@example.com", Tier: "PRO", WeeklyFraction: 1.0, FiveHourFraction: 1.0})
+
+	var mu sync.Mutex
+	subagentsRunning := 2
+	subagentsAtRecycle := -1
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return 2, subagentsRunning, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASSubagentPriorityTest_%d`, time.Now().UnixNano()),
+		PollInterval:    15 * time.Millisecond,
+		ReleaseDebounce: 40 * time.Millisecond,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gate.Run(ctx)
+	time.Sleep(25 * time.Millisecond)
+
+	// Subagents finish after 90ms while 2 root agents keep running continuously!
+	go func() {
+		time.Sleep(90 * time.Millisecond)
+		mu.Lock()
+		subagentsRunning = 0
+		mu.Unlock()
+	}()
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:           qs,
+		IdleGate:         gate,
+		MaxAutoWaitIdle:  40 * time.Millisecond,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		RecycleLS: func(_ context.Context, target string) (string, error) {
+			mu.Lock()
+			subagentsAtRecycle = subagentsRunning
+			mu.Unlock()
+			return target, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "cur@example.com", MinModelFraction: 0.16, HasModelQuota: true, ActiveModelFraction: 0.16, HasActiveModelQuota: true}
+		},
+	})
+
+	res, err := eng.TriggerAutoSwitch(ctx, "adaptive multi-agent")
+	if err != nil || res.ToEmail != "fresh@example.com" {
+		t.Fatalf("expected adaptive switch to fresh@example.com, got res=%+v err=%v", res, err)
+	}
+	if subagentsAtRecycle != 0 {
+		t.Fatalf("expected switcher to wait until ActiveSubagentCount==0 before recycling LS, got subagents=%d", subagentsAtRecycle)
+	}
+}

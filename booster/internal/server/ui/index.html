@@ -296,8 +296,12 @@
 
         idleGateEnabled = !!g.enabled;
         document.getElementById('btnToggleIdleGate').textContent = idleGateEnabled ? '⏸️ Tạm tắt Idle-Gate' : '🛡️ Bật Idle-Gate';
-        const gatePrefix = !idleGateEnabled ? '⚪ Idle-Gate đã tắt' : (g.gate_locked ? '🔒 Idle-Gate đang bảo vệ' : '🟢 Idle-Gate rảnh');
-        document.getElementById('idleGateReasonText').textContent = g.reason ? (gatePrefix + ' · ' + g.reason) : gatePrefix;
+        const agCnt = g.active_agent_count || 0;
+        const subCnt = g.active_subagent_count || 0;
+        const ranCnt = g.active_ran_count || 0;
+        const loadTag = ' (' + agCnt + ' Agent · ' + subCnt + ' Subagent' + (ranCnt > 0 ? ' · ' + ranCnt + ' lệnh con' : '') + ')';
+        const gatePrefix = !idleGateEnabled ? '⚪ Idle-Gate đã tắt' : (g.gate_locked ? '🔒 Idle-Gate đang bảo vệ' + loadTag : '🟢 Idle-Gate rảnh' + loadTag);
+        document.getElementById('idleGateReasonText').textContent = g.reason ? (gatePrefix + ' — ' + g.reason) : gatePrefix;
 
         const activeEmail = sw.active_email || cr.email || '(Chưa phát hiện phiên Antigravity)';
         document.getElementById('activeEmailLabel').textContent = activeEmail;

@@ -502,6 +502,90 @@ func TestSmartSwitchContinuity_ZombieRunningSubagentPerThreadModelAndWakeupRetry
 	}
 }
 
+func TestVerifyAndResumePostSwitch_NoDuplicateWhenFirstSendErrorsAfterAdvancingStep(t *testing.T) {
+	daemonDir := t.TempDir()
+	brainDir := t.TempDir()
+	historyDir := t.TempDir()
+
+	var mu sync.Mutex
+	stepCount := 40
+	sendAttempts := 0
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "next@example.com",
+				"cascadeModelConfigData": map[string]any{
+					"clientModelSorts": []map[string]any{},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sc := stepCount
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"conv-race": map[string]any{
+					"status":           "CASCADE_RUN_STATUS_RUNNING",
+					"stepCount":        sc,
+					"lastModifiedTime": "2026-11-30T05:50:00Z",
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sendAttempts++
+		attempt := sendAttempts
+		// Simulate race with native [Notice] background-task wakeup: step advances on LS,
+		// while the first HTTP RPC returns a transient 500 lock conflict.
+		stepCount = 42
+		mu.Unlock()
+		if attempt == 1 {
+			http.Error(w, `{"code":"internal","message":"trajectory lock race"}`, http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":999,"httpPort":%s,"csrfToken":"csrf-999"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:          daemonDir,
+		BrainDir:           brainDir,
+		IsProcessAlive:     func(pid uint32) bool { return pid == 999 },
+		HistoryDirs:        []string{historyDir},
+		VerifyTimeout:      2 * time.Second,
+		PollInterval:       15 * time.Millisecond,
+		SettleDelay:        15 * time.Millisecond,
+		WakeupVerifyWindow: 100 * time.Millisecond,
+	})
+
+	captured := []guiwatch.ActiveThreadRecord{{
+		ThreadID:     "conv-race",
+		Reason:       "running",
+		PreStepCount: 40,
+		CapturedAt:   time.Now().Add(-3 * time.Second),
+	}}
+	coord.HandleSwitchTransitionWithThreads(context.Background(), "next@example.com", captured)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sendAttempts != 1 {
+		t.Fatalf("expected exactly 1 SendUserCascadeMessage when stepCount already advanced despite transient 500, got %d", sendAttempts)
+	}
+}
+
 func TestLiveHostCompatibility_CapturePreSwitchSnapshotReadOnly(t *testing.T) {
 	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
 		HistoryDirs: []string{t.TempDir()},

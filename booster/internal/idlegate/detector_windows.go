@@ -362,30 +362,34 @@ func isProcessAliveWin32(pid uint32) bool {
 	return ok != 0 && code == stillActive
 }
 
-func defaultQueryLiveTurns(freshSince time.Time) (int, string, error) {
+func defaultQueryDetailedLiveTurns(freshSince time.Time) (int, int, string, error) {
 	hubs := ParseLiveDaemonHubs(defaultDaemonDir(), isProcessAliveWin32)
 	if len(hubs) > 0 {
-		seenActive := map[string]bool{}
+		seenRoots := map[string]bool{}
+		seenSubs := map[string]bool{}
 		anySucceeded := false
 		for _, hub := range hubs {
 			ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-			ids, err := QueryCascadeTrajectoriesRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken, freshSince)
+			roots, subs, err := QueryActiveAgentCountsRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken, freshSince)
 			cancel()
 			if err != nil {
 				continue
 			}
 			anySucceeded = true
-			for _, id := range ids {
-				seenActive[id] = true
+			for _, id := range roots {
+				seenRoots[id] = true
+			}
+			for _, id := range subs {
+				seenSubs[id] = true
 			}
 		}
 		if anySucceeded {
-			return len(seenActive), TurnSourceLanguageServerRPC, nil
+			return len(seenRoots), len(seenSubs), TurnSourceLanguageServerRPC, nil
 		}
 	}
 
 	turns, err := defaultQueryRunningTurns(freshSince)
-	return turns, TurnSourceSQLiteFallback, err
+	return turns, 0, TurnSourceSQLiteFallback, err
 }
 
 func defaultQueryRunningTurns(freshSince time.Time) (int, error) {

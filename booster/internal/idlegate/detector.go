@@ -1,6 +1,7 @@
 package idlegate
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,16 +15,18 @@ type ProcessInfo struct {
 	CommandLine string
 }
 
-// State captures a point-in-time evaluation of whether Antigravity is busy.
+// State captures a point-in-time evaluation of whether Antigravity is busy, tracking root agents and subagents separately.
 type State struct {
-	Busy            bool      `json:"busy"`
-	Reason          string    `json:"reason"`
-	ActiveRanPIDs   []uint32  `json:"active_ran_pids"`
-	ActiveRanCount  int       `json:"active_ran_count"`
-	ActiveTurnCount int       `json:"active_turn_count"`
-	TurnSource      string    `json:"turn_source,omitempty"`
-	QuotaStalled    bool      `json:"quota_stalled,omitempty"`
-	CheckedAt       time.Time `json:"checked_at"`
+	Busy                bool      `json:"busy"`
+	Reason              string    `json:"reason"`
+	ActiveRanPIDs       []uint32  `json:"active_ran_pids"`
+	ActiveRanCount      int       `json:"active_ran_count"`
+	ActiveAgentCount    int       `json:"active_agent_count"`
+	ActiveSubagentCount int       `json:"active_subagent_count"`
+	ActiveTurnCount     int       `json:"active_turn_count"`
+	TurnSource          string    `json:"turn_source,omitempty"`
+	QuotaStalled        bool      `json:"quota_stalled,omitempty"`
+	CheckedAt           time.Time `json:"checked_at"`
 }
 
 // ProcessScanner returns the active OS process list.
@@ -34,6 +37,9 @@ type TurnQuerier func(freshSince time.Time) (int, error)
 
 // HybridTurnQuerier returns active running conversation count plus telemetry source identifier.
 type HybridTurnQuerier func(freshSince time.Time) (int, string, error)
+
+// DetailedTurnQuerier returns separate root agent count and child subagent count plus telemetry source identifier.
+type DetailedTurnQuerier func(freshSince time.Time) (rootCount int, subagentCount int, source string, err error)
 
 // MidTurnChecker reports conversations currently in a brief pause between tool completion and next planner step.
 type MidTurnChecker func(now time.Time) (int, error)
@@ -47,7 +53,7 @@ type DetectorOption func(*Detector)
 // Detector checks Antigravity child processes and live conversation state for active RAN/turns.
 type Detector struct {
 	scanProcs         ProcessScanner
-	queryHybrid       HybridTurnQuerier
+	queryDetailed     DetailedTurnQuerier
 	midTurnCheck      MidTurnChecker
 	quotaStalledCheck QuotaStalledChecker
 	customTurnQuerier bool
@@ -71,9 +77,9 @@ func WithTurnQuerier(fn TurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
-			d.queryHybrid = func(cutoff time.Time) (int, string, error) {
+			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
 				n, err := fn(cutoff)
-				return n, TurnSourceSQLiteFallback, err
+				return n, 0, TurnSourceSQLiteFallback, err
 			}
 		}
 	}
@@ -84,7 +90,20 @@ func WithHybridTurnQuerier(fn HybridTurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
-			d.queryHybrid = fn
+			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
+				n, src, err := fn(cutoff)
+				return n, 0, src, err
+			}
+		}
+	}
+}
+
+// WithDetailedTurnQuerier injects a turn querier reporting separate root agent and subagent counts.
+func WithDetailedTurnQuerier(fn DetailedTurnQuerier) DetectorOption {
+	return func(d *Detector) {
+		if fn != nil {
+			d.customTurnQuerier = true
+			d.queryDetailed = fn
 		}
 	}
 }
@@ -122,7 +141,7 @@ func WithClock(fn func() time.Time) DetectorOption {
 func NewDetector(opts ...DetectorOption) *Detector {
 	d := &Detector{
 		scanProcs:         defaultScanProcesses,
-		queryHybrid:       defaultQueryLiveTurns,
+		queryDetailed:     defaultQueryDetailedLiveTurns,
 		midTurnCheck:      defaultQueryMidTurnTurns,
 		quotaStalledCheck: defaultQueryQuotaStalled,
 		clock:             time.Now,
@@ -142,7 +161,7 @@ func NewDetector(opts ...DetectorOption) *Detector {
 	return d
 }
 
-// Probe evaluates Antigravity BUSY/IDLE state across process tree and live conversation state.
+// Probe evaluates Antigravity BUSY/IDLE state across process tree and live conversation/subagent state.
 func (d *Detector) Probe() State {
 	now := d.clock()
 	state := State{
@@ -156,17 +175,22 @@ func (d *Detector) Probe() State {
 		}
 	}
 
-	if d.queryHybrid != nil {
+	if d.queryDetailed != nil {
 		cutoff := now.UTC().Add(-d.turnFreshWindow)
-		if turns, src, err := d.queryHybrid(cutoff); err == nil {
+		if roots, subs, src, err := d.queryDetailed(cutoff); err == nil {
 			state.TurnSource = src
-			if turns > 0 {
-				state.ActiveTurnCount = turns
+			if roots > 0 {
+				state.ActiveAgentCount = roots
 			}
+			if subs > 0 {
+				state.ActiveSubagentCount = subs
+			}
+			state.ActiveTurnCount = state.ActiveAgentCount + state.ActiveSubagentCount
 		}
 	}
 	if state.ActiveTurnCount == 0 && d.midTurnCheck != nil {
 		if mid, err := d.midTurnCheck(now); err == nil && mid > 0 {
+			state.ActiveAgentCount = mid
 			state.ActiveTurnCount = mid
 			if state.TurnSource == "" || state.TurnSource == TurnSourceLanguageServerRPC || state.TurnSource == TurnSourceSQLiteFallback {
 				state.TurnSource = TurnSourceTranscriptMidTurn
@@ -180,18 +204,24 @@ func (d *Detector) Probe() State {
 	}
 
 	switch {
+	case state.ActiveRanCount > 0 && state.ActiveSubagentCount > 0:
+		state.Busy = true
+		state.Reason = fmt.Sprintf("Đang chạy %d Agent, %d Subagent và %d lệnh con", state.ActiveAgentCount, state.ActiveSubagentCount, state.ActiveRanCount)
 	case state.ActiveRanCount > 0 && state.ActiveTurnCount > 0:
 		state.Busy = true
-		state.Reason = "Đang chạy lệnh RAN và lượt xử lý Agent"
+		state.Reason = fmt.Sprintf("Đang chạy %d Agent và %d lệnh RAN", state.ActiveAgentCount, state.ActiveRanCount)
 	case state.ActiveRanCount > 0:
 		state.Busy = true
 		state.Reason = "Đang chạy lệnh RAN trong Antigravity"
+	case state.ActiveSubagentCount > 0:
+		state.Busy = true
+		state.Reason = fmt.Sprintf("Đang chạy %d Agent và %d Subagent", state.ActiveAgentCount, state.ActiveSubagentCount)
 	case state.ActiveTurnCount > 0 && state.TurnSource == TurnSourceTranscriptMidTurn:
 		state.Busy = true
 		state.Reason = "Phiên Antigravity đang chuyển tiếp giữa các bước"
 	case state.ActiveTurnCount > 0:
 		state.Busy = true
-		state.Reason = "Phiên Antigravity đang xử lý (RUNNING)"
+		state.Reason = fmt.Sprintf("Đang chạy %d phiên Agent (RUNNING)", state.ActiveAgentCount)
 	default:
 		state.Busy = false
 		state.Reason = "IDLE (sẵn sàng chuyển an toàn)"

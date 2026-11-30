@@ -447,3 +447,57 @@ func TestHybridTurnDetector_UsesRPCFirstAndFallsBackToSQLite(t *testing.T) {
 		t.Fatalf("expected SQLite fallback state, got %+v", stFB)
 	}
 }
+
+func TestQueryActiveAgentCountsRPC_ProtectsRunningSubagentsWhenParentIdle(t *testing.T) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"parent-idle": map[string]any{
+					"status":             "CASCADE_RUN_STATUS_IDLE",
+					"lastModifiedTime":   nowStr,
+					"trajectoryMetadata": map[string]any{"rootConversationId": "parent-idle"},
+				},
+				"parent-running": map[string]any{
+					"status":             "CASCADE_RUN_STATUS_RUNNING",
+					"lastModifiedTime":   nowStr,
+					"trajectoryMetadata": map[string]any{"rootConversationId": "parent-running"},
+				},
+				"subagent-1": map[string]any{
+					"status":             "CASCADE_RUN_STATUS_RUNNING",
+					"lastModifiedTime":   nowStr,
+					"trajectoryMetadata": map[string]any{"rootConversationId": "parent-idle"},
+				},
+				"subagent-2": map[string]any{
+					"status":             "CASCADE_RUN_STATUS_RUNNING",
+					"lastModifiedTime":   nowStr,
+					"trajectoryMetadata": map[string]any{"rootConversationId": "parent-idle"},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	roots, subs, err := QueryActiveAgentCountsRPC(context.Background(), srv.URL, "csrf", time.Now().Add(-5*time.Minute))
+	if err != nil {
+		t.Fatalf("QueryActiveAgentCountsRPC failed: %v", err)
+	}
+	if len(roots) != 1 || roots[0] != "parent-running" {
+		t.Fatalf("expected 1 running root agent [parent-running], got %v", roots)
+	}
+	if len(subs) != 2 {
+		t.Fatalf("expected 2 running subagents, got %v", subs)
+	}
+
+	// Verify Detector keeps Busy=true even when 0 root agents are running if 2 subagents are running!
+	det := NewDetector(
+		WithProcessScanner(func() ([]ProcessInfo, error) { return nil, nil }),
+		WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			return 0, 2, TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	st := det.Probe()
+	if !st.Busy || st.ActiveAgentCount != 0 || st.ActiveSubagentCount != 2 || st.ActiveTurnCount != 2 {
+		t.Fatalf("expected Detector Busy=true with 0 root + 2 subagents, got %+v", st)
+	}
+}

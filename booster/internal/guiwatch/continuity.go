@@ -34,22 +34,29 @@ type ContinuityStatus struct {
 
 // ContinuityConfig configures pre-switch thread snapshotting, RAM identity polling, and conditional continuation dispatch.
 type ContinuityConfig struct {
-	DaemonDir      string
-	BrainDir       string
-	IsProcessAlive func(uint32) bool
-	HistoryDirs    []string
-	VerifyTimeout  time.Duration
-	PollInterval   time.Duration
-	SettleDelay    time.Duration
-	SnapshotMaxAge time.Duration
-	ResumePrompt   string
+	DaemonDir          string
+	BrainDir           string
+	IsProcessAlive     func(uint32) bool
+	HistoryDirs        []string
+	VerifyTimeout      time.Duration
+	PollInterval       time.Duration
+	SettleDelay        time.Duration
+	SnapshotMaxAge     time.Duration
+	WakeupVerifyWindow time.Duration
+	ResumePrompt       string
 }
 
-// ActiveThreadRecord represents an active, mid-turn, or error-interrupted agent thread captured before switching.
+// ActiveThreadRecord represents an active, mid-turn, or error-interrupted root agent thread captured before switching.
 type ActiveThreadRecord struct {
-	ThreadID string `json:"thread_id"`
-	Model    string `json:"model"`
-	Reason   string `json:"reason"`
+	ThreadID     string    `json:"thread_id"`
+	Project      string    `json:"project,omitempty"`
+	IsMainPane   bool      `json:"is_main_pane,omitempty"`
+	Model        string    `json:"model,omitempty"`
+	ModelSlug    string    `json:"model_slug,omitempty"`
+	ModelLabel   string    `json:"model_label,omitempty"`
+	Reason       string    `json:"reason,omitempty"`
+	PreStepCount int       `json:"pre_step_count,omitempty"`
+	CapturedAt   time.Time `json:"captured_at,omitempty"`
 }
 
 type activeThreadsSnapshot struct {
@@ -94,6 +101,9 @@ func NewContinuityCoordinator(cfg ContinuityConfig) *ContinuityCoordinator {
 	if cfg.SnapshotMaxAge <= 0 {
 		cfg.SnapshotMaxAge = 3 * time.Minute
 	}
+	if cfg.WakeupVerifyWindow <= 0 {
+		cfg.WakeupVerifyWindow = 3200 * time.Millisecond
+	}
 	if strings.TrimSpace(cfg.ResumePrompt) == "" {
 		cfg.ResumePrompt = "Tài khoản đã được chuyển tự động thành công. Vui lòng tiếp tục công việc đang thực hiện."
 	}
@@ -125,54 +135,110 @@ func (c *ContinuityCoordinator) Status() ContinuityStatus {
 }
 
 // CapturePreSwitchSnapshot inspects live Language Server trajectories and recent conversation transcripts
-// BEFORE recycling language_server.exe, saving active/interrupted threads both in memory and to HistoryDirs.
+// BEFORE recycling language_server.exe, filtering out child subagent trajectories, preserving each conversation's
+// own model slug/enum and main-pane focus state, and saving threads both in memory and to HistoryDirs.
 func (c *ContinuityCoordinator) CapturePreSwitchSnapshot(ctx context.Context) []ActiveThreadRecord {
 	if c == nil {
 		return nil
 	}
 	now := time.Now()
 	byID := map[string]ActiveThreadRecord{}
-	var activeModelID string
+	subagentIDs := map[string]bool{}
+	viewTimeByID := map[string]time.Time{}
+	var catalog idlegate.ModelCatalog
 
 	hubs := idlegate.ParseLiveDaemonHubs(c.cfg.DaemonDir, c.cfg.IsProcessAlive)
 	for _, hub := range hubs {
 		baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
-		if activeModelID == "" {
+		if catalog.DefaultModel == "" && len(catalog.SupportedModels) == 0 {
 			mCtx, cancelM := context.WithTimeout(ctx, 1200*time.Millisecond)
-			if mID, _, err := idlegate.QuerySupportedModelIDsRPC(mCtx, baseURL, hub.CSRFToken); err == nil && mID != "" {
-				activeModelID = mID
+			if cat, err := idlegate.QueryModelCatalogRPC(mCtx, baseURL, hub.CSRFToken); err == nil {
+				catalog = cat
 			}
 			cancelM()
 		}
-		tCtx, cancelT := context.WithTimeout(ctx, 1200*time.Millisecond)
-		ids, err := idlegate.QueryCascadeTrajectoriesRPC(tCtx, baseURL, hub.CSRFToken, now.Add(-30*time.Minute))
+		tCtx, cancelT := context.WithTimeout(ctx, 1500*time.Millisecond)
+		trajs, err := idlegate.QueryCascadeTrajectoriesDetailedRPC(tCtx, baseURL, hub.CSRFToken)
 		cancelT()
-		if err == nil {
-			for _, id := range ids {
-				byID[id] = ActiveThreadRecord{
-					ThreadID: id,
-					Model:    activeModelID,
-					Reason:   "running",
+		if err != nil {
+			continue
+		}
+		cutoff := now.Add(-30 * time.Minute)
+		for id, traj := range trajs {
+			if idlegate.IsSubagentTrajectory(id, traj) {
+				subagentIDs[id] = true
+				continue
+			}
+			if vt, ok := idlegate.ParseTrajectoryTimestamp(traj.LastUserViewTime); ok {
+				viewTimeByID[id] = vt
+			}
+			if !idlegate.IsActiveRunningCascadeStatus(traj.Status) {
+				continue
+			}
+			if strings.TrimSpace(traj.LastModifiedTime) != "" {
+				if ts, ok := idlegate.ParseTrajectoryTimestamp(traj.LastModifiedTime); ok && ts.Before(cutoff) {
+					continue
 				}
+			}
+			slug := idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, id)
+			modelEnum := resolveSnapshotModel(slug, catalog)
+			byID[id] = ActiveThreadRecord{
+				ThreadID:     id,
+				Project:      traj.ProjectID,
+				Model:        modelEnum,
+				ModelSlug:    slug,
+				ModelLabel:   catalog.ModelToLabel[modelEnum],
+				Reason:       "running",
+				PreStepCount: traj.StepCount,
+				CapturedAt:   now.UTC(),
 			}
 		}
 	}
 
 	for id, reason := range idlegate.ScanInterruptedBrainConversations(c.cfg.BrainDir, now, 15*time.Minute) {
+		if subagentIDs[id] {
+			continue
+		}
 		if _, exists := byID[id]; !exists {
+			slug := idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, id)
+			modelEnum := resolveSnapshotModel(slug, catalog)
 			byID[id] = ActiveThreadRecord{
-				ThreadID: id,
-				Model:    activeModelID,
-				Reason:   reason,
+				ThreadID:   id,
+				Model:      modelEnum,
+				ModelSlug:  slug,
+				ModelLabel: catalog.ModelToLabel[modelEnum],
+				Reason:     reason,
+				CapturedAt: now.UTC(),
 			}
 		}
 	}
 
+	// Mark the single most recently viewed root conversation as IsMainPane so background panes never steal UI focus
+	var mainID string
+	var newestView time.Time
+	for id := range byID {
+		if vt, ok := viewTimeByID[id]; ok && (mainID == "" || vt.After(newestView)) {
+			mainID = id
+			newestView = vt
+		}
+	}
+
 	var out []ActiveThreadRecord
-	for _, rec := range byID {
+	for id, rec := range byID {
+		if mainID != "" && id == mainID {
+			rec.IsMainPane = true
+		}
 		out = append(out, rec)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ThreadID < out[j].ThreadID })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsMainPane != out[j].IsMainPane {
+			return out[i].IsMainPane
+		}
+		return out[i].ThreadID < out[j].ThreadID
+	})
+	if len(out) == 1 && mainID == "" {
+		out[0].IsMainPane = true
+	}
 
 	c.mu.Lock()
 	c.pendingThreads = append([]ActiveThreadRecord(nil), out...)
@@ -291,7 +357,7 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
 	rpcCtx, cancelRPC := context.WithTimeout(ctx, 5*time.Second)
 	trajs, trajErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(rpcCtx, baseURL, hub.CSRFToken)
-	newActiveModel, supportedModels, _ := idlegate.QuerySupportedModelIDsRPC(rpcCtx, baseURL, hub.CSRFToken)
+	catalog, _ := idlegate.QueryModelCatalogRPC(rpcCtx, baseURL, hub.CSRFToken)
 	cancelRPC()
 	if trajErr != nil {
 		trajs = map[string]idlegate.TrajectoryInfo{}
@@ -299,23 +365,44 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 
 	resumedCount := 0
 	skippedCount := 0
+	var mainPaneThreadID string
 	for _, th := range threads {
 		if !isResumableThreadReason(th.Reason) {
 			continue
 		}
-		if info, ok := trajs[th.ThreadID]; ok && idlegate.IsActiveRunningCascadeStatus(info.Status) {
-			skippedCount++
-			c.recordEvent("AUTO_RESUME_SKIPPED_ALREADY_RUNNING", targetEmail, fmt.Sprintf("Thread %s đang tự chạy (%s) — giữ nguyên", th.ThreadID, info.Status))
+		info, hasInfo := trajs[th.ThreadID]
+		if hasInfo && idlegate.IsSubagentTrajectory(th.ThreadID, info) {
 			continue
 		}
-		resolvedModel := resolveCompatibleModel(th.Model, newActiveModel, supportedModels)
-		th.Model = resolvedModel
-		if err := resumeSingleThreadWithRetry(ctx, baseURL, hub.CSRFToken, th, c.cfg.ResumePrompt); err != nil {
+		if th.IsMainPane && mainPaneThreadID == "" {
+			mainPaneThreadID = th.ThreadID
+		}
+		if hasInfo && isGenuinelyRunningPostSwitch(th, info, now) {
+			skippedCount++
+			c.recordEvent("AUTO_RESUME_SKIPPED_ALREADY_RUNNING", targetEmail, fmt.Sprintf("Thread %s đang tự chạy trên LS mới (%s, step=%d) — giữ nguyên", th.ThreadID, info.Status, info.StepCount))
+			continue
+		}
+		if strings.TrimSpace(th.ModelSlug) == "" {
+			th.ModelSlug = idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, th.ThreadID)
+		}
+		th.Model = resolveThreadModelOnNewAccount(th, catalog)
+		preSteps := th.PreStepCount
+		if hasInfo && info.StepCount > preSteps {
+			preSteps = info.StepCount
+		}
+		if err := resumeAndVerifyThreadWakeup(ctx, baseURL, hub.CSRFToken, th, preSteps, c.cfg.ResumePrompt, c.cfg.WakeupVerifyWindow, c.cfg.PollInterval); err != nil {
 			c.recordEvent("AUTO_RESUME_FAILED", targetEmail, fmt.Sprintf("Thread %s lỗi gửi tiếp tục: %v", th.ThreadID, err))
 			continue
 		}
 		resumedCount++
-		c.recordEvent("AUTO_RESUME_SENT", targetEmail, fmt.Sprintf("Đã gửi lệnh tiếp tục cho thread %s (model=%s)", th.ThreadID, th.Model))
+		c.recordEvent("AUTO_RESUME_SENT", targetEmail, fmt.Sprintf("Đã đánh thức & xác thực thread %s (model=%s)", th.ThreadID, th.Model))
+	}
+
+	// Re-assert UI focus on the primary viewed root conversation when multiple panes were resumed
+	if mainPaneThreadID != "" && resumedCount > 1 {
+		fCtx, cancelF := context.WithTimeout(ctx, 2*time.Second)
+		_ = idlegate.SmartFocusConversationRPC(fCtx, baseURL, hub.CSRFToken, mainPaneThreadID)
+		cancelF()
 	}
 
 	c.recordOutcome(
@@ -326,15 +413,47 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 	)
 }
 
-func resolveCompatibleModel(requested string, newActive string, supported map[string]bool) string {
-	req := strings.TrimSpace(requested)
-	if req != "" && (len(supported) == 0 || supported[req]) {
+func resolveSnapshotModel(slug string, cat idlegate.ModelCatalog) string {
+	s := strings.ToLower(strings.TrimSpace(slug))
+	if s != "" && cat.SlugToModel[s] != "" {
+		return cat.SlugToModel[s]
+	}
+	return cat.DefaultModel
+}
+
+func resolveThreadModelOnNewAccount(th ActiveThreadRecord, cat idlegate.ModelCatalog) string {
+	if s := strings.ToLower(strings.TrimSpace(th.ModelSlug)); s != "" {
+		if mapped := strings.TrimSpace(cat.SlugToModel[s]); mapped != "" {
+			return mapped
+		}
+	}
+	req := strings.TrimSpace(th.Model)
+	if req != "" && (len(cat.SupportedModels) == 0 || cat.SupportedModels[req]) {
 		return req
 	}
-	if act := strings.TrimSpace(newActive); act != "" {
+	if act := strings.TrimSpace(cat.DefaultModel); act != "" {
 		return act
 	}
 	return req
+}
+
+// isGenuinelyRunningPostSwitch distinguishes a real live execution on the restarted Language Server from a stale
+// zombie "CASCADE_RUN_STATUS_RUNNING" left behind in SQLite when the previous Language Server was terminated mid-turn.
+func isGenuinelyRunningPostSwitch(th ActiveThreadRecord, info idlegate.TrajectoryInfo, switchStartedAt time.Time) bool {
+	if !idlegate.IsActiveRunningCascadeStatus(info.Status) {
+		return false
+	}
+	if th.PreStepCount > 0 && info.StepCount > th.PreStepCount {
+		return true
+	}
+	ref := switchStartedAt
+	if !th.CapturedAt.IsZero() && th.CapturedAt.Before(ref) {
+		ref = th.CapturedAt
+	}
+	if modTime, ok := idlegate.ParseTrajectoryTimestamp(info.LastModifiedTime); ok {
+		return modTime.After(ref)
+	}
+	return false
 }
 
 func mergeThreadLists(primary []ActiveThreadRecord, secondary []ActiveThreadRecord) []ActiveThreadRecord {
@@ -354,25 +473,75 @@ func mergeThreadLists(primary []ActiveThreadRecord, secondary []ActiveThreadReco
 	return out
 }
 
-func resumeSingleThreadWithRetry(ctx context.Context, baseURL string, csrfToken string, th ActiveThreadRecord, prompt string) error {
+func resumeAndVerifyThreadWakeup(
+	ctx context.Context,
+	baseURL string,
+	csrfToken string,
+	th ActiveThreadRecord,
+	preSendSteps int,
+	prompt string,
+	verifyWindow time.Duration,
+	pollInterval time.Duration,
+) error {
+	if pollInterval <= 0 {
+		pollInterval = 250 * time.Millisecond
+	}
 	for attempt := 0; attempt < 2; attempt++ {
+		sendTime := time.Now().UTC()
 		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		_ = idlegate.SmartFocusConversationRPC(callCtx, baseURL, csrfToken, th.ThreadID)
+		if th.IsMainPane {
+			_ = idlegate.SmartFocusConversationRPC(callCtx, baseURL, csrfToken, th.ThreadID)
+		}
 		_ = idlegate.LoadTrajectoryRPC(callCtx, baseURL, csrfToken, th.ThreadID)
 		err := idlegate.SendUserCascadeMessageRPC(callCtx, baseURL, csrfToken, th.ThreadID, prompt, th.Model)
 		cancel()
-		if err == nil {
+		if err != nil {
+			if attempt == 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(300 * time.Millisecond):
+				}
+				continue
+			}
+			return err
+		}
+
+		// When preSendSteps > 0, verify stepCount or lastModifiedTime actually advances on the restarted LS;
+		// if the first HTTP 200 was dropped while the Cascade executor was still initializing, retry once!
+		if preSendSteps <= 0 || attempt > 0 || verifyWindow <= 0 {
 			return nil
 		}
-		if attempt == 0 {
+		deadline := time.Now().Add(verifyWindow)
+		wokeUp := false
+		for time.Now().Before(deadline) {
+			pCtx, cancelP := context.WithTimeout(ctx, 1200*time.Millisecond)
+			curTrajs, tErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(pCtx, baseURL, csrfToken)
+			cancelP()
+			if tErr == nil {
+				cur, ok := curTrajs[th.ThreadID]
+				if !ok {
+					wokeUp = true
+					break
+				}
+				if cur.StepCount > preSendSteps {
+					wokeUp = true
+					break
+				}
+				if mod, mOK := idlegate.ParseTrajectoryTimestamp(cur.LastModifiedTime); mOK && mod.After(sendTime) {
+					wokeUp = true
+					break
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(pollInterval):
 			}
-			continue
 		}
-		return err
+		if wokeUp {
+			return nil
+		}
 	}
 	return nil
 }

@@ -70,6 +70,7 @@ type EngineDeps struct {
 	IdleGate              *idlegate.Gate
 	Health                *vault.HealthMonitor
 	TimelineDirs          []string
+	MaxAutoWaitIdle       time.Duration
 	Refresher             TokenRefresher
 	WriteCredentials      func(cred vault.StoredCredential) error
 	RecycleLS             func(ctx context.Context, targetEmail string) (string, error)
@@ -118,6 +119,9 @@ func NewEngine(deps EngineDeps) *Engine {
 	}
 	if deps.QueryActiveSummary == nil {
 		deps.QueryActiveSummary = idlegate.QueryDefaultUserStatusSummary
+	}
+	if deps.MaxAutoWaitIdle <= 0 {
+		deps.MaxAutoWaitIdle = 20 * time.Second
 	}
 	return &Engine{
 		deps:      deps,
@@ -225,8 +229,9 @@ func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchRe
 	return e.executePreparedSwitchLocked(ctx, activeEmail, cred, "manual", "manual_click")
 }
 
-// TriggerAutoSwitch waits calmly if IDLE_GATE is protecting a running agent session (never emitting a false failure error),
-// then selects the top healthy candidate (with failover) and executes the hot switch once safe.
+// TriggerAutoSwitch waits calmly up to MaxAutoWaitIdle if IDLE_GATE is protecting a running agent session,
+// and if continuous multi-agent loops never become simultaneously idle within that budget, waits for a clean
+// subprocess step-boundary, snapshots all active conversations, switches before hitting 0% quota, and wakes them up.
 func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchResult, error) {
 	if !e.autoMu.TryLock() {
 		return SwitchResult{}, nil
@@ -236,9 +241,15 @@ func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchRe
 	if e.deps.IdleGate != nil {
 		gst := e.deps.IdleGate.Status()
 		if gst.Enabled && (gst.Busy || gst.GateLocked) {
-			e.setState(StateWaitingIdle, fmt.Sprintf("⏳ Đang chờ phiên Antigravity hoàn tất tác vụ để tự động chuyển (%s)...", reason), "")
-			_, ok := e.deps.IdleGate.WaitUntilIdle(ctx)
-			if !ok {
+			waitBudget := e.deps.MaxAutoWaitIdle
+			if sum := e.deps.QueryActiveSummary(); sum != nil && sum.HasActiveModelQuota && sum.ActiveModelFraction <= 0.06 && waitBudget > 8*time.Second {
+				waitBudget = 8 * time.Second
+			}
+			e.setState(StateWaitingIdle, fmt.Sprintf("⏳ Đang chờ điểm chuyển bước an toàn để tự động chuyển (%s)...", reason), "")
+			waitCtx, cancelWait := context.WithTimeout(ctx, waitBudget)
+			_, ok := e.deps.IdleGate.WaitUntilIdle(waitCtx)
+			cancelWait()
+			if !ok && ctx.Err() != nil {
 				e.setState(StateIdle, "Đã hủy chờ tự động chuyển", "")
 				return SwitchResult{}, ctx.Err()
 			}
@@ -368,8 +379,8 @@ func (e *Engine) waitBriefSubprocessSettle(ctx context.Context) {
 	if gst.ActiveRanCount <= 0 || gst.QuotaStalled {
 		return
 	}
-	// Give fast child commands (git/go/pwsh) up to 1.8s to exit cleanly before recycling language_server
-	deadline := time.Now().Add(1800 * time.Millisecond)
+	// Give fast child commands (git/go/pwsh) up to 3.0s to exit cleanly before recycling language_server
+	deadline := time.Now().Add(3000 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
@@ -388,9 +399,7 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 	e.setState(StateSwitching, fmt.Sprintf("⚡ Đang chuyển sang %s...", targetEmail), "")
 	e.logTimeline(start, 0, "SWITCH_START", fmt.Sprintf("Bắt đầu chuyển tài khoản (%s) từ %s sang %s", mode, nonEmptyEmail(fromEmail), targetEmail))
 
-	if mode == "manual" {
-		e.waitBriefSubprocessSettle(ctx)
-	}
+	e.waitBriefSubprocessSettle(ctx)
 
 	// 1. Snapshot active / mid-turn / error-stalled agent conversations BEFORE recycling language_server!
 	snapCount := 0

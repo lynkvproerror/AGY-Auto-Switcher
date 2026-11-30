@@ -21,3 +21,8 @@
   - **Covers:** AC-1, AC-2, AC-3
   - **Files:** `specs/015-reliable-switch-and-agent-continuity/spec.md`, `specs/015-reliable-switch-and-agent-continuity/tasks.md`
   - **Verify:** `cd booster && go test -v -count=1 ./...`
+
+- [x] **T5:** Add bounded `MaxAutoWaitIdle` (`20s` / `8s` critical) + step-boundary settle for continuous multi-agent loops, filter subagents (`rootConversationId`), preserve per-thread `modelId -> MODEL_PLACEHOLDER_*` & `IsMainPane` focus, defeat post-kill SQLite zombie `RUNNING` false-skips, and verify post-send `stepCount` advancement
+  - **Covers:** AC-2, AC-3
+  - **Files:** `booster/internal/idlegate/ls_rpc.go`, `booster/internal/guiwatch/continuity.go`, `booster/internal/guiwatch/continuity_test.go`, `booster/internal/switcher/engine.go`, `booster/internal/switcher/switcher_test.go`
+  - **Verify:** `cd booster && go test -v -count=1 ./...`

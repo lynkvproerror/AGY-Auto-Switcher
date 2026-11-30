@@ -102,17 +102,41 @@ func ParseLiveDaemonHubs(daemonDir string, isAlive func(uint32) bool) []Language
 
 type cascadeTrajectorySummary struct {
 	Status           string `json:"status"`
+	StepCount        int    `json:"stepCount"`
 	LastModifiedTime string `json:"lastModifiedTime"`
+	Annotations      struct {
+		LastUserViewTime string `json:"lastUserViewTime"`
+	} `json:"annotations"`
+	TrajectoryMetadata struct {
+		RootConversationID string `json:"rootConversationId"`
+		ProjectID          string `json:"projectId"`
+	} `json:"trajectoryMetadata"`
 }
 
 type getAllTrajectoriesResponse struct {
 	TrajectorySummaries map[string]cascadeTrajectorySummary `json:"trajectorySummaries"`
 }
 
-// TrajectoryInfo exposes per-conversation runtime status from GetAllCascadeTrajectories.
+// TrajectoryInfo exposes per-conversation runtime status, step count, focus recency, and root/subagent lineage from GetAllCascadeTrajectories.
 type TrajectoryInfo struct {
-	Status           string `json:"status"`
-	LastModifiedTime string `json:"lastModifiedTime"`
+	Status             string `json:"status"`
+	StepCount          int    `json:"stepCount"`
+	LastModifiedTime   string `json:"lastModifiedTime"`
+	LastUserViewTime   string `json:"lastUserViewTime,omitempty"`
+	RootConversationID string `json:"rootConversationId,omitempty"`
+	ProjectID          string `json:"projectId,omitempty"`
+}
+
+// IsSubagentTrajectory returns true when traj belongs to a child subagent spawned by another root conversation.
+func IsSubagentTrajectory(id string, traj TrajectoryInfo) bool {
+	root := strings.TrimSpace(traj.RootConversationID)
+	cur := strings.TrimSpace(id)
+	return root != "" && cur != "" && !strings.EqualFold(root, cur)
+}
+
+// ParseTrajectoryTimestamp parses RFC3339Nano / SQLite timestamps from trajectory metadata.
+func ParseTrajectoryTimestamp(raw string) (time.Time, bool) {
+	return parseSQLiteTime(raw)
 }
 
 func isActiveRunningCascadeStatus(status string) bool {
@@ -187,15 +211,19 @@ func QueryCascadeTrajectoriesDetailedRPC(ctx context.Context, baseURL string, cs
 	out := make(map[string]TrajectoryInfo, len(parsed.TrajectorySummaries))
 	for id, traj := range parsed.TrajectorySummaries {
 		out[id] = TrajectoryInfo{
-			Status:           traj.Status,
-			LastModifiedTime: traj.LastModifiedTime,
+			Status:             traj.Status,
+			StepCount:          traj.StepCount,
+			LastModifiedTime:   traj.LastModifiedTime,
+			LastUserViewTime:   traj.Annotations.LastUserViewTime,
+			RootConversationID: traj.TrajectoryMetadata.RootConversationID,
+			ProjectID:          traj.TrajectoryMetadata.ProjectID,
 		}
 	}
 	return out, nil
 }
 
 // QueryCascadeTrajectoriesRPC queries live in-memory trajectory statuses from language_server.exe
-// and returns the active RUNNING conversation IDs modified at or after freshSince.
+// and returns the active RUNNING root conversation IDs modified at or after freshSince (excluding subagents).
 func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time) ([]string, error) {
 	trajs, err := QueryCascadeTrajectoriesDetailedRPC(ctx, baseURL, csrfToken)
 	if err != nil {
@@ -204,7 +232,7 @@ func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken 
 
 	var active []string
 	for id, traj := range trajs {
-		if !isActiveRunningCascadeStatus(traj.Status) {
+		if IsSubagentTrajectory(id, traj) || !isActiveRunningCascadeStatus(traj.Status) {
 			continue
 		}
 		if !freshSince.IsZero() && strings.TrimSpace(traj.LastModifiedTime) != "" {
@@ -459,8 +487,16 @@ func SmartFocusConversationRPC(ctx context.Context, baseURL string, csrfToken st
 	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/SmartFocusConversation", csrfToken, payload, nil)
 }
 
-// QuerySupportedModelIDsRPC fetches the active override model ID and the set of supported model IDs on a live language_server.
-func QuerySupportedModelIDsRPC(ctx context.Context, baseURL string, csrfToken string) (string, map[string]bool, error) {
+// ModelCatalog maps model slugs ("gemini-4-carbon-high") to language_server enum tokens ("MODEL_PLACEHOLDER_M427") and labels.
+type ModelCatalog struct {
+	DefaultModel    string
+	SupportedModels map[string]bool
+	SlugToModel     map[string]string
+	ModelToLabel    map[string]string
+}
+
+// QueryModelCatalogRPC fetches the active default model enum, supported model enums, and slug<->enum mappings from GetUserStatus.
+func QueryModelCatalogRPC(ctx context.Context, baseURL string, csrfToken string) (ModelCatalog, error) {
 	var parsed struct {
 		UserStatus struct {
 			CascadeModelConfigData struct {
@@ -470,6 +506,8 @@ func QuerySupportedModelIDsRPC(ctx context.Context, baseURL string, csrfToken st
 					} `json:"modelOrAlias"`
 				} `json:"defaultOverrideModelConfig"`
 				ClientModelConfigs []struct {
+					Label        string `json:"label"`
+					ModelID      string `json:"modelId"`
 					ModelOrAlias struct {
 						Model string `json:"model"`
 					} `json:"modelOrAlias"`
@@ -478,16 +516,80 @@ func QuerySupportedModelIDsRPC(ctx context.Context, baseURL string, csrfToken st
 		} `json:"userStatus"`
 	}
 	if err := postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/GetUserStatus", csrfToken, struct{}{}, &parsed); err != nil {
-		return "", nil, err
+		return ModelCatalog{}, err
 	}
-	activeID := strings.TrimSpace(parsed.UserStatus.CascadeModelConfigData.DefaultOverrideModelConfig.ModelOrAlias.Model)
-	supported := make(map[string]bool, len(parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs))
+	cat := ModelCatalog{
+		DefaultModel:    strings.TrimSpace(parsed.UserStatus.CascadeModelConfigData.DefaultOverrideModelConfig.ModelOrAlias.Model),
+		SupportedModels: make(map[string]bool),
+		SlugToModel:     make(map[string]string),
+		ModelToLabel:    make(map[string]string),
+	}
 	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
-		if m := strings.TrimSpace(cfg.ModelOrAlias.Model); m != "" {
-			supported[m] = true
+		m := strings.TrimSpace(cfg.ModelOrAlias.Model)
+		if m == "" {
+			continue
+		}
+		cat.SupportedModels[m] = true
+		if lbl := strings.TrimSpace(cfg.Label); lbl != "" {
+			cat.ModelToLabel[m] = lbl
+		}
+		if slug := strings.ToLower(strings.TrimSpace(cfg.ModelID)); slug != "" {
+			cat.SlugToModel[slug] = m
 		}
 	}
-	return activeID, supported, nil
+	return cat, nil
+}
+
+// QuerySupportedModelIDsRPC fetches the active override model ID and the set of supported model IDs on a live language_server.
+func QuerySupportedModelIDsRPC(ctx context.Context, baseURL string, csrfToken string) (string, map[string]bool, error) {
+	cat, err := QueryModelCatalogRPC(ctx, baseURL, csrfToken)
+	if err != nil {
+		return "", nil, err
+	}
+	return cat.DefaultModel, cat.SupportedModels, nil
+}
+
+// ExtractRecentTranscriptModelSlug reads the tail of a conversation's transcript.jsonl and returns its latest PLANNER_RESPONSE model slug.
+func ExtractRecentTranscriptModelSlug(brainDir string, convID string) string {
+	if strings.TrimSpace(brainDir) == "" || strings.TrimSpace(convID) == "" {
+		return ""
+	}
+	tp := filepath.Join(brainDir, strings.TrimSpace(convID), ".system_generated", "logs", "transcript.jsonl")
+	f, err := os.Open(tp)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	const tailWindow int64 = 48 * 1024
+	start := info.Size() - tailWindow
+	if start < 0 {
+		start = 0
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return ""
+	}
+	buf, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	lines := bytes.Split(bytes.TrimSpace(buf), []byte{'\n'})
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var step struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(line, &step) == nil && strings.TrimSpace(step.Model) != "" {
+			return strings.ToLower(strings.TrimSpace(step.Model))
+		}
+	}
+	return ""
 }
 
 // LoadTrajectoryRPC ensures a snapshotted cascade conversation is hydrated in the restarted language_server.

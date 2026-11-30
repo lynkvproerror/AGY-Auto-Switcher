@@ -772,3 +772,74 @@ func TestUnifiedRefresh_SyncsStoresRetries401AndUpdatesHealth(t *testing.T) {
 		t.Fatalf("expected disabled revoked_off health to also be marked revoked, got %+v", hSnap["revoked_off@example.com"])
 	}
 }
+
+func TestAutoSwitch_BoundedWaitSwitchesAtStepBoundaryDuringContinuousMultiAgentRun(t *testing.T) {
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	vStore := vault.NewMultiStore([]string{storeDir})
+	for _, em := range []string{"cur@example.com", "fresh@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29." + em,
+			RefreshToken: "1//rt_" + em,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         "PRO",
+		})
+	}
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "")
+	qs.Set(switcher.AccountQuota{Email: "fresh@example.com", Tier: "PRO", WeeklyFraction: 1.0, FiveHourFraction: 1.0})
+
+	// Continuous autonomous background agent keeps turns > 0 indefinitely (never reaches full 6s IDLE!)
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithTurnQuerier(func(time.Time) (int, error) { return 2, nil }),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASBoundedAutoTest_%d`, time.Now().UnixNano()),
+		PollInterval:    15 * time.Millisecond,
+		ReleaseDebounce: 50 * time.Millisecond,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gate.Run(ctx)
+	time.Sleep(30 * time.Millisecond)
+
+	snapped := false
+	resumed := ""
+	active := "cur@example.com"
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:           qs,
+		IdleGate:         gate,
+		MaxAutoWaitIdle:  90 * time.Millisecond,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		RecycleLS: func(_ context.Context, target string) (string, error) {
+			active = target
+			return target, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: active, MinModelFraction: 0.14, HasModelQuota: true}
+		},
+		CapturePreSwitch: func(context.Context) int {
+			snapped = true
+			return 2
+		},
+		OnSwitched: func(target string) {
+			resumed = target
+		},
+	})
+
+	res, err := eng.TriggerAutoSwitch(ctx, "quota Gemini 14.0% <= 20%")
+	if err != nil {
+		t.Fatalf("expected bounded auto-switch to proceed cleanly instead of hanging forever, got %v", err)
+	}
+	if res.ToEmail != "fresh@example.com" || !snapped || resumed != "fresh@example.com" {
+		t.Fatalf("expected switch to fresh@example.com with snapshot & resume during continuous multi-agent run, got res=%+v snapped=%v resumed=%q", res, snapped, resumed)
+	}
+}

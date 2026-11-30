@@ -297,3 +297,221 @@ func TestCapturePreSwitchSnapshot_AndResumeWithModelValidationAndRetry(t *testin
 		t.Fatalf("expected conv-run retried once after transient 500, got %d attempts", sendAttempts["conv-run"])
 	}
 }
+
+func TestSmartSwitchContinuity_ZombieRunningSubagentPerThreadModelAndWakeupRetry(t *testing.T) {
+	tmp := t.TempDir()
+	daemonDir := filepath.Join(tmp, "daemon")
+	brainDir := filepath.Join(tmp, "brain")
+	historyDir := filepath.Join(tmp, "active_threads_history")
+	_ = os.MkdirAll(daemonDir, 0o700)
+	_ = os.MkdirAll(historyDir, 0o700)
+
+	writeTranscript := func(id string, line string) {
+		p := filepath.Join(brainDir, id, ".system_generated", "logs")
+		_ = os.MkdirAll(p, 0o700)
+		_ = os.WriteFile(filepath.Join(p, "transcript.jsonl"), []byte(line+"\n"), 0o600)
+	}
+	// Two root conversations running DIFFERENT models than defaultOverride (MODEL_NEON)
+	writeTranscript("conv-main", `{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","tool_calls":[{"name":"run_command"}]}`)
+	writeTranscript("conv-bg", `{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"claude-opus-4-6","tool_calls":[{"name":"read_file"}]}`)
+	writeTranscript("subagent-child", `{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","tool_calls":[{"name":"search_web"}]}`)
+
+	var mu sync.Mutex
+	phase := "pre_switch"
+	preKillTime := time.Now().Add(-4 * time.Second).UTC().Format(time.RFC3339Nano)
+	mainStepCount := 42
+	bgStepCount := 15
+	sendCounts := map[string]int{}
+	sentModels := map[string]string{}
+	focusedIDs := []string{}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ph := phase
+		mu.Unlock()
+		email := "old@example.com"
+		if ph == "post_switch" {
+			email = "next@example.com"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": email,
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{"modelOrAlias": map[string]any{"model": "MODEL_NEON"}},
+					"clientModelConfigs": []any{
+						map[string]any{"label": "Gemini 4 Neon", "modelId": "gemini-4-neon-high", "modelOrAlias": map[string]any{"model": "MODEL_NEON"}},
+						map[string]any{"label": "Gemini 4 Carbon", "modelId": "gemini-4-carbon-high", "modelOrAlias": map[string]any{"model": "MODEL_CARBON"}},
+						map[string]any{"label": "Claude Opus 4.6", "modelId": "claude-opus-4-6", "modelOrAlias": map[string]any{"model": "MODEL_OPUS"}},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ph := phase
+		mSteps := mainStepCount
+		bSteps := bgStepCount
+		mu.Unlock()
+
+		if ph == "pre_switch" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					"conv-main": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_RUNNING",
+						"stepCount":          mSteps,
+						"lastModifiedTime":   preKillTime,
+						"annotations":        map[string]any{"lastUserViewTime": "2026-11-30T04:10:00Z"},
+						"trajectoryMetadata": map[string]any{"rootConversationId": "conv-main"},
+					},
+					"conv-bg": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_RUNNING",
+						"stepCount":          bSteps,
+						"lastModifiedTime":   preKillTime,
+						"annotations":        map[string]any{"lastUserViewTime": "2026-11-30T03:00:00Z"},
+						"trajectoryMetadata": map[string]any{"rootConversationId": "conv-bg"},
+					},
+					"subagent-child": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_RUNNING",
+						"stepCount":          7,
+						"lastModifiedTime":   preKillTime,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "conv-main"},
+					},
+				},
+			})
+			return
+		}
+
+		// Post-switch: SQLite left a ZOMBIE "CASCADE_RUN_STATUS_RUNNING" with stale preKillTime & unchanged stepCount!
+		mainLastMod := preKillTime
+		if mSteps > 42 {
+			mainLastMod = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		bgLastMod := preKillTime
+		if bSteps > 15 {
+			bgLastMod = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"conv-main": map[string]any{
+					"status":             "CASCADE_RUN_STATUS_RUNNING",
+					"stepCount":          mSteps,
+					"lastModifiedTime":   mainLastMod,
+					"annotations":        map[string]any{"lastUserViewTime": "2026-11-30T04:10:00Z"},
+					"trajectoryMetadata": map[string]any{"rootConversationId": "conv-main"},
+				},
+				"conv-bg": map[string]any{
+					"status":             "CASCADE_RUN_STATUS_RUNNING",
+					"stepCount":          bSteps,
+					"lastModifiedTime":   bgLastMod,
+					"annotations":        map[string]any{"lastUserViewTime": "2026-11-30T03:00:00Z"},
+					"trajectoryMetadata": map[string]any{"rootConversationId": "conv-bg"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SmartFocusConversation", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeID string `json:"cascadeId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		focusedIDs = append(focusedIDs, body.CascadeID)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeID     string `json:"cascadeId"`
+			CascadeConfig *struct {
+				PlannerConfig struct {
+					PlanModel string `json:"planModel"`
+				} `json:"plannerConfig"`
+			} `json:"cascadeConfig"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		sendCounts[body.CascadeID]++
+		cnt := sendCounts[body.CascadeID]
+		if body.CascadeConfig != nil {
+			sentModels[body.CascadeID] = body.CascadeConfig.PlannerConfig.PlanModel
+		}
+		// Simulate first HTTP 200 on conv-main being dropped silently while LS executor initializes;
+		// only the 2nd send advances stepCount!
+		if body.CascadeID == "conv-main" && cnt >= 2 {
+			mainStepCount = 43
+		}
+		if body.CascadeID == "conv-bg" {
+			bgStepCount = 16
+		}
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":999,"httpPort":%s,"csrfToken":"csrf-999"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:          daemonDir,
+		BrainDir:           brainDir,
+		IsProcessAlive:     func(pid uint32) bool { return pid == 999 },
+		HistoryDirs:        []string{historyDir},
+		VerifyTimeout:      2 * time.Second,
+		PollInterval:       15 * time.Millisecond,
+		SettleDelay:        15 * time.Millisecond,
+		WakeupVerifyWindow: 120 * time.Millisecond,
+	})
+
+	captured := coord.CapturePreSwitchSnapshot(context.Background())
+	// Subagent child MUST be excluded; only conv-main and conv-bg captured!
+	if len(captured) != 2 {
+		t.Fatalf("expected 2 root threads (excluding subagent-child), got %+v", captured)
+	}
+
+	mu.Lock()
+	phase = "post_switch"
+	mu.Unlock()
+
+	coord.HandleSwitchTransitionWithThreads(context.Background(), "next@example.com", captured)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sendCounts["subagent-child"] != 0 {
+		t.Fatalf("subagent-child must NEVER receive user continuation prompt, got %d", sendCounts["subagent-child"])
+	}
+	if sendCounts["conv-main"] != 2 {
+		t.Fatalf("expected conv-main woken despite zombie RUNNING and retried once when stepCount stalled, got %d sends", sendCounts["conv-main"])
+	}
+	if sendCounts["conv-bg"] != 1 {
+		t.Fatalf("expected conv-bg woken despite zombie RUNNING, got %d sends", sendCounts["conv-bg"])
+	}
+	if sentModels["conv-main"] != "MODEL_CARBON" || sentModels["conv-bg"] != "MODEL_OPUS" {
+		t.Fatalf("expected per-conversation models preserved (MODEL_CARBON & MODEL_OPUS), got %+v", sentModels)
+	}
+	for _, fID := range focusedIDs {
+		if fID != "conv-main" {
+			t.Fatalf("SmartFocusConversation must ONLY focus main pane conv-main, never background pane %q", fID)
+		}
+	}
+}
+
+func TestLiveHostCompatibility_CapturePreSwitchSnapshotReadOnly(t *testing.T) {
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		HistoryDirs: []string{t.TempDir()},
+	})
+	recs := coord.CapturePreSwitchSnapshot(context.Background())
+	for _, r := range recs {
+		t.Logf("live thread=%s mainPane=%v model=%s slug=%s label=%q reason=%s preStep=%d",
+			r.ThreadID, r.IsMainPane, r.Model, r.ModelSlug, r.ModelLabel, r.Reason, r.PreStepCount)
+		if r.ThreadID == "" {
+			t.Fatal("captured empty ThreadID from live host")
+		}
+	}
+}

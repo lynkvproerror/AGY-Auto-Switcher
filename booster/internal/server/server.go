@@ -6,21 +6,23 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
+	"as-oauth-booster/internal/switcher"
 	"as-oauth-booster/internal/vault"
 )
 
 //go:embed ui/index.html
 var embeddedUI embed.FS
 
-// BrowserOpener opens a URL in the user's default system browser.
+// BrowserOpener opens a URL in the user's browser or frameless app window.
 type BrowserOpener func(url string) error
 
-// Server exposes the local Web Dashboard and JSON API for AS OAuth Booster.
+// Server exposes the local Control Center Dashboard and JSON API for AGY Auto Switcher (Pure-Go).
 type Server struct {
 	store          *vault.MultiStore
 	flow           *oauthflow.Manager
@@ -28,11 +30,13 @@ type Server struct {
 	deleteTracker  *vault.DeleteSyncTracker
 	healthMonitor  *vault.HealthMonitor
 	continuity     *guiwatch.ContinuityCoordinator
+	switcherEngine *switcher.Engine
+	switcherConfig *switcher.ConfigStore
 	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
 	openBrowser    BrowserOpener
 }
 
-// New constructs an AS OAuth Booster HTTP server.
+// New constructs an AGY Auto Switcher HTTP server.
 func New(store *vault.MultiStore, flow *oauthflow.Manager, opener BrowserOpener) *Server {
 	return &Server{
 		store:       store,
@@ -59,6 +63,12 @@ func (s *Server) SetHealthMonitor(monitor *vault.HealthMonitor) {
 // SetContinuityCoordinator attaches post-switch RAM verification and conditional auto-resume telemetry.
 func (s *Server) SetContinuityCoordinator(coord *guiwatch.ContinuityCoordinator) {
 	s.continuity = coord
+}
+
+// SetSwitcherEngine attaches the Pure-Go account switcher engine and its dynamic ConfigStore.
+func (s *Server) SetSwitcherEngine(eng *switcher.Engine, cfg *switcher.ConfigStore) {
+	s.switcherEngine = eng
+	s.switcherConfig = cfg
 }
 
 // SetCreditsQuerier attaches the live AI credits and minimum model quota summary reader for /api/status.
@@ -124,6 +134,11 @@ func (s *Server) Handler() http.Handler {
 		if s.creditsQuerier != nil {
 			creditsStatus = s.creditsQuerier()
 		}
+		var switcherStatus *switcher.EngineStatus
+		if s.switcherEngine != nil {
+			swSt := s.switcherEngine.Status()
+			switcherStatus = &swSt
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -135,7 +150,137 @@ func (s *Server) Handler() http.Handler {
 			"token_health":    tokenHealth,
 			"continuity":      continuityStatus,
 			"credits_status":  creditsStatus,
+			"switcher":        switcherStatus,
 		})
+	})
+
+	mux.HandleFunc("/api/switcher/config", func(w http.ResponseWriter, r *http.Request) {
+		if s.switcherConfig == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Switcher ConfigStore chưa được khởi tạo"})
+			return
+		}
+		if r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, s.switcherConfig.Get())
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		cur := s.switcherConfig.Get()
+		var patch struct {
+			AutoSwitchEnabled   *bool    `json:"auto_switch_enabled"`
+			QuotaThreshold      *float64 `json:"quota_threshold"`
+			LowCreditsThreshold *int     `json:"low_credits_threshold"`
+			PreferHighWeekly    *bool    `json:"prefer_high_weekly"`
+			AutoResumeStalled   *bool    `json:"auto_resume_stalled"`
+			PollIntervalSec     *int     `json:"poll_interval_sec"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dữ liệu JSON không hợp lệ"})
+			return
+		}
+		if patch.AutoSwitchEnabled != nil {
+			cur.AutoSwitchEnabled = *patch.AutoSwitchEnabled
+		}
+		if patch.QuotaThreshold != nil {
+			cur.QuotaThreshold = *patch.QuotaThreshold
+		}
+		if patch.LowCreditsThreshold != nil {
+			cur.LowCreditsThreshold = *patch.LowCreditsThreshold
+		}
+		if patch.PreferHighWeekly != nil {
+			cur.PreferHighWeekly = *patch.PreferHighWeekly
+		}
+		if patch.AutoResumeStalled != nil {
+			cur.AutoResumeStalled = *patch.AutoResumeStalled
+		}
+		if patch.PollIntervalSec != nil {
+			cur.PollIntervalSec = *patch.PollIntervalSec
+		}
+		updated, err := s.switcherConfig.Update(cur)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	})
+
+	mux.HandleFunc("/api/switcher/switch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.switcherEngine == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Switcher Engine chưa được khởi tạo"})
+			return
+		}
+		var req struct {
+			Email string `json:"email"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+		defer cancel()
+		res, err := s.switcherEngine.SwitchManual(ctx, strings.TrimSpace(req.Email))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("/api/switcher/toggle-account", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Email  string `json:"email"`
+			Status string `json:"status"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dữ liệu JSON không hợp lệ"})
+			return
+		}
+		if err := s.store.SetAccountStatus(req.Email, req.Status); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"email": req.Email, "status": req.Status})
+	})
+
+	mux.HandleFunc("/api/switcher/refresh-quota", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.switcherEngine == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Switcher Engine chưa được khởi tạo"})
+			return
+		}
+		var req struct {
+			Email string `json:"email"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		email := strings.TrimSpace(req.Email)
+		if email == "" {
+			// Run full staggered refresh asynchronously so UI stays snappy
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+				defer cancel()
+				_, _ = s.switcherEngine.RefreshQuotas(ctx, "")
+			}()
+			writeJSON(w, http.StatusOK, map[string]any{"started": true, "mode": "all_staggered"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		updated, err := s.switcherEngine.RefreshQuotas(ctx, email)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "email": email})
 	})
 
 	mux.HandleFunc("/api/idle-gate/wait-idle", func(w http.ResponseWriter, r *http.Request) {
@@ -144,23 +289,18 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		if s.idleGate == nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Safe Idle-Gate chưa được khởi tạo"})
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "busy": false, "gate_locked": false})
 			return
 		}
-		timeoutMs := 30000
-		if raw := r.URL.Query().Get("timeout_ms"); raw != "" {
-			if parsed, convErr := strconv.Atoi(raw); convErr == nil {
-				if parsed < 50 {
-					parsed = 50
-				} else if parsed > 60000 {
-					parsed = 60000
-				}
-				timeoutMs = parsed
+		timeout := 90 * time.Second
+		if rawMs := r.URL.Query().Get("timeout_ms"); rawMs != "" {
+			if ms, err := strconv.Atoi(rawMs); err == nil && ms > 0 && ms <= 300000 {
+				timeout = time.Duration(ms) * time.Millisecond
 			}
 		}
-		waitCtx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
-		st, ok := s.idleGate.WaitUntilIdle(waitCtx)
+		st, ok := s.idleGate.WaitUntilIdle(ctx)
 		if !ok {
 			writeJSON(w, http.StatusRequestTimeout, st)
 			return
@@ -169,12 +309,16 @@ func (s *Server) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("/api/idle-gate", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
-			return
-		}
 		if s.idleGate == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Safe Idle-Gate chưa được khởi tạo"})
+			return
+		}
+		if r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, s.idleGate.Status())
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 			return
 		}
 		var req struct {
@@ -195,8 +339,8 @@ func (s *Server) Handler() http.Handler {
 		}
 		var req struct {
 			ProxyURL    string `json:"proxy_url"`
-			LoginHint   string `json:"login_hint"`
 			OpenBrowser bool   `json:"open_browser"`
+			LoginHint   string `json:"login_hint"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 

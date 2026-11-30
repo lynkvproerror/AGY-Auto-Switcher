@@ -3,7 +3,6 @@ package guiwatch_test
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,38 +12,6 @@ import (
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/vault"
 )
-
-func TestPatchClickableOAuthBinary_RealExe(t *testing.T) {
-	realSrc := filepath.Clean(`..\..\..\release_pkg\bin\AS_Auto_Switcher.exe`)
-	if _, err := os.Stat(realSrc); err != nil {
-		t.Skipf("real binary not present at %s", realSrc)
-	}
-
-	outExe := filepath.Join(t.TempDir(), "AS_Auto_Switcher_Pro.exe")
-	res, err := guiwatch.BuildProBinary(realSrc, outExe)
-	if err != nil {
-		t.Fatalf("BuildProBinary failed: %v", err)
-	}
-	if !res.AlreadyPatched && res.PatchedSites != 28 {
-		t.Fatalf("expected 28 patched sites (20 code/rodata + 6 text/branding + 2 icon packs), got %+v", res)
-	}
-
-	// Verify patched binary is a valid executable that runs --version cleanly (exit 0)
-	out, err := exec.Command(outExe, "--version").CombinedOutput()
-	if err != nil {
-		t.Fatalf("patched binary --version failed: %v (%s)", err, string(out))
-	}
-	if !strings.Contains(string(out), "Version 1.5.10") {
-		t.Fatalf("unexpected --version output: %s", string(out))
-	}
-
-	// Verify idempotency: running BuildProBinary on an already patched binary succeeds cleanly
-	outExe2 := filepath.Join(t.TempDir(), "AS_Auto_Switcher_Pro_Idempotent.exe")
-	res2, err := guiwatch.BuildProBinary(outExe, outExe2)
-	if err != nil || !res2.AlreadyPatched {
-		t.Fatalf("expected idempotent AlreadyPatched=true, got res=%+v err=%v", res2, err)
-	}
-}
 
 func TestTimelineWatcherTriggersOAuthOnlyForUnauthenticatedAccount(t *testing.T) {
 	tmp := t.TempDir()

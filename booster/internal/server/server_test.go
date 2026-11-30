@@ -17,6 +17,7 @@ import (
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/server"
+	"as-oauth-booster/internal/switcher"
 	"as-oauth-booster/internal/vault"
 )
 
@@ -340,4 +341,79 @@ func TestServer_WaitIdleAndCheckHealthEndpoints(t *testing.T) {
 	if statusBody.CreditsStatus == nil || statusBody.CreditsStatus.AvailablePromptCredits != 500 {
 		t.Fatalf("expected credits_status in /api/status, got %+v", statusBody.CreditsStatus)
 	}
+}
+
+func TestServer_PureGoSwitcherConfigAndManualSwitchEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "accounts_store")
+	vStore := vault.NewMultiStore([]string{storeDir})
+	for _, em := range []string{"cur@example.com", "backup@example.com"} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29." + em,
+			RefreshToken: "1//rt_" + em,
+			ExpiresIn:    3600,
+			Tier:         "PRO",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "quota_log"), "")
+	qs.Set(switcher.AccountQuota{Email: "backup@example.com", Tier: "PRO", WeeklyFraction: 0.96, FiveHourFraction: 0.92})
+
+	active := "cur@example.com"
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		RecycleLS: func(_ context.Context, target string) (string, error) {
+			active = target
+			return target, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: active, MinModelFraction: 0.50}
+		},
+	})
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Update dynamic config via POST /api/switcher/config
+	respCfg, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"quota_threshold":0.25,"prefer_high_weekly":true}`))
+	if err != nil || respCfg.StatusCode != 200 {
+		t.Fatalf("POST /api/switcher/config failed: %v %v", respCfg, err)
+	}
+	var gotCfg switcher.Config
+	_ = json.NewDecoder(respCfg.Body).Decode(&gotCfg)
+	_ = respCfg.Body.Close()
+	if gotCfg.QuotaThreshold != 0.25 || !gotCfg.PreferHighWeekly {
+		t.Fatalf("unexpected updated config: %+v", gotCfg)
+	}
+
+	// 2. Smart manual switch via POST /api/switcher/switch (empty email -> picks backup@example.com)
+	respSw, err := http.Post(ts.URL+"/api/switcher/switch", "application/json", strings.NewReader(`{}`))
+	if err != nil || respSw.StatusCode != 200 {
+		t.Fatalf("POST /api/switcher/switch failed: %v %v", respSw, err)
+	}
+	var swRes switcher.SwitchResult
+	_ = json.NewDecoder(respSw.Body).Decode(&swRes)
+	_ = respSw.Body.Close()
+	if swRes.ToEmail != "backup@example.com" {
+		t.Fatalf("expected smart switch to backup@example.com, got %+v", swRes)
+	}
+
+	// 3. Toggle account status via POST /api/switcher/toggle-account
+	respTog, err := http.Post(ts.URL+"/api/switcher/toggle-account", "application/json", strings.NewReader(`{"email":"cur@example.com","status":"off"}`))
+	if err != nil || respTog.StatusCode != 200 {
+		t.Fatalf("POST /api/switcher/toggle-account failed: %v %v", respTog, err)
+	}
+	_ = respTog.Body.Close()
 }

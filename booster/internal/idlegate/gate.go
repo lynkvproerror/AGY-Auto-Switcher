@@ -32,6 +32,7 @@ type GateStatus struct {
 	ActiveRanCount  int               `json:"active_ran_count"`
 	ActiveTurnCount int               `json:"active_turn_count"`
 	TurnSource      string            `json:"turn_source,omitempty"`
+	QuotaStalled    bool              `json:"quota_stalled,omitempty"`
 	MutexName       string            `json:"mutex_name"`
 	MutexError      string            `json:"mutex_error,omitempty"`
 	DeferredEvents  []TransitionEvent `json:"deferred_events"`
@@ -118,6 +119,7 @@ func (g *Gate) Status() GateStatus {
 		ActiveRanCount:  g.lastState.ActiveRanCount,
 		ActiveTurnCount: g.lastState.ActiveTurnCount,
 		TurnSource:      g.lastState.TurnSource,
+		QuotaStalled:    g.lastState.QuotaStalled,
 		MutexName:       g.cfg.MutexName,
 		MutexError:      g.mutexErr,
 		DeferredEvents:  eventsCopy,

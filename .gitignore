@@ -12,6 +12,7 @@ sandbox_runtime/
 logs/
 *.log
 switch_timeline/
+switcher_config.json
 
 # OS / Python / IDE junk
 __pycache__/

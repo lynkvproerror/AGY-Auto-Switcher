@@ -661,3 +661,60 @@ func (m *MultiStore) SyncExistingAccountsAcrossStores() (int, error) {
 
 	return copied, nil
 }
+
+// GetAccountCredential returns the latest stored OAuth credential for a specific email.
+func (m *MultiStore) GetAccountCredential(email string) (StoredCredential, error) {
+	target := strings.ToLower(strings.TrimSpace(email))
+	if target == "" {
+		return StoredCredential{}, errors.New("thiếu địa chỉ email tài khoản")
+	}
+	all, err := m.ListAccountCredentials()
+	if err != nil {
+		return StoredCredential{}, err
+	}
+	for _, c := range all {
+		if strings.EqualFold(c.Email, target) {
+			return c, nil
+		}
+	}
+	return StoredCredential{}, fmt.Errorf("không tìm thấy tài khoản %s trong kho lưu trữ", target)
+}
+
+// SetAccountStatus updates an account's status ("on" or "off") across all configured stores while preserving tokens and metadata.
+func (m *MultiStore) SetAccountStatus(email string, status string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	target := strings.ToLower(strings.TrimSpace(email))
+	st := strings.ToLower(strings.TrimSpace(status))
+	if st != "on" && st != "off" {
+		return fmt.Errorf("trạng thái không hợp lệ: %s (chỉ chấp nhận 'on' hoặc 'off')", status)
+	}
+	fname, err := sanitizeEmailFilename(target)
+	if err != nil {
+		return err
+	}
+	updatedAny := false
+	nowUnix := float64(time.Now().UnixNano()) / 1e9
+	for _, dir := range m.storeDirs {
+		accPath := filepath.Join(dir, fname)
+		raw, readErr := os.ReadFile(accPath)
+		if readErr != nil {
+			continue
+		}
+		var generic map[string]any
+		if json.Unmarshal(raw, &generic) != nil {
+			continue
+		}
+		generic["status"] = st
+		generic["saved_at"] = nowUnix
+		if err := writeJSONAtomic(accPath, generic); err != nil {
+			return err
+		}
+		updatedAny = true
+	}
+	if !updatedAny {
+		return fmt.Errorf("không tìm thấy tệp tài khoản %s để đổi trạng thái", target)
+	}
+	return nil
+}

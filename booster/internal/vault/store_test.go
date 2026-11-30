@@ -109,4 +109,20 @@ func TestMultiStoreSaveListAndCleanupDrafts(t *testing.T) {
 	if len(after.Accounts) != 1 || after.Accounts[0].Email != "demo.user@example.com" {
 		t.Fatalf("authenticated account was lost during cleanup! %+v", after.Accounts)
 	}
+
+	// Verify GetAccountCredential and SetAccountStatus("off" -> "on")
+	cred, err := mgr.GetAccountCredential("DEMO.USER@example.com")
+	if err != nil || cred.RefreshToken != "1//0g_mock_refresh_token_valid" || cred.Status != "on" {
+		t.Fatalf("GetAccountCredential mismatch: %+v err=%v", cred, err)
+	}
+	if err := mgr.SetAccountStatus("demo.user@example.com", "off"); err != nil {
+		t.Fatalf("SetAccountStatus(off) failed: %v", err)
+	}
+	credOff, err := mgr.GetAccountCredential("demo.user@example.com")
+	if err != nil || credOff.Status != "off" || credOff.RefreshToken != "1//0g_mock_refresh_token_valid" {
+		t.Fatalf("expected status=off with preserved token, got %+v err=%v", credOff, err)
+	}
+	if err := mgr.SetAccountStatus("demo.user@example.com", "on"); err != nil {
+		t.Fatalf("SetAccountStatus(on) failed: %v", err)
+	}
 }

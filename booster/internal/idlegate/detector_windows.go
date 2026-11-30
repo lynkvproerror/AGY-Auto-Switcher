@@ -124,6 +124,21 @@ func HasProcessRunning(exeName string) (bool, error) {
 	return false, nil
 }
 
+// FindLanguageServerPIDs returns all running Antigravity language_server PIDs on the current Windows host.
+func FindLanguageServerPIDs() ([]uint32, error) {
+	procs, _, err := snapshotProcessEntries()
+	if err != nil {
+		return nil, err
+	}
+	var pids []uint32
+	for i := range procs {
+		if isLanguageServerName(procs[i].ExeName) {
+			pids = append(pids, procs[i].PID)
+		}
+	}
+	return pids, nil
+}
+
 func defaultScanProcesses() ([]ProcessInfo, error) {
 	procs, livePIDs, err := snapshotProcessEntries()
 	if err != nil {

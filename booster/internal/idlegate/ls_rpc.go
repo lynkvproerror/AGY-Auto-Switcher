@@ -286,6 +286,11 @@ func QueryUserStatusRPC(ctx context.Context, baseURL string, csrfToken string) (
 	return sum.Email, nil
 }
 
+// AuthLogoutRPC notifies a live language_server Connect-RPC instance to flush cached auth state before recycling.
+func AuthLogoutRPC(ctx context.Context, baseURL string, csrfToken string) error {
+	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/AuthLogout", csrfToken, struct{}{}, nil)
+}
+
 // LoadTrajectoryRPC ensures a snapshotted cascade conversation is hydrated in the restarted language_server.
 func LoadTrajectoryRPC(ctx context.Context, baseURL string, csrfToken string, cascadeID string) error {
 	payload := struct {

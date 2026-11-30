@@ -28,7 +28,7 @@
       min-height: 100vh;
       padding: 22px 18px 44px;
     }
-    .wrap { max-width: 1120px; margin: 0 auto; }
+    .wrap { max-width: 1160px; margin: 0 auto; }
     header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 14px; margin-bottom: 18px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
@@ -36,11 +36,15 @@
     .brand h1 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: -0.3px; }
     .brand p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
     .badge {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      white-space: nowrap; line-height: 1.2;
       padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
       border: 1px solid rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.12); color: #7dd3fc;
     }
-    .badge-ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border-color: rgba(34, 197, 94, 0.4); }
+    .badge-ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border-color: rgba(34, 197, 94, 0.42); }
     .badge-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(245, 158, 11, 0.45); }
+    .badge-danger { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-color: rgba(239, 68, 68, 0.42); }
+    .badge-muted { background: rgba(148, 163, 184, 0.12); color: #94a3b8; border-color: rgba(148, 163, 184, 0.28); }
     .card {
       background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
       padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 10px 28px rgba(0,0,0,0.3);
@@ -87,6 +91,7 @@
     table.acc-table th {
       text-align: left; padding: 10px 12px; color: var(--muted); font-weight: 600;
       border-bottom: 1px solid var(--border); background: rgba(30, 41, 59, 0.55); font-size: 12px;
+      white-space: nowrap;
     }
     table.acc-table td { padding: 9px 12px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
     table.acc-table tr:last-child td { border-bottom: none; }
@@ -135,34 +140,27 @@
     <div id="toastBox" class="toast"></div>
 
     <div class="hero-grid">
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+      <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
           <div>
             <h2>🎯 Tài khoản Antigravity đang chạy</h2>
-            <div style="font-size:18px;font-weight:800;color:#38bdf8;margin-top:4px;" id="activeEmailLabel">Đang dò...</div>
-            <div style="font-size:12.5px;color:var(--muted);margin-top:4px;" id="engineStatusMsg">Sẵn sàng</div>
+            <div style="font-size:18px;font-weight:800;color:#38bdf8;margin-top:6px;" id="activeEmailLabel">Đang dò...</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-top:5px;" id="engineStatusMsg">Sẵn sàng</div>
           </div>
           <div class="row">
             <button class="btn-primary" id="btnSmartSwitch" onclick="switchAccount('')">⚡ Chuyển thông minh ngay</button>
-            <button class="btn-secondary" id="btnRefreshAllQuota" onclick="refreshQuota('')" title="Đồng bộ kho, kiểm tra/làm mới Token và cập nhật Quota (Gemini, Claude·GPT) &amp; Google AI Credits">🔄 Cập nhật toàn bộ</button>
+            <button class="btn-secondary" id="btnRefreshAllQuota" onclick="refreshQuota('')" title="Đồng bộ kho, kiểm tra/làm mới Token và cập nhật Quota (Gemini, Claude·GPT) &amp; AI Credits">🔄 Cập nhật toàn bộ</button>
           </div>
         </div>
-        <div class="stat-pills">
-          <div class="pill">Model IDE: <b id="statActiveModel">—</b></div>
-          <div class="pill">Gemini (RAM): <b id="statGemFrac">—</b></div>
-          <div class="pill">Claude·GPT (RAM): <b id="statClaudeFrac">—</b></div>
-          <div class="pill" title="Số dư Google One AI overage credits thật (tối thiểu 50 để chạy vượt gói khi hết quota model)">Google AI Credits: <b id="statAICredits">—</b></div>
-          <div class="pill">Safe Idle-Gate: <b id="statIdleGate">—</b></div>
-        </div>
-        <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span style="font-size:12px;color:var(--muted);" id="idleGateReasonText"></span>
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(38,52,73,0.65);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-size:12.5px;color:var(--muted);" id="idleGateReasonText"></span>
           <button class="btn-secondary" style="padding:5px 10px;font-size:12px;" id="btnToggleIdleGate" onclick="toggleIdleGate()">⏸️ Tạm tắt Idle-Gate</button>
         </div>
       </div>
 
       <div class="card">
         <h2>⚙️ Cấu hình Động (Lưu &amp; Áp dụng Tức thì)</h2>
-        <p class="desc">Thay đổi trực tiếp bằng biến Go tại runtime — không dùng mã hex cứng.</p>
+        <p class="desc">Tự động nhận diện model đang chạy trong IDE và áp dụng trực tiếp tại runtime.</p>
         <div class="cfg-row">
           <label class="toggle-lbl">
             <input type="checkbox" id="cfgAutoSwitch" onchange="saveSwitcherConfig()">
@@ -178,18 +176,10 @@
           </label>
         </div>
         <div class="row" style="margin-top:12px;">
-          <label style="font-size:12.5px;color:#cbd5e1;">Ngưỡng chuyển (%):
-            <input type="number" id="cfgThresholdPct" min="2" max="95" step="1" value="20" style="width:68px;margin-left:4px;">
+          <label style="font-size:12.5px;color:#cbd5e1;">Ngưỡng chuyển tự động (%):
+            <input type="number" id="cfgThresholdPct" min="2" max="95" step="1" value="20" style="width:72px;margin-left:6px;">
           </label>
-          <label style="font-size:12.5px;color:#cbd5e1;">Pool kiểm tra:
-            <select id="cfgPoolMode" onchange="saveSwitcherConfig()" style="margin-left:4px;">
-              <option value="auto">Tự động theo Model IDE</option>
-              <option value="both">Cả Gemini + Claude·GPT</option>
-              <option value="gemini">Chỉ Gemini</option>
-              <option value="claude">Chỉ Claude·GPT</option>
-            </select>
-          </label>
-          <button class="btn-secondary" style="padding:7px 12px;" onclick="saveSwitcherConfig()">💾 Lưu</button>
+          <button class="btn-secondary" style="padding:7px 14px;" onclick="saveSwitcherConfig()">💾 Lưu</button>
         </div>
       </div>
     </div>
@@ -198,7 +188,7 @@
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
         <div>
           <h2 style="margin:0;">📊 Danh sách Tài khoản &amp; Xếp hạng Ưu tiên (<span id="authCount">0</span>)</h2>
-          <p class="desc" style="margin:4px 0 0;">Đang xếp hạng theo Pool: <b id="effectivePoolLabel" style="color:#7dd3fc;">TỰ ĐỘNG</b> (Tier → Tuần cao → 5h cao). Nút <b>[⚡ Chuyển]</b> luôn chạy ngay lập tức.</p>
+          <p class="desc" style="margin:4px 0 0;">Tự động xếp hạng ưu tiên: <b style="color:#7dd3fc;">Gói → Quota Tuần cao → Quota 5h cao</b>. Nút <b>[⚡ Chuyển]</b> luôn chạy ngay lập tức.</p>
         </div>
       </div>
 
@@ -211,7 +201,7 @@
               <th>Gói</th>
               <th>Gemini (Tuần / 5h)</th>
               <th>Claude·GPT (Tuần / 5h)</th>
-              <th>Google AI Credits</th>
+              <th title="Số dư Google One AI Credits mua thêm (dùng khi vượt hạn mức gói)">AI Credits</th>
               <th>Trạng thái</th>
               <th style="text-align:right;">Thao tác</th>
             </tr>
@@ -259,10 +249,11 @@
     let configDirty = false;
     let switchingBusy = false;
 
-    ['cfgThresholdPct', 'cfgPoolMode'].forEach(id => {
-      document.getElementById(id).addEventListener('focus', () => { configDirty = true; });
-      document.getElementById(id).addEventListener('blur', () => { setTimeout(() => { configDirty = false; }, 400); });
-    });
+    const thrInput = document.getElementById('cfgThresholdPct');
+    if (thrInput) {
+      thrInput.addEventListener('focus', () => { configDirty = true; });
+      thrInput.addEventListener('blur', () => { setTimeout(() => { configDirty = false; }, 400); });
+    }
 
     function showToast(msg, isErr) {
       const el = document.getElementById('toastBox');
@@ -305,8 +296,8 @@
 
         idleGateEnabled = !!g.enabled;
         document.getElementById('btnToggleIdleGate').textContent = idleGateEnabled ? '⏸️ Tạm tắt Idle-Gate' : '🛡️ Bật Idle-Gate';
-        document.getElementById('idleGateReasonText').textContent = g.reason || '';
-        document.getElementById('statIdleGate').textContent = !idleGateEnabled ? 'ĐÃ TẮT' : (g.gate_locked ? '🔒 ĐANG BẢO VỆ RAN' : '🟢 RẢNH (IDLE)');
+        const gatePrefix = !idleGateEnabled ? '⚪ Idle-Gate đã tắt' : (g.gate_locked ? '🔒 Idle-Gate đang bảo vệ' : '🟢 Idle-Gate rảnh');
+        document.getElementById('idleGateReasonText').textContent = g.reason ? (gatePrefix + ' · ' + g.reason) : gatePrefix;
 
         const activeEmail = sw.active_email || cr.email || '(Chưa phát hiện phiên Antigravity)';
         document.getElementById('activeEmailLabel').textContent = activeEmail;
@@ -322,28 +313,13 @@
           btnRefAll.textContent = isRefreshing ? '⏳ Đang cập nhật...' : '🔄 Cập nhật toàn bộ';
         }
 
-        const modLabel = cr.active_model_label || sw.active_model_label || (cr.active_model_pool ? cr.active_model_pool.toUpperCase() : '—');
-        const modPool = (cr.active_model_pool || sw.active_model_pool || '').toLowerCase();
-        document.getElementById('statActiveModel').textContent = modLabel + (modPool === 'claude' ? ' [Claude·GPT]' : (modPool === 'gemini' ? ' [Gemini]' : ''));
-        document.getElementById('statGemFrac').textContent = cr.has_gemini_quota ? Math.round((cr.gemini_min_fraction ?? 0) * 100) + '%' : (cr.min_model_fraction !== undefined ? Math.round(cr.min_model_fraction * 100) + '%' : '—');
-        document.getElementById('statClaudeFrac').textContent = cr.has_claude_quota ? Math.round((cr.claude_min_fraction ?? 0) * 100) + '%' : '—';
-        if (cr.has_ai_credits_info) {
-          const amt = cr.ai_credits_amount || 0;
-          document.getElementById('statAICredits').textContent = amt > 0 ? (amt.toLocaleString() + ' (khả dụng)') : '0 (dùng Quota gói)';
-        } else {
-          document.getElementById('statAICredits').textContent = '—';
-        }
-
         const effPool = (sw.effective_pool || 'gemini').toLowerCase();
-        document.getElementById('effectivePoolLabel').textContent =
-          effPool === 'claude' ? 'CLAUDE · GPT (3P)' : (effPool === 'both' ? 'CẢ GEMINI & CLAUDE·GPT' : 'GEMINI');
 
         if (sw.config && !configDirty) {
           document.getElementById('cfgAutoSwitch').checked = !!sw.config.auto_switch_enabled;
           document.getElementById('cfgPreferWeekly').checked = !!sw.config.prefer_high_weekly;
           document.getElementById('cfgAutoResume').checked = !!sw.config.auto_resume_stalled;
           document.getElementById('cfgThresholdPct').value = Math.round((sw.config.quota_threshold || 0.20) * 100);
-          document.getElementById('cfgPoolMode').value = sw.config.quota_pool_mode || 'auto';
         }
 
         const list = sw.accounts || [];
@@ -361,22 +337,22 @@
             const th = healthMap[(a.email || '').toLowerCase()] || {};
             let stBadgeHtml = '';
             if (a.is_active) {
-              stBadgeHtml = '<span class="badge badge-ok">⚡ ACTIVE</span>';
+              stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
             } else if (th.status === 'revoked') {
-              stBadgeHtml = '<span class="badge badge-warn">⚠️ Cần Re-OAuth</span>';
+              stBadgeHtml = '<span class="badge badge-danger">⚠️ Cần Re-OAuth</span>';
             } else if (a.status === 'off') {
-              stBadgeHtml = '<span class="badge" style="opacity:0.6;">⏸️ Đang TẮT</span>';
+              stBadgeHtml = '<span class="badge badge-muted">⏸️ Đang tắt</span>';
             } else if (a.eligible) {
               stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
             } else {
-              stBadgeHtml = '<span class="badge badge-warn">Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
+              stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
             }
 
             const aiCr = a.ai_credits_amount || 0;
             const minUse = a.ai_credits_min_use || 50;
             const aiCrHtml = aiCr > 0
               ? '<span class="badge badge-ok" title="Tối thiểu ' + minUse + ' credits để chạy vượt gói">' + aiCr.toLocaleString() + '</span>'
-              : '<span style="color:#64748b;font-size:12px;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 <small>(Gói)</small></span>';
+              : '<span style="color:#64748b;font-size:12px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 · Theo gói</span>';
 
             const nextStatus = a.status === 'off' ? 'on' : 'off';
             const toggleLabel = a.status === 'off' ? 'Bật' : 'Tắt';
@@ -385,13 +361,13 @@
               : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\')">⚡ Chuyển</button>';
 
             return '<tr class="' + (a.is_active ? 'active-row' : '') + '">' +
-              '<td style="color:#64748b;font-weight:700;">' + (idx + 1) + '</td>' +
-              '<td style="font-weight:600;">' + safeEmail + '</td>' +
-              '<td><b>' + (a.tier || 'PRO') + '</b></td>' +
+              '<td style="color:#64748b;font-weight:700;white-space:nowrap;">' + (idx + 1) + '</td>' +
+              '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
+              '<td style="white-space:nowrap;"><b>' + (a.tier || 'PRO') + '</b></td>' +
               '<td>' + renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction) + '</td>' +
               '<td>' + renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1) + '</td>' +
-              '<td>' + aiCrHtml + '</td>' +
-              '<td>' + stBadgeHtml + '</td>' +
+              '<td style="white-space:nowrap;">' + aiCrHtml + '</td>' +
+              '<td style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
               '<td style="text-align:right;white-space:nowrap;">' +
                 '<div style="display:inline-flex;gap:5px;align-items:center;">' +
                   swBtn +
@@ -416,13 +392,12 @@
     async function saveSwitcherConfig() {
       configDirty = false;
       const pct = parseFloat(document.getElementById('cfgThresholdPct').value || '20');
-      const poolMode = document.getElementById('cfgPoolMode').value || 'auto';
       const payload = {
         auto_switch_enabled: document.getElementById('cfgAutoSwitch').checked,
         prefer_high_weekly: document.getElementById('cfgPreferWeekly').checked,
         auto_resume_stalled: document.getElementById('cfgAutoResume').checked,
         quota_threshold: Math.max(0.02, Math.min(0.95, pct / 100.0)),
-        quota_pool_mode: poolMode
+        quota_pool_mode: 'auto'
       };
       const res = await fetch('/api/switcher/config', {
         method: 'POST',
@@ -434,7 +409,7 @@
         showToast('❌ ' + (data.error || 'Lưu cấu hình thất bại'), true);
         return;
       }
-      showToast('⚙️ Đã lưu cấu hình: ngưỡng ' + Math.round(data.quota_threshold * 100) + '%, pool=' + data.quota_pool_mode + ', ưu tiên ' + (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao') + '.', false);
+      showToast('⚙️ Đã lưu cấu hình: ngưỡng ' + Math.round(data.quota_threshold * 100) + '%, ưu tiên ' + (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao') + '.', false);
       refreshStatus();
     }
 

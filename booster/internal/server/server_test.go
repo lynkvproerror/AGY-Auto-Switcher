@@ -438,7 +438,24 @@ func TestControlCenterUI_UnifiedRefreshButton(t *testing.T) {
 	if !strings.Contains(html, "🔄 Cập nhật toàn bộ") {
 		t.Fatal("expected Control Center UI to display renamed unified button '🔄 Cập nhật toàn bộ'")
 	}
-	if strings.Contains(html, "🩺 Kiểm tra Token") || strings.Contains(html, "🔄 Đồng bộ kho") || strings.Contains(html, "Làm mới tất cả Quota") {
-		t.Fatal("expected redundant buttons ('🩺 Kiểm tra Token', '🔄 Đồng bộ kho', 'Làm mới tất cả Quota') to be removed from UI")
+	for _, removed := range []string{
+		"🩺 Kiểm tra Token",
+		"🔄 Đồng bộ kho",
+		"Làm mới tất cả Quota",
+		"Model IDE:",
+		"Gemini (RAM):",
+		"Claude·GPT (RAM):",
+		"Pool kiểm tra:",
+		`id="cfgPoolMode"`,
+	} {
+		if strings.Contains(html, removed) {
+			t.Fatalf("expected redundant UI element %q to be removed from Control Center HTML", removed)
+		}
+	}
+	if !strings.Contains(html, ">AI Credits</th>") {
+		t.Fatal("expected single-line 'AI Credits' column header in Control Center HTML")
+	}
+	if !strings.Contains(html, "white-space: nowrap") || !strings.Contains(html, "inline-flex") {
+		t.Fatal("expected non-wrapping inline-flex badge & table header CSS rules")
 	}
 }

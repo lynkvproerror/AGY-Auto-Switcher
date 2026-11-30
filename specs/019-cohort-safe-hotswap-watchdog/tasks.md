@@ -6,6 +6,6 @@
 - [x] **T2 (AC-1, AC-2 — LS RPC StepOffset, Alternate Model Exclusion & Cohort Catalog):** Implement `RefreshModelConfigDataRPC`, `QueryActiveConversationModelsRPC`, `DetectRecentTrajectoryErrorDetailRPC`, `ResolveAlternateModelExcluding`, and `DefaultReadWinCredAccessToken` (`Verify: cd booster && go test ./internal/idlegate`).
   - Files: `booster/internal/idlegate/ls_rpc.go`, `booster/internal/switcher/wincred_windows.go`
   - Verify: `cd booster && go test ./internal/idlegate`
-- [x] **T3 (AC-1, AC-3, AC-4 — Watchdog, Cohort Ranking & Anti-Drift Engine):** Implement `SupportedModels`/`UnsupportedModels` + `RankCandidatesForPoolAndModels`, cohort-aware selection + `ReconcilePinnedAccount`, `90s` `HandleHotSwapTransition` watchdog, and `OnModelIncompatible` wiring (`Verify: cd booster && go test -count=1 ./...`).
+- [x] **T3 (AC-1, AC-3, AC-4 — Watchdog, Cohort Ranking, PreSwapLogout & Anti-Drift Engine):** Implement `SupportedModels`/`UnsupportedModels` + `RankCandidatesForPoolAndModels`, `PreSwapLogoutLS` (`AuthLogoutRPC`) + email-based `ReconcilePinnedAccount`, `90s` `HandleHotSwapTransition` watchdog, and `OnModelIncompatible` wiring (`Verify: cd booster && go test -count=1 ./...`).
   - Files: `booster/internal/guiwatch/continuity.go`, `booster/internal/switcher/sorter.go`, `booster/internal/switcher/quota.go`, `booster/internal/switcher/engine.go`, `booster/cmd/as-oauth-booster/main.go`
   - Verify: `cd booster && go test -count=1 ./...`

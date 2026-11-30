@@ -11,8 +11,8 @@
   - Extend `AccountQuota` (and disk persistence in `quota.go`) with `SupportedModels []string` and `UnsupportedModels []string`, plus `QuotaStore.RecordUnsupportedModel(email, modelID)` and `UpdateFromLiveSummary` capture of `sum.SupportedModels`.
   - Add `AccountQuota.SupportsRequiredModels(required []string) (compatible bool, known bool)` and `RankCandidatesForPoolAndModels(...)` in `sorter.go` so accounts compatible with active `requiredModels` always outrank accounts known to lack/reject any active model.
 - **`booster/internal/switcher/wincred_windows.go` & `booster/internal/switcher/engine.go`:**
-  - In `DefaultTryHotSwapLanguageServer`, invoke `RefreshModelConfigDataRPC` alongside `HasAuthTokenRPC` + `GetAuthStatusRPC`.
-  - Add `DefaultReadWinCredAccessToken()` (reading `gemini:antigravity` `access_token` from WinCred) and wire `QueryActiveModels` + `ReadStoredAccessToken` into `EngineDeps`.
+  - In `DefaultTryHotSwapLanguageServer`, invoke `RefreshModelConfigDataRPC` alongside `HasAuthTokenRPC` + `GetAuthStatusRPC`, and invoke `DefaultPreSwapLogoutLanguageServer` (`AuthLogoutRPC`) immediately before writing WinCred to cancel stale `postAuthInit` / `RefreshingTokenSource` goroutines.
+  - Add `DefaultReadWinCredAccessToken()` + `DefaultReadWinCredEmail()` (reading `gemini:antigravity` `id_token_email` from WinCred so `RefreshQuotas` token rotation never desyncs drift checks) and wire `PreSwapLogoutLS`, `QueryActiveModels`, and `ReadStoredEmail` into `EngineDeps`.
   - In `Engine`, pass active conversation models into candidate ranking; track `pinnedEmail` on credential write; in `Engine.Run`, heal in-RAM `onTokenRefreshed` drift when `sum.Email != pinnedEmail` while WinCred still holds `pinnedEmail`'s token by calling `HotSwapLS(ctx, pinnedEmail)` instead of triggering a bogus auto-switch.
 - **`booster/internal/guiwatch/continuity.go` & `booster/cmd/as-oauth-booster/main.go`:**
   - Extend `ContinuityConfig` with `HotSwapWatchWindow` (default `90s`), `HotSwapWatchInterval` (default `3s`), and `OnModelIncompatible func(email, modelID string)`.

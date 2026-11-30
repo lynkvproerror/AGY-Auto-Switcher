@@ -73,11 +73,13 @@ type EngineDeps struct {
 	TimelineDirs          []string
 	MaxAutoWaitIdle       time.Duration
 	Refresher             TokenRefresher
+	PreSwapLogoutLS       func(ctx context.Context)
 	WriteCredentials      func(cred vault.StoredCredential) error
 	HotSwapLS             func(ctx context.Context, targetEmail string) (verifiedEmail string, swapped bool, err error)
 	RecycleLS             func(ctx context.Context, targetEmail string) (string, error)
 	RecycleLSWithReassert func(ctx context.Context, targetEmail string, reassert func() error) (string, error)
 	ReadStoredAccessToken func() string
+	ReadStoredEmail       func() string
 	QueryActiveSummary    func() *idlegate.UserQuotaCreditsSummary
 	QueryActiveModels     func() []string
 	CapturePreSwitch      func(ctx context.Context) int
@@ -115,6 +117,12 @@ func NewEngine(deps EngineDeps) *Engine {
 	}
 	if !hasMockedOS && deps.ReadStoredAccessToken == nil {
 		deps.ReadStoredAccessToken = DefaultReadWinCredAccessToken
+	}
+	if !hasMockedOS && deps.ReadStoredEmail == nil {
+		deps.ReadStoredEmail = DefaultReadWinCredEmail
+	}
+	if !hasMockedOS && deps.PreSwapLogoutLS == nil {
+		deps.PreSwapLogoutLS = DefaultPreSwapLogoutLanguageServer
 	}
 	if deps.RecycleLSWithReassert == nil {
 		if deps.RecycleLS != nil {
@@ -500,6 +508,12 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 
 	e.waitOptimalSwitchBoundary(ctx, mode)
 
+	// 0. If attempting RAM Hot-Swap, invoke AuthLogoutRPC BEFORE writing WinCred so language_server cancels
+	// previous postAuthInit / RefreshingTokenSource goroutines (eliminating 55-minute onTokenRefreshed RAM hijacks).
+	if e.deps.HotSwapLS != nil && e.deps.PreSwapLogoutLS != nil {
+		e.deps.PreSwapLogoutLS(ctx)
+	}
+
 	// 1. Write target credential to WinCred + standalone/CLI fallbacks BEFORE attempting in-RAM hot-swap
 	if err := e.deps.WriteCredentials(cred); err != nil {
 		e.failSwitch(start, fromEmail, targetEmail, mode, err)
@@ -849,7 +863,10 @@ func EvaluateAutoSwitchTriggerWithCounts(
 // healing the in-memory session back to pinnedEmail via HotSwapLS without triggering a redundant switch.
 func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string) bool {
 	live := strings.ToLower(strings.TrimSpace(liveRAMEmail))
-	if live == "" || e.deps.Store == nil || e.deps.ReadStoredAccessToken == nil || e.deps.HotSwapLS == nil {
+	if live == "" || e.deps.Store == nil || e.deps.HotSwapLS == nil {
+		return false
+	}
+	if e.deps.ReadStoredEmail == nil && e.deps.ReadStoredAccessToken == nil {
 		return false
 	}
 	e.stateMu.RLock()
@@ -860,12 +877,23 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 		return false
 	}
 	if pinned == "" {
+		initPin := live
+		if e.deps.ReadStoredEmail != nil {
+			if se := strings.ToLower(strings.TrimSpace(e.deps.ReadStoredEmail())); se != "" {
+				initPin = se
+			}
+		}
 		e.stateMu.Lock()
 		if e.pinnedEmail == "" {
-			e.pinnedEmail = live
+			e.pinnedEmail = initPin
+			pinned = initPin
+		} else {
+			pinned = e.pinnedEmail
 		}
 		e.stateMu.Unlock()
-		return false
+		if strings.EqualFold(pinned, live) {
+			return false
+		}
 	}
 	if strings.EqualFold(pinned, live) {
 		return false
@@ -875,24 +903,47 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	if err != nil || strings.TrimSpace(cred.AccessToken) == "" {
 		return false
 	}
-	storedTok := strings.TrimSpace(e.deps.ReadStoredAccessToken())
-	if storedTok == "" {
-		return false
-	}
-	if storedTok != strings.TrimSpace(cred.AccessToken) {
-		// WinCred itself changed externally (e.g. operator signed in via Antigravity IDE), so follow the new account.
-		e.stateMu.Lock()
-		e.pinnedEmail = live
-		e.stateMu.Unlock()
-		return false
+
+	if e.deps.ReadStoredEmail != nil {
+		storedEmail := strings.ToLower(strings.TrimSpace(e.deps.ReadStoredEmail()))
+		if storedEmail == "" {
+			return false
+		}
+		if !strings.EqualFold(storedEmail, pinned) {
+			// WinCred email itself changed externally (operator signed in via Antigravity IDE), so follow the new account.
+			e.stateMu.Lock()
+			e.pinnedEmail = storedEmail
+			e.stateMu.Unlock()
+			return false
+		}
+	} else if e.deps.ReadStoredAccessToken != nil {
+		storedTok := strings.TrimSpace(e.deps.ReadStoredAccessToken())
+		if storedTok == "" {
+			return false
+		}
+		if storedTok != strings.TrimSpace(cred.AccessToken) {
+			e.stateMu.Lock()
+			e.pinnedEmail = live
+			e.stateMu.Unlock()
+			return false
+		}
 	}
 
+	if e.deps.PreSwapLogoutLS != nil {
+		e.deps.PreSwapLogoutLS(ctx)
+	}
+	if e.deps.WriteCredentials != nil {
+		_ = e.deps.WriteCredentials(cred)
+	}
 	hCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 	em, ok, _ := e.deps.HotSwapLS(hCtx, pinned)
 	cancel()
 	if ok && strings.EqualFold(strings.TrimSpace(em), pinned) {
 		now := time.Now()
 		e.logTimeline(now, 0, "RAM_DRIFT_HEAL", fmt.Sprintf("Đã khôi phục phiên RAM bị trôi từ %s về %s", live, pinned))
+		if e.deps.Config.Get().AutoResumeStalled && e.deps.OnHotSwitched != nil {
+			e.deps.OnHotSwitched(pinned)
+		}
 		return true
 	}
 	return false
@@ -923,7 +974,7 @@ func (e *Engine) Run(ctx context.Context) {
 		}
 	}()
 
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
 	var lastActiveQuotaPoll time.Time

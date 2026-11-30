@@ -255,6 +255,41 @@ func DefaultReadWinCredAccessToken() string {
 	return ""
 }
 
+// DefaultReadWinCredEmail reads the currently stored account email (id_token_email / email) from WinCred gemini:antigravity,
+// remaining invariant even when background RefreshQuotas rotates access_token in accounts_store.
+func DefaultReadWinCredEmail() string {
+	for _, target := range wincredTargetIDs {
+		raw, err := readWinCredBlob(target)
+		if err != nil {
+			continue
+		}
+		var parsed wincredPayload
+		if json.Unmarshal(raw, &parsed) == nil {
+			if em := strings.ToLower(strings.TrimSpace(parsed.IDTokenEmail)); em != "" {
+				return em
+			}
+			if em := strings.ToLower(strings.TrimSpace(parsed.Email)); em != "" {
+				return em
+			}
+		}
+	}
+	return ""
+}
+
+// DefaultPreSwapLogoutLanguageServer invokes AuthLogoutRPC on live language_server hubs immediately BEFORE writing
+// new WinCred credentials so Server.cancelAndDrainPostAuthInit + stopRemoteControlConnectionAfterLogout + ClearCaches
+// terminate the previous account's MendelStateCache/RefreshingTokenSource goroutines (preventing 55-minute onTokenRefreshed RAM hijacks)
+// without stopping active Cascade agent trajectories.
+func DefaultPreSwapLogoutLanguageServer(ctx context.Context) {
+	hubs := idlegate.ParseLiveDaemonHubs(idlegate.DefaultDaemonDir(), idlegate.IsProcessAlive)
+	for _, hub := range hubs {
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+		lCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+		_ = idlegate.AuthLogoutRPC(lCtx, baseURL, hub.CSRFToken)
+		cancel()
+	}
+}
+
 // DefaultTryHotSwapLanguageServer attempts in-memory OAuth token synchronization via HasAuthToken + GetAuthStatus
 // + GetCascadeModelConfigData on running language_server hubs after credentials are written to WinCred, preserving
 // all active agents, subagents, background commands, and schedules without killing language_server. Returns swapped=false

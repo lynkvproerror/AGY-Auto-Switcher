@@ -1104,15 +1104,24 @@ func TestEngine_AntiTokenDriftHealsRAMWithoutRedundantSwitch(t *testing.T) {
 	var mu sync.Mutex
 	ramEmail := "stale@example.com"
 	wincredToken := ""
+	wincredEmail := ""
+	preLogoutCalls := 0
 	hotSwapCalls := 0
+	hotSwitchRescueCalls := 0
 
 	eng := switcher.NewEngine(switcher.EngineDeps{
 		Store:  vStore,
 		Config: switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
 		Quotas: switcher.NewQuotaStore(tmp, ""),
+		PreSwapLogoutLS: func(_ context.Context) {
+			mu.Lock()
+			preLogoutCalls++
+			mu.Unlock()
+		},
 		WriteCredentials: func(c vault.StoredCredential) error {
 			mu.Lock()
 			wincredToken = c.AccessToken
+			wincredEmail = c.Email
 			mu.Unlock()
 			return nil
 		},
@@ -1121,12 +1130,22 @@ func TestEngine_AntiTokenDriftHealsRAMWithoutRedundantSwitch(t *testing.T) {
 			defer mu.Unlock()
 			return wincredToken
 		},
+		ReadStoredEmail: func() string {
+			mu.Lock()
+			defer mu.Unlock()
+			return wincredEmail
+		},
 		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
 			mu.Lock()
 			hotSwapCalls++
 			ramEmail = target
 			mu.Unlock()
 			return target, true, nil
+		},
+		OnHotSwitched: func(_ string) {
+			mu.Lock()
+			hotSwitchRescueCalls++
+			mu.Unlock()
 		},
 		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
 			mu.Lock()
@@ -1136,25 +1155,40 @@ func TestEngine_AntiTokenDriftHealsRAMWithoutRedundantSwitch(t *testing.T) {
 		},
 	})
 
-	// 1. Switch pins pinned@example.com in WinCred & RAM
+	// 1. Switch pins pinned@example.com in WinCred & RAM (and flushes old postAuthInit via PreSwapLogoutLS)
 	if _, err := eng.SwitchManual(context.Background(), "pinned@example.com"); err != nil {
 		t.Fatal(err)
 	}
+	if preLogoutCalls != 1 {
+		t.Fatalf("expected PreSwapLogoutLS called before HotSwap to terminate stale postAuthInit goroutines, got %d", preLogoutCalls)
+	}
 
-	// 2. Simulate minute-58 onTokenRefreshed callback mutating RAM back to stale@example.com while WinCred stays ya29.tok-pinned@example.com
+	// 2. Simulate background RefreshQuotas rotating pinned@example.com's access_token in Store (reproducing 18:43:43 -> 18:44:54!)
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "pinned@example.com",
+		AccessToken:  "ya29.ROTATED-IN-STORE-ONLY",
+		RefreshToken: "1//rt-pinned@example.com",
+		Expiry:       time.Now().Add(59 * time.Minute),
+		Tier:         "PRO",
+	})
+
+	// 3. Simulate minute-55 onTokenRefreshed callback mutating RAM back to stale@example.com while WinCred still holds pinned@example.com
 	mu.Lock()
 	ramEmail = "stale@example.com"
 	mu.Unlock()
 
 	healed := eng.ReconcilePinnedAccount(context.Background(), "stale@example.com")
 	if !healed {
-		t.Fatal("expected ReconcilePinnedAccount to detect and heal RAM token drift")
+		t.Fatal("expected ReconcilePinnedAccount to detect and heal RAM token drift even after Store access_token rotation")
 	}
 	mu.Lock()
 	gotRAM := ramEmail
 	gotCalls := hotSwapCalls
+	gotRescues := hotSwitchRescueCalls
+	gotLogouts := preLogoutCalls
 	mu.Unlock()
-	if gotRAM != "pinned@example.com" || gotCalls != 2 {
-		t.Fatalf("expected RAM healed back to pinned@example.com via HotSwapLS (calls=2), got ram=%q calls=%d", gotRAM, gotCalls)
+	if gotRAM != "pinned@example.com" || gotCalls != 2 || gotRescues != 2 || gotLogouts != 2 {
+		t.Fatalf("expected RAM healed back to pinned@example.com with PreSwapLogout+HotSwap+OnHotSwitched rescue, got ram=%q calls=%d rescues=%d logouts=%d",
+			gotRAM, gotCalls, gotRescues, gotLogouts)
 	}
 }

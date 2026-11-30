@@ -1458,3 +1458,151 @@ func TestRefreshExpiredResetBuckets_AutoRollover(t *testing.T) {
 		t.Fatalf("expected 0 refreshes within cooldown window & after reset cleared, got %d", again)
 	}
 }
+
+func TestSmartBurnRate_PrioritizesExpiringCohortAndAvoids5hPingPong(t *testing.T) {
+	now := time.Now().UTC()
+	creds := []vault.StoredCredential{
+		{Email: "active@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt0"},
+		{Email: "cohort-6d@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt1"},
+		{Email: "cohort-3d@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt2"},
+		{Email: "pristine-untouched@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt3"},
+		{Email: "thin-5h-nap@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt4"},
+		{Email: "expiring-5h-harvest@example.com", Tier: "PRO", Status: "on", RefreshToken: "rt5"},
+	}
+	quotas := map[string]switcher.AccountQuota{
+		"active@example.com": {
+			Email: "active@example.com", Tier: "PRO",
+			WeeklyFraction: 0.15, FiveHourFraction: 0.15,
+			WeeklyReset: now.Add(72 * time.Hour).Format(time.RFC3339),
+		},
+		// 75% left over 6.2 days (~12.1%/day) — should NOT beat 3-day cohort!
+		"cohort-6d@example.com": {
+			Email: "cohort-6d@example.com", Tier: "PRO",
+			WeeklyFraction: 0.75, FiveHourFraction: 1.0,
+			WeeklyReset: now.Add(148 * time.Hour).Format(time.RFC3339),
+		},
+		// 67% left over 3.1 days (~21.6%/day) — high burn urgency!
+		"cohort-3d@example.com": {
+			Email: "cohort-3d@example.com", Tier: "PRO",
+			WeeklyFraction: 0.67, FiveHourFraction: 1.0,
+			WeeklyReset: now.Add(74 * time.Hour).Format(time.RFC3339),
+		},
+		// 100% untouched (clock not started -> 168h, conserved below 21.6%/day!)
+		"pristine-untouched@example.com": {
+			Email: "pristine-untouched@example.com", Tier: "PRO",
+			WeeklyFraction: 1.0, FiveHourFraction: 1.0,
+		},
+		// High weekly urgency (70% / 3d), BUT 5h tank is thin (23%, resets in 3h) -> rests in lower runway tier to avoid ping-pong!
+		"thin-5h-nap@example.com": {
+			Email: "thin-5h-nap@example.com", Tier: "PRO",
+			WeeklyFraction: 0.70, FiveHourFraction: 0.23,
+			WeeklyReset:   now.Add(72 * time.Hour).Format(time.RFC3339),
+			FiveHourReset: now.Add(3 * time.Hour).Format(time.RFC3339),
+		},
+		// 60% over 3.2d (~18.8%/day) PLUS 5h=60% resetting in 20 minutes -> gets 5h harvest bonus to burn free 5h quota right before reset!
+		"expiring-5h-harvest@example.com": {
+			Email: "expiring-5h-harvest@example.com", Tier: "PRO",
+			WeeklyFraction: 0.60, FiveHourFraction: 0.60,
+			WeeklyReset:   now.Add(76 * time.Hour).Format(time.RFC3339),
+			FiveHourReset: now.Add(20 * time.Minute).Format(time.RFC3339),
+		},
+	}
+
+	cfg := switcher.DefaultConfig()
+	if !cfg.SmartBurnRate || !cfg.LastMileDrain {
+		t.Fatalf("expected DefaultConfig to enable SmartBurnRate and LastMileDrain by default: %+v", cfg)
+	}
+
+	ranked := switcher.RankCandidates(creds, quotas, nil, "active@example.com", cfg)
+	if len(ranked) != 5 {
+		t.Fatalf("expected 5 eligible candidates, got %d", len(ranked))
+	}
+
+	// Expected order:
+	// 1. expiring-5h-harvest (~18.8%/day + ~6.7 5h-expiry bonus => ~24+)
+	// 2. cohort-3d (~21.7%/day)
+	// 3. pristine-untouched (14.3%/day * 0.92 seal conservation => ~13.1)
+	// 4. cohort-6d (~12.1%/day)
+	// 5. thin-5h-nap (RunwayTier=0 because 5h=23% < 32% entry floor)
+	wantOrder := []string{
+		"expiring-5h-harvest@example.com",
+		"cohort-3d@example.com",
+		"pristine-untouched@example.com",
+		"cohort-6d@example.com",
+		"thin-5h-nap@example.com",
+	}
+	for i, want := range wantOrder {
+		if ranked[i].Email != want {
+			t.Fatalf("SmartBurnRate rank[%d] = %s (score=%.2f hint=%q), want %s", i, ranked[i].Email, ranked[i].SmartScore, ranked[i].PriorityHint, want)
+		}
+	}
+	if ranked[1].BurnRatePctPerDay < 20.0 || ranked[1].PriorityHint == "" {
+		t.Fatalf("expected cohort-3d to populate BurnRatePctPerDay (>20) and PriorityHint, got %.2f / %q", ranked[1].BurnRatePctPerDay, ranked[1].PriorityHint)
+	}
+}
+
+func TestLastMileDrain_LowersThresholdBeforeWeeklyOr5hReset(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := switcher.DefaultConfig() // QuotaThreshold = 0.20, LastMileDrain = true
+
+	// 1. Normal account (Weekly resets in 72h, 5h resets in 3h) at 14% -> SHOULD trigger switch (14% <= 20%)
+	qNormal := switcher.AccountQuota{
+		Email:            "normal@example.com",
+		ProjectID:        "aicode-consumers",
+		WeeklyFraction:   0.50,
+		FiveHourFraction: 0.14,
+		WeeklyReset:      now.Add(72 * time.Hour).Format(time.RFC3339),
+		FiveHourReset:    now.Add(3 * time.Hour).Format(time.RFC3339),
+	}
+	_, reasonNorm := switcher.EvaluateAutoSwitchTriggerWithCounts(nil, qNormal, true, cfg, false, 1, 0)
+	if reasonNorm == "" {
+		t.Fatalf("expected normal 14%% account (far from reset) to trigger switch at 20%% threshold")
+	}
+
+	// 2. Last-Mile Weekly (< 6h until Weekly reset!) at 14% -> should NOT switch yet (drains down to ~6%)!
+	qLastMileWk := switcher.AccountQuota{
+		Email:            "lastmile-wk@example.com",
+		ProjectID:        "aicode-consumers",
+		WeeklyFraction:   0.14,
+		FiveHourFraction: 0.40,
+		WeeklyReset:      now.Add(3 * time.Hour).Format(time.RFC3339),
+	}
+	_, reasonWk14 := switcher.EvaluateAutoSwitchTriggerWithCounts(nil, qLastMileWk, true, cfg, false, 1, 0)
+	if reasonWk14 != "" {
+		t.Fatalf("expected Last-Mile Weekly (3h left, 14%%) to keep draining down to ~6%%, got trigger=%q", reasonWk14)
+	}
+	// Once it reaches 5.5% (<= 6%), it safely triggers switch!
+	qLastMileWk.WeeklyFraction = 0.055
+	_, reasonWk5 := switcher.EvaluateAutoSwitchTriggerWithCounts(nil, qLastMileWk, true, cfg, false, 1, 0)
+	if reasonWk5 == "" {
+		t.Fatalf("expected Last-Mile Weekly at 5.5%% (<= 6%% floor) to trigger safe switch")
+	}
+
+	// 3. Last-Mile 5h (< 45m until 5h reset AND Weekly plentiful >= 35%) at 12% -> keeps draining free 5h!
+	qLastMile5h := switcher.AccountQuota{
+		Email:            "lastmile-5h@example.com",
+		ProjectID:        "aicode-consumers",
+		WeeklyFraction:   0.62,
+		FiveHourFraction: 0.12,
+		WeeklyReset:      now.Add(72 * time.Hour).Format(time.RFC3339),
+		FiveHourReset:    now.Add(25 * time.Minute).Format(time.RFC3339),
+	}
+	_, reason5h12 := switcher.EvaluateAutoSwitchTriggerWithCounts(nil, qLastMile5h, true, cfg, false, 1, 0)
+	if reason5h12 != "" {
+		t.Fatalf("expected Last-Mile 5h (25m left, 12%% 5h, 62%% wk) to keep draining down to ~6%%, got %q", reason5h12)
+	}
+
+	// 4. Candidate with 14% Weekly and only 2h until Weekly Reset is unlocked as Eligible under LastMileDrain!
+	creds := []vault.StoredCredential{
+		{Email: "active@example.com", Tier: "PRO", Status: "on", RefreshToken: "r0"},
+		{Email: "dying-14pct@example.com", Tier: "PRO", Status: "on", RefreshToken: "r1"},
+	}
+	qMap := map[string]switcher.AccountQuota{
+		"active@example.com":      {Email: "active@example.com", WeeklyFraction: 0.05, FiveHourFraction: 0.05},
+		"dying-14pct@example.com": {Email: "dying-14pct@example.com", WeeklyFraction: 0.14, FiveHourFraction: 0.80, WeeklyReset: now.Add(2 * time.Hour).Format(time.RFC3339)},
+	}
+	cands := switcher.RankCandidates(creds, qMap, nil, "active@example.com", cfg)
+	if len(cands) != 1 || cands[0].Email != "dying-14pct@example.com" || !cands[0].Eligible {
+		t.Fatalf("expected 14%% candidate with 2h until Weekly Reset to be unlocked as Eligible for Last-Mile Drain, got %+v", cands)
+	}
+}

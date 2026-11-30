@@ -131,7 +131,7 @@
         </svg>
         <div>
           <h1>⚡ AGY Auto Switcher · Pure-Go Control Center</h1>
-          <p>100% Native Go Engine — Không phụ thuộc nhị phân đóng, cấu hình động thời gian thực, ưu tiên Tuần cao → 5h cao</p>
+          <p>100% Native Go Engine — Tối ưu hóa toàn bộ Quota &amp; Thời gian Reset (Smart EDF Burn-Rate + 5h Pipeline)</p>
         </div>
       </div>
       <div class="row">
@@ -170,9 +170,9 @@
             <input type="checkbox" id="cfgAutoSwitch" onchange="saveSwitcherConfig()">
             <span><b>Tự động chuyển</b> khi chạm ngưỡng</span>
           </label>
-          <label class="toggle-lbl">
-            <input type="checkbox" id="cfgPreferWeekly" onchange="saveSwitcherConfig()">
-            <span><b>Ưu tiên Quota Tuần cao → 5h cao</b></span>
+          <label class="toggle-lbl" title="Tự động hạ ngưỡng cắt xuống ~6% khi tài khoản còn < 6h trước giờ Reset Tuần (hoặc < 45p trước Reset 5h khi bình Tuần >= 35%) để vét hết quota trước khi Google làm mới">
+            <input type="checkbox" id="cfgLastMileDrain" onchange="saveSwitcherConfig()">
+            <span><b>Vét cạn phút chót</b> (&lt;6h Tuần / &lt;45p 5h)</span>
           </label>
           <label class="toggle-lbl">
             <input type="checkbox" id="cfgAutoResume" onchange="saveSwitcherConfig()">
@@ -180,8 +180,15 @@
           </label>
         </div>
         <div class="row" style="margin-top:12px;">
-          <label style="font-size:12.5px;color:#cbd5e1;">Ngưỡng chuyển tự động (%):
-            <input type="number" id="cfgThresholdPct" min="2" max="95" step="1" value="20" style="width:72px;margin-left:6px;">
+          <label style="font-size:12.5px;color:#cbd5e1;display:inline-flex;align-items:center;gap:6px;">Chiến lược ưu tiên:
+            <select id="cfgRankStrategy" onchange="saveSwitcherConfig()" style="padding:7px 10px;font-size:12.5px;">
+              <option value="smart_burn">🔥 Tối ưu hạn Reset (Smart Burn-Rate)</option>
+              <option value="weekly_first">📊 Cổ điển: Tuần cao → 5h cao</option>
+              <option value="fiveh_first">⚡ Cổ điển: 5h cao → Tuần cao</option>
+            </select>
+          </label>
+          <label style="font-size:12.5px;color:#cbd5e1;">Ngưỡng (%):
+            <input type="number" id="cfgThresholdPct" min="2" max="95" step="1" value="20" style="width:68px;margin-left:5px;">
           </label>
           <button class="btn-secondary" style="padding:7px 14px;" onclick="saveSwitcherConfig()">💾 Lưu</button>
         </div>
@@ -192,7 +199,7 @@
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
         <div>
           <h2 style="margin:0;">📊 Danh sách Tài khoản &amp; Xếp hạng Ưu tiên (<span id="authCount">0</span>)</h2>
-          <p class="desc" style="margin:4px 0 0;">Tự động xếp hạng ưu tiên: <b style="color:#7dd3fc;">Gói → Quota Tuần cao → Quota 5h cao</b>. Nút <b>[⚡ Chuyển]</b> luôn chạy ngay lập tức.</p>
+          <p class="desc" style="margin:4px 0 0;" id="rankingDescLabel">Tự động xếp hạng tối ưu: <b style="color:#7dd3fc;">Gói → Áp lực đốt trước giờ Reset Tuần (% / ngày) + Đệm thông thoáng bình 5h</b>.</p>
         </div>
       </div>
 
@@ -453,9 +460,23 @@
 
         if (sw.config && !configDirty) {
           document.getElementById('cfgAutoSwitch').checked = !!sw.config.auto_switch_enabled;
-          document.getElementById('cfgPreferWeekly').checked = !!sw.config.prefer_high_weekly;
+          document.getElementById('cfgLastMileDrain').checked = sw.config.last_mile_drain !== false;
           document.getElementById('cfgAutoResume').checked = !!sw.config.auto_resume_stalled;
           document.getElementById('cfgThresholdPct').value = Math.round((sw.config.quota_threshold || 0.20) * 100);
+          const stratEl = document.getElementById('cfgRankStrategy');
+          if (stratEl) {
+            stratEl.value = sw.config.smart_burn_rate ? 'smart_burn' : (sw.config.prefer_high_weekly ? 'weekly_first' : 'fiveh_first');
+          }
+        }
+        const descEl = document.getElementById('rankingDescLabel');
+        if (descEl && sw.config) {
+          if (sw.config.smart_burn_rate) {
+            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#38bdf8;">🔥 Smart Burn-Rate</b> (Ưu tiên đốt tài khoản sắp đến hạn Reset Tuần + Đệm bình 5h chống gián đoạn' + (sw.config.last_mile_drain ? ' + Vét cạn phút chót ~6%' : '') + ').';
+          } else if (sw.config.prefer_high_weekly) {
+            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#7dd3fc;">📊 Cổ điển (Gói → Quota Tuần cao → Quota 5h cao)</b>.';
+          } else {
+            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#7dd3fc;">⚡ Cổ điển (Gói → Quota 5h cao → Quota Tuần cao)</b>.';
+          }
         }
 
         const list = sw.accounts || [];
@@ -468,6 +489,7 @@
         const sig = JSON.stringify({
           busy: switchingBusy,
           pool: effPool,
+          smart: !!(sw.config && sw.config.smart_burn_rate),
           rows: list.map(a => [
             a.email, a.tier, a.status, a.is_active, a.eligible,
             Math.round((a.weekly_fraction ?? 0) * 100),
@@ -476,6 +498,7 @@
             Math.round((a.claude_five_hour_fraction ?? 1) * 100),
             a.weekly_reset || '', a.five_hour_reset || '',
             a.claude_weekly_reset || '', a.claude_five_hour_reset || '',
+            a.priority_hint || '', a.smart_score || 0,
             a.ai_credits_amount || 0, a.ai_credits_min_use || 50,
             (healthMap[(a.email || '').toLowerCase()] || {}).status || ''
           ])
@@ -499,6 +522,11 @@
                 stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
               } else {
                 stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
+              }
+              if (a.priority_hint && a.status !== 'off' && th.status !== 'revoked') {
+                const hintColor = a.priority_hint.startsWith('🔥') ? '#fb923c' : (a.priority_hint.startsWith('⚡') ? '#38bdf8' : '#94a3b8');
+                const hintTitle = 'Áp lực cần đốt trước giờ Reset Tuần: ' + (a.burn_rate_pct_per_day || 0) + '%/ngày · Điểm ưu tiên Smart: ' + (a.smart_score || 0);
+                stBadgeHtml += '<div style="font-size:11px;font-weight:600;color:' + hintColor + ';margin-top:3px;" title="' + hintTitle + '">' + a.priority_hint + '</div>';
               }
 
               const aiCr = a.ai_credits_amount || 0;
@@ -547,9 +575,12 @@
     async function saveSwitcherConfig() {
       configDirty = false;
       const pct = parseFloat(document.getElementById('cfgThresholdPct').value || '20');
+      const strat = (document.getElementById('cfgRankStrategy') || {}).value || 'smart_burn';
       const payload = {
         auto_switch_enabled: document.getElementById('cfgAutoSwitch').checked,
-        prefer_high_weekly: document.getElementById('cfgPreferWeekly').checked,
+        smart_burn_rate: strat === 'smart_burn',
+        prefer_high_weekly: strat !== 'fiveh_first',
+        last_mile_drain: document.getElementById('cfgLastMileDrain').checked,
         auto_resume_stalled: document.getElementById('cfgAutoResume').checked,
         quota_threshold: Math.max(0.02, Math.min(0.95, pct / 100.0)),
         quota_pool_mode: 'auto'
@@ -564,7 +595,8 @@
         showToast('❌ ' + (data.error || 'Lưu cấu hình thất bại'), true);
         return;
       }
-      showToast('⚙️ Đã lưu cấu hình: ngưỡng ' + Math.round(data.quota_threshold * 100) + '%, ưu tiên ' + (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao') + '.', false);
+      const modeName = data.smart_burn_rate ? '🔥 Smart Burn-Rate (Tối ưu hạn Reset)' : (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao');
+      showToast('⚙️ Đã áp dụng: ' + modeName + ' · ngưỡng ' + Math.round(data.quota_threshold * 100) + '%' + (data.last_mile_drain ? ' · Vét cạn phút chót BẬT' : '') + '.', false);
       refreshStatus();
     }
 

@@ -24,18 +24,22 @@ type Config struct {
 	QuotaThreshold      float64 `json:"quota_threshold"`
 	LowCreditsThreshold int     `json:"low_credits_threshold"`
 	PreferHighWeekly    bool    `json:"prefer_high_weekly"`
+	SmartBurnRate       bool    `json:"smart_burn_rate"`
+	LastMileDrain       bool    `json:"last_mile_drain"`
 	QuotaPoolMode       string  `json:"quota_pool_mode"`
 	AutoResumeStalled   bool    `json:"auto_resume_stalled"`
 	PollIntervalSec     int     `json:"poll_interval_sec"`
 }
 
-// DefaultConfig returns the standard Pure-Go switcher configuration (20% threshold, Weekly DESC -> 5h DESC, auto pool).
+// DefaultConfig returns the standard Pure-Go switcher configuration (20% threshold, Smart Burn-Rate + Last-Mile Drain enabled, auto pool).
 func DefaultConfig() Config {
 	return Config{
 		AutoSwitchEnabled:   true,
 		QuotaThreshold:      0.20,
 		LowCreditsThreshold: 50,
 		PreferHighWeekly:    true,
+		SmartBurnRate:       true,
+		LastMileDrain:       true,
 		QuotaPoolMode:       PoolModeAuto,
 		AutoResumeStalled:   true,
 		PollIntervalSec:     180,
@@ -90,7 +94,7 @@ func NewConfigStore(path string) *ConfigStore {
 	}
 	if path != "" {
 		if raw, err := os.ReadFile(path); err == nil {
-			var loaded Config
+			loaded := DefaultConfig()
 			if json.Unmarshal(raw, &loaded) == nil {
 				cs.cfg = normalizeConfig(loaded)
 			}

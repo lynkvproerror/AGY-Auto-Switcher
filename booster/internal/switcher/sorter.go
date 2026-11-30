@@ -1,6 +1,7 @@
 package switcher
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -88,10 +89,14 @@ type Candidate struct {
 	FiveHourReset          string    `json:"five_hour_reset,omitempty"`
 	ClaudeWeeklyReset      string    `json:"claude_weekly_reset,omitempty"`
 	ClaudeFiveHourReset    string    `json:"claude_five_hour_reset,omitempty"`
+	BurnRatePctPerDay      float64   `json:"burn_rate_pct_per_day,omitempty"`
+	SmartScore             float64   `json:"smart_score,omitempty"`
+	PriorityHint           string    `json:"priority_hint,omitempty"`
 	LastUpdated            time.Time `json:"last_updated,omitempty"`
 	IsActive               bool      `json:"is_active"`
 	Eligible               bool      `json:"eligible"`
 	SkipReason             string    `json:"skip_reason,omitempty"`
+	runwayTier             int
 }
 
 // ResolveEffectivePool maps Config.QuotaPoolMode + the IDE's active model pool ("gemini"|"claude") to "gemini", "claude", or "both".
@@ -156,17 +161,110 @@ func compareWindowPair(wkA, fhA, wkB, fhB float64, preferHighWeekly bool) (decid
 	return false, false
 }
 
-func compareCandidatesForPool(a, b Candidate, preferHighWeekly bool, pool string) bool {
+func poolWindowDetailsForCandidate(c Candidate, pool string) (pWk, pFh float64, pWkReset, pFhReset string) {
+	switch pool {
+	case PoolModeClaude:
+		return c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset
+	case PoolModeBoth:
+		if math.Min(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction) < math.Min(c.WeeklyFraction, c.FiveHourFraction) {
+			return c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset
+		}
+		return c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset
+	default:
+		return c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset
+	}
+}
+
+func computeSmartMetricsAt(c *Candidate, pool string, cfg Config, now time.Time) {
+	pWk, pFh, pWkReset, pFhReset := poolWindowDetailsForCandidate(*c, pool)
+
+	hrsWk := 168.0
+	hasOpenWk := false
+	if tWk, ok := ParseResetTimestamp(pWkReset); ok {
+		hasOpenWk = true
+		hrsWk = tWk.Sub(now).Hours()
+		if hrsWk < 0.5 {
+			hrsWk = 0.5
+		}
+	}
+	burnPerDay := (pWk * 100.0) / (hrsWk / 24.0)
+	c.BurnRatePctPerDay = math.Round(burnPerDay*10) / 10
+
+	hrsFh := math.Inf(1)
+	if tFh, ok := ParseResetTimestamp(pFhReset); ok {
+		hrsFh = tFh.Sub(now).Hours()
+	}
+
+	entryFloor := math.Min(0.50, math.Max(cfg.QuotaThreshold+0.12, 0.32))
+	isLastMileWk := hasOpenWk && hrsWk <= 6.0 && pWk > 0.06 && pFh > 0.06
+	if pFh >= entryFloor || isLastMileWk {
+		c.runwayTier = 1
+	} else {
+		c.runwayTier = 0
+	}
+
+	score := burnPerDay * (0.85 + 0.15*pFh)
+	if !hasOpenWk && pWk >= 0.999 {
+		// Gently conserve pristine 100% accounts whose 7-day timer hasn't started yet
+		score *= 0.92
+	}
+	has5hHarvest := hrsFh > 0 && hrsFh <= 1.0 && pFh >= entryFloor && pWk >= entryFloor
+	if has5hHarvest {
+		score += 10.0 * (1.0 - hrsFh/1.0)
+	}
+	if isLastMileWk {
+		score += 50.0
+	}
+	c.SmartScore = math.Round(score*100) / 100
+
+	switch {
+	case isLastMileWk:
+		c.PriorityHint = "🔥 Vét tuần <6h"
+	case has5hHarvest:
+		c.PriorityHint = fmt.Sprintf("⚡ Vét 5h · %.0f%%/ngày", c.BurnRatePctPerDay)
+	case c.runwayTier == 0 && pFh > 0:
+		c.PriorityHint = fmt.Sprintf("⏳ Hồi 5h · %.0f%%/ngày", c.BurnRatePctPerDay)
+	case !hasOpenWk && pWk >= 0.999:
+		c.PriorityHint = "🛡️ Chưa khui tuần"
+	case c.BurnRatePctPerDay >= 16.0:
+		c.PriorityHint = fmt.Sprintf("🔥 %.1f%%/ngày", c.BurnRatePctPerDay)
+	default:
+		c.PriorityHint = fmt.Sprintf("%.1f%%/ngày", c.BurnRatePctPerDay)
+	}
+}
+
+func isCandidateLastMileEligible(c Candidate, pool string, now time.Time) bool {
+	pWk, pFh, pWkReset, _ := poolWindowDetailsForCandidate(c, pool)
+	if pWk <= 0.08 || pFh <= 0.08 {
+		return false
+	}
+	tWk, ok := ParseResetTimestamp(pWkReset)
+	if !ok {
+		return false
+	}
+	rem := tWk.Sub(now)
+	return rem > 0 && rem <= 6*time.Hour
+}
+
+func compareCandidatesForPoolWithConfig(a, b Candidate, cfg Config, pool string) bool {
 	ta, tb := tierRank(a.Tier), tierRank(b.Tier)
 	if ta != tb {
 		return ta > tb
 	}
+	if cfg.SmartBurnRate {
+		if a.runwayTier != b.runwayTier {
+			return a.runwayTier > b.runwayTier
+		}
+		if math.Abs(a.SmartScore-b.SmartScore) > 1e-4 {
+			return a.SmartScore > b.SmartScore
+		}
+	}
 	pWkA, pFhA, sWkA, sFhA := poolMetricsForCandidate(a, pool)
 	pWkB, pFhB, sWkB, sFhB := poolMetricsForCandidate(b, pool)
-	if ok, res := compareWindowPair(pWkA, pFhA, pWkB, pFhB, preferHighWeekly); ok {
+	if ok, res := compareWindowPair(pWkA, pFhA, pWkB, pFhB, cfg.PreferHighWeekly); ok {
 		return res
 	}
-	if ok, res := compareWindowPair(sWkA, sFhA, sWkB, sFhB, preferHighWeekly); ok {
+	if ok, res := compareWindowPair(sWkA, sFhA, sWkB, sFhB, cfg.PreferHighWeekly); ok {
 		return res
 	}
 	if a.AICreditsAmount != b.AICreditsAmount {
@@ -219,6 +317,7 @@ func BuildAccountViewsForPool(
 ) []Candidate {
 	pool := ResolveEffectivePool(cfg.QuotaPoolMode, activeModelPool)
 	activeNorm := strings.ToLower(strings.TrimSpace(activeEmail))
+	now := time.Now().UTC()
 	out := make([]Candidate, 0, len(creds))
 
 	for _, c := range creds {
@@ -278,6 +377,8 @@ func BuildAccountViewsForPool(
 			Eligible:               true,
 		}
 
+		computeSmartMetricsAt(&cand, pool, cfg, now)
+
 		switch {
 		case cand.IsActive:
 			cand.Eligible = false
@@ -291,7 +392,7 @@ func BuildAccountViewsForPool(
 		case health != nil && health[email].Status == vault.HealthRevoked:
 			cand.Eligible = false
 			cand.SkipReason = "token_revoked"
-		case hasQ && isBelowPoolThreshold(wk, fh, cwk, cfh, cfg.QuotaThreshold, pool):
+		case hasQ && isBelowPoolThreshold(wk, fh, cwk, cfh, cfg.QuotaThreshold, pool) && !(cfg.LastMileDrain && isCandidateLastMileEligible(cand, pool, now)):
 			cand.Eligible = false
 			cand.SkipReason = "below_threshold"
 		}
@@ -306,7 +407,7 @@ func BuildAccountViewsForPool(
 		if out[i].Eligible != out[j].Eligible {
 			return out[i].Eligible
 		}
-		return compareCandidatesForPool(out[i], out[j], cfg.PreferHighWeekly, pool)
+		return compareCandidatesForPoolWithConfig(out[i], out[j], cfg, pool)
 	})
 	return out
 }
@@ -374,7 +475,7 @@ func RankCandidatesForPoolAndModels(
 		if ca != cb {
 			return ca
 		}
-		return compareCandidatesForPool(a, b, cfg.PreferHighWeekly, pool)
+		return compareCandidatesForPoolWithConfig(a, b, cfg, pool)
 	}
 	sort.SliceStable(eligible, func(i, j int) bool {
 		return lessFn(eligible[i], eligible[j])

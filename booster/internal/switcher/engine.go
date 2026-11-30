@@ -1035,6 +1035,17 @@ func EvaluateAutoSwitchTriggerWithCounts(
 	}
 
 	plan := ComputeAdaptiveSwitchPlan(cfg, activeAgents, activeSubagents, frac)
+	if hasQuota && IsLastMileDrainWindowAt(quota, effectivePool, cfg, time.Now().UTC()) {
+		base := cfg.QuotaThreshold
+		if base <= 0 {
+			base = 0.20
+		}
+		extraHeadroom := math.Max(0, plan.EffectiveThreshold-base)
+		drainFloor := math.Min(0.10, 0.06+extraHeadroom*0.5)
+		if drainFloor < plan.EffectiveThreshold {
+			plan.EffectiveThreshold = drainFloor
+		}
+	}
 	if hasFrac && frac <= plan.EffectiveThreshold {
 		switch effectivePool {
 		case PoolModeClaude:
@@ -1046,6 +1057,39 @@ func EvaluateAutoSwitchTriggerWithCounts(
 		}
 	}
 	return effectivePool, ""
+}
+
+// IsLastMileDrainWindowAt reports whether the active account's evaluated pool is inside a safe "Last-Mile Drain"
+// window (< 6h until Weekly Reset, or < 45m until 5h Reset while Weekly remains plentiful >= 35%), allowing quota
+// to be consumed down to ~6% right before Google resets the bucket back to 100%.
+func IsLastMileDrainWindowAt(quota AccountQuota, effectivePool string, cfg Config, now time.Time) bool {
+	if !cfg.LastMileDrain {
+		return false
+	}
+	checkOne := func(wk float64, wkReset, fhReset string) bool {
+		if tWk, ok := ParseResetTimestamp(wkReset); ok {
+			rem := tWk.Sub(now)
+			if rem > 0 && rem <= 6*time.Hour {
+				return true
+			}
+		}
+		if tFh, ok := ParseResetTimestamp(fhReset); ok {
+			remFh := tFh.Sub(now)
+			if remFh > 0 && remFh <= 45*time.Minute && wk >= math.Max(cfg.QuotaThreshold+0.15, 0.35) {
+				return true
+			}
+		}
+		return false
+	}
+	switch effectivePool {
+	case PoolModeClaude:
+		return checkOne(quota.ClaudeWeeklyFraction, quota.ClaudeWeeklyReset, quota.ClaudeFiveHourReset)
+	case PoolModeBoth:
+		return checkOne(quota.WeeklyFraction, quota.WeeklyReset, quota.FiveHourReset) &&
+			checkOne(quota.ClaudeWeeklyFraction, quota.ClaudeWeeklyReset, quota.ClaudeFiveHourReset)
+	default:
+		return checkOne(quota.WeeklyFraction, quota.WeeklyReset, quota.FiveHourReset)
+	}
 }
 
 // ReconcilePinnedAccount detects when a stale in-memory token refresh callback (AuthClient.onTokenRefreshed)

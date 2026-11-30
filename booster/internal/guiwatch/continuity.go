@@ -32,9 +32,10 @@ type ContinuityStatus struct {
 	Events            []ContinuityEvent `json:"events"`
 }
 
-// ContinuityConfig configures RAM identity polling and conditional continuation dispatch.
+// ContinuityConfig configures pre-switch thread snapshotting, RAM identity polling, and conditional continuation dispatch.
 type ContinuityConfig struct {
 	DaemonDir      string
+	BrainDir       string
 	IsProcessAlive func(uint32) bool
 	HistoryDirs    []string
 	VerifyTimeout  time.Duration
@@ -44,7 +45,8 @@ type ContinuityConfig struct {
 	ResumePrompt   string
 }
 
-type activeThreadRecord struct {
+// ActiveThreadRecord represents an active, mid-turn, or error-interrupted agent thread captured before switching.
+type ActiveThreadRecord struct {
 	ThreadID string `json:"thread_id"`
 	Model    string `json:"model"`
 	Reason   string `json:"reason"`
@@ -52,15 +54,16 @@ type activeThreadRecord struct {
 
 type activeThreadsSnapshot struct {
 	Timestamp     string               `json:"timestamp"`
-	ActiveThreads []activeThreadRecord `json:"active_threads"`
+	ActiveThreads []ActiveThreadRecord `json:"active_threads"`
 }
 
-// ContinuityCoordinator verifies newly loaded account identity in Language Server RAM and
-// selectively wakes stalled or quota-interrupted conversations without duplicating active ones.
+// ContinuityCoordinator snapshots active/interrupted threads prior to LS recycle, verifies newly loaded
+// account identity in Language Server RAM, and wakes interrupted conversations on the new account.
 type ContinuityCoordinator struct {
 	cfg ContinuityConfig
 
 	mu                sync.RWMutex
+	pendingThreads    []ActiveThreadRecord
 	lastTargetEmail   string
 	lastVerifiedEmail string
 	lastSwitchAt      time.Time
@@ -73,6 +76,9 @@ func NewContinuityCoordinator(cfg ContinuityConfig) *ContinuityCoordinator {
 	if strings.TrimSpace(cfg.DaemonDir) == "" {
 		cfg.DaemonDir = idlegate.DefaultDaemonDir()
 	}
+	if strings.TrimSpace(cfg.BrainDir) == "" {
+		cfg.BrainDir = idlegate.DefaultBrainDir()
+	}
 	if cfg.IsProcessAlive == nil {
 		cfg.IsProcessAlive = idlegate.IsProcessAlive
 	}
@@ -83,7 +89,7 @@ func NewContinuityCoordinator(cfg ContinuityConfig) *ContinuityCoordinator {
 		cfg.PollInterval = 400 * time.Millisecond
 	}
 	if cfg.SettleDelay <= 0 {
-		cfg.SettleDelay = 2500 * time.Millisecond
+		cfg.SettleDelay = 1800 * time.Millisecond
 	}
 	if cfg.SnapshotMaxAge <= 0 {
 		cfg.SnapshotMaxAge = 3 * time.Minute
@@ -118,15 +124,127 @@ func (c *ContinuityCoordinator) Status() ContinuityStatus {
 	}
 }
 
+// CapturePreSwitchSnapshot inspects live Language Server trajectories and recent conversation transcripts
+// BEFORE recycling language_server.exe, saving active/interrupted threads both in memory and to HistoryDirs.
+func (c *ContinuityCoordinator) CapturePreSwitchSnapshot(ctx context.Context) []ActiveThreadRecord {
+	if c == nil {
+		return nil
+	}
+	now := time.Now()
+	byID := map[string]ActiveThreadRecord{}
+	var activeModelID string
+
+	hubs := idlegate.ParseLiveDaemonHubs(c.cfg.DaemonDir, c.cfg.IsProcessAlive)
+	for _, hub := range hubs {
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+		if activeModelID == "" {
+			mCtx, cancelM := context.WithTimeout(ctx, 1200*time.Millisecond)
+			if mID, _, err := idlegate.QuerySupportedModelIDsRPC(mCtx, baseURL, hub.CSRFToken); err == nil && mID != "" {
+				activeModelID = mID
+			}
+			cancelM()
+		}
+		tCtx, cancelT := context.WithTimeout(ctx, 1200*time.Millisecond)
+		ids, err := idlegate.QueryCascadeTrajectoriesRPC(tCtx, baseURL, hub.CSRFToken, now.Add(-30*time.Minute))
+		cancelT()
+		if err == nil {
+			for _, id := range ids {
+				byID[id] = ActiveThreadRecord{
+					ThreadID: id,
+					Model:    activeModelID,
+					Reason:   "running",
+				}
+			}
+		}
+	}
+
+	for id, reason := range idlegate.ScanInterruptedBrainConversations(c.cfg.BrainDir, now, 15*time.Minute) {
+		if _, exists := byID[id]; !exists {
+			byID[id] = ActiveThreadRecord{
+				ThreadID: id,
+				Model:    activeModelID,
+				Reason:   reason,
+			}
+		}
+	}
+
+	var out []ActiveThreadRecord
+	for _, rec := range byID {
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ThreadID < out[j].ThreadID })
+
+	c.mu.Lock()
+	c.pendingThreads = append([]ActiveThreadRecord(nil), out...)
+	c.appendEventLocked("PRE_SWITCH_SNAPSHOT", "", fmt.Sprintf("Đã chụp %d phiên hoạt động/gián đoạn trước khi chuyển tài khoản", len(out)))
+	c.mu.Unlock()
+
+	if len(out) > 0 && len(c.cfg.HistoryDirs) > 0 {
+		snap := activeThreadsSnapshot{
+			Timestamp:     now.Format("2006-01-02 15:04:05"),
+			ActiveThreads: out,
+		}
+		if raw, err := json.MarshalIndent(snap, "", "  "); err == nil {
+			fname := fmt.Sprintf("%s_%03d_active_threads.json", now.Format("2006-01-02-15-04-05"), now.Nanosecond()/1e6)
+			for _, dir := range c.cfg.HistoryDirs {
+				if strings.TrimSpace(dir) == "" || os.MkdirAll(dir, 0o700) != nil {
+					continue
+				}
+				dst := filepath.Join(dir, fname)
+				tmp := dst + ".tmp"
+				if os.WriteFile(tmp, raw, 0o600) == nil {
+					_ = os.Rename(tmp, dst)
+				}
+				pruneSnapshotDir(dir, 12)
+			}
+		}
+	}
+
+	return out
+}
+
+func pruneSnapshotDir(dir string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), "_active_threads.json") {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) <= keep {
+		return
+	}
+	sort.Strings(names)
+	for _, old := range names[:len(names)-keep] {
+		_ = os.Remove(filepath.Join(dir, old))
+	}
+}
+
 // HandleSwitchTransition verifies targetEmail in the restarted Language Server and resumes any
-// stalled snapshotted conversations once Antigravity Hub finishes native recovery.
+// snapshotted conversations once Antigravity Hub finishes native recovery.
 func (c *ContinuityCoordinator) HandleSwitchTransition(ctx context.Context, targetEmail string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	pending := append([]ActiveThreadRecord(nil), c.pendingThreads...)
+	c.pendingThreads = nil
+	c.mu.Unlock()
+	c.HandleSwitchTransitionWithThreads(ctx, targetEmail, pending)
+}
+
+// HandleSwitchTransitionWithThreads verifies targetEmail in Language Server RAM and resumes explicitThreads
+// (merged with any recent disk snapshot) using model IDs validated against the newly loaded account.
+func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Context, targetEmail string, explicitThreads []ActiveThreadRecord) {
 	if c == nil || strings.TrimSpace(targetEmail) == "" {
 		return
 	}
 	now := time.Now()
 	c.mu.Lock()
-	if strings.EqualFold(c.lastTargetEmail, targetEmail) && !c.lastSwitchAt.IsZero() && now.Sub(c.lastSwitchAt) < 4*time.Second {
+	if strings.EqualFold(c.lastTargetEmail, targetEmail) && !c.lastSwitchAt.IsZero() && now.Sub(c.lastSwitchAt) < 2*time.Second && len(explicitThreads) == 0 {
 		c.mu.Unlock()
 		return
 	}
@@ -155,7 +273,7 @@ func (c *ContinuityCoordinator) HandleSwitchTransition(ctx context.Context, targ
 	c.appendEventLocked("RAM_VERIFIED", targetEmail, fmt.Sprintf("Đã xác thực %s đang chạy trên Language Server PID %d (port %d)", verifiedEmail, hub.PID, hub.HTTPPort))
 	c.mu.Unlock()
 
-	// Allow Antigravity Hub's native restart recovery notice to wake active turns before checking statuses.
+	// Allow Antigravity Hub's native restart recovery to settle before checking trajectory statuses.
 	timer := time.NewTimer(c.cfg.SettleDelay)
 	select {
 	case <-ctx.Done():
@@ -164,7 +282,7 @@ func (c *ContinuityCoordinator) HandleSwitchTransition(ctx context.Context, targ
 	case <-timer.C:
 	}
 
-	threads := loadLatestActiveThreads(c.cfg.HistoryDirs, time.Now().Add(-c.cfg.SnapshotMaxAge))
+	threads := mergeThreadLists(explicitThreads, loadLatestActiveThreads(c.cfg.HistoryDirs, time.Now().Add(-c.cfg.SnapshotMaxAge)))
 	if len(threads) == 0 {
 		c.recordOutcome("NO_ACTIVE_THREADS", targetEmail, verifiedEmail, "Không có phiên cần đánh thức sau khi chuyển")
 		return
@@ -173,10 +291,10 @@ func (c *ContinuityCoordinator) HandleSwitchTransition(ctx context.Context, targ
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
 	rpcCtx, cancelRPC := context.WithTimeout(ctx, 5*time.Second)
 	trajs, trajErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(rpcCtx, baseURL, hub.CSRFToken)
+	newActiveModel, supportedModels, _ := idlegate.QuerySupportedModelIDsRPC(rpcCtx, baseURL, hub.CSRFToken)
 	cancelRPC()
 	if trajErr != nil {
-		c.recordOutcome("TRAJECTORY_QUERY_FAILED", targetEmail, verifiedEmail, trajErr.Error())
-		return
+		trajs = map[string]idlegate.TrajectoryInfo{}
 	}
 
 	resumedCount := 0
@@ -190,7 +308,9 @@ func (c *ContinuityCoordinator) HandleSwitchTransition(ctx context.Context, targ
 			c.recordEvent("AUTO_RESUME_SKIPPED_ALREADY_RUNNING", targetEmail, fmt.Sprintf("Thread %s đang tự chạy (%s) — giữ nguyên", th.ThreadID, info.Status))
 			continue
 		}
-		if err := resumeSingleThread(ctx, baseURL, hub.CSRFToken, th, c.cfg.ResumePrompt); err != nil {
+		resolvedModel := resolveCompatibleModel(th.Model, newActiveModel, supportedModels)
+		th.Model = resolvedModel
+		if err := resumeSingleThreadWithRetry(ctx, baseURL, hub.CSRFToken, th, c.cfg.ResumePrompt); err != nil {
 			c.recordEvent("AUTO_RESUME_FAILED", targetEmail, fmt.Sprintf("Thread %s lỗi gửi tiếp tục: %v", th.ThreadID, err))
 			continue
 		}
@@ -206,11 +326,55 @@ func (c *ContinuityCoordinator) HandleSwitchTransition(ctx context.Context, targ
 	)
 }
 
-func resumeSingleThread(ctx context.Context, baseURL string, csrfToken string, th activeThreadRecord, prompt string) error {
-	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	_ = idlegate.LoadTrajectoryRPC(callCtx, baseURL, csrfToken, th.ThreadID)
-	return idlegate.SendUserCascadeMessageRPC(callCtx, baseURL, csrfToken, th.ThreadID, prompt, th.Model)
+func resolveCompatibleModel(requested string, newActive string, supported map[string]bool) string {
+	req := strings.TrimSpace(requested)
+	if req != "" && (len(supported) == 0 || supported[req]) {
+		return req
+	}
+	if act := strings.TrimSpace(newActive); act != "" {
+		return act
+	}
+	return req
+}
+
+func mergeThreadLists(primary []ActiveThreadRecord, secondary []ActiveThreadRecord) []ActiveThreadRecord {
+	seen := map[string]bool{}
+	var out []ActiveThreadRecord
+	for _, list := range [][]ActiveThreadRecord{primary, secondary} {
+		for _, th := range list {
+			id := strings.TrimSpace(th.ThreadID)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			th.ThreadID = id
+			out = append(out, th)
+		}
+	}
+	return out
+}
+
+func resumeSingleThreadWithRetry(ctx context.Context, baseURL string, csrfToken string, th ActiveThreadRecord, prompt string) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		_ = idlegate.SmartFocusConversationRPC(callCtx, baseURL, csrfToken, th.ThreadID)
+		_ = idlegate.LoadTrajectoryRPC(callCtx, baseURL, csrfToken, th.ThreadID)
+		err := idlegate.SendUserCascadeMessageRPC(callCtx, baseURL, csrfToken, th.ThreadID, prompt, th.Model)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if attempt == 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+			}
+			continue
+		}
+		return err
+	}
+	return nil
 }
 
 func isResumableThreadReason(reason string) bool {
@@ -222,7 +386,7 @@ func isResumableThreadReason(reason string) bool {
 	}
 }
 
-func loadLatestActiveThreads(dirs []string, cutoff time.Time) []activeThreadRecord {
+func loadLatestActiveThreads(dirs []string, cutoff time.Time) []ActiveThreadRecord {
 	type fileCand struct {
 		path  string
 		mtime time.Time
@@ -258,18 +422,7 @@ func loadLatestActiveThreads(dirs []string, cutoff time.Time) []activeThreadReco
 	if json.Unmarshal(raw, &snap) != nil {
 		return nil
 	}
-	seen := map[string]bool{}
-	var out []activeThreadRecord
-	for _, th := range snap.ActiveThreads {
-		id := strings.TrimSpace(th.ThreadID)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		th.ThreadID = id
-		out = append(out, th)
-	}
-	return out
+	return mergeThreadLists(snap.ActiveThreads, nil)
 }
 
 func (c *ContinuityCoordinator) recordEvent(action, targetEmail, detail string) {
@@ -291,7 +444,7 @@ func (c *ContinuityCoordinator) recordOutcome(outcome, targetEmail, verifiedEmai
 func (c *ContinuityCoordinator) appendEventLocked(action, targetEmail, detail string) {
 	c.events = append(c.events, ContinuityEvent{
 		Timestamp:   time.Now(),
-		Action:      action,
+		Action      : action,
 		TargetEmail: targetEmail,
 		Detail:      detail,
 	})

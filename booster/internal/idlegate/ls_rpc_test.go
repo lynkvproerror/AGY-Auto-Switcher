@@ -360,6 +360,66 @@ func TestQueryUserStatusSummaryRPC_ExtractsGoogleAICreditsAndActiveClaudeVsGemin
 	}
 }
 
+func TestWaitForAccountEmailAcrossHubsExcluding_IgnoresExcludedPIDAndSelfHealsStaleHub(t *testing.T) {
+	daemonDir := t.TempDir()
+	phase := 1
+
+	srvOld := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Even if excluded PID 111 responds with target@example.com, it MUST be ignored!
+		_ = json.NewEncoder(w).Encode(map[string]any{"userStatus": map[string]any{"email": "target@example.com"}})
+	}))
+	defer srvOld.Close()
+
+	srvNew := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if phase == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"userStatus": map[string]any{"email": "stale@example.com"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"userStatus": map[string]any{"email": "target@example.com"}})
+	}))
+	defer srvNew.Close()
+
+	_, portOld, _ := net.SplitHostPort(mustParseURL(t, srvOld.URL).Host)
+	_, portNew, _ := net.SplitHostPort(mustParseURL(t, srvNew.URL).Host)
+
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_old.json"), []byte(fmt.Sprintf(`{"pid":111,"httpPort":%s,"csrfToken":"c1"}`, portOld)), 0o600)
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_new.json"), []byte(fmt.Sprintf(`{"pid":222,"httpPort":%s,"csrfToken":"c2"}`, portNew)), 0o600)
+
+	healed := 0
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	hub, email, err := WaitForAccountEmailAcrossHubsExcluding(
+		ctx,
+		daemonDir,
+		func(pid uint32) bool { return pid == 111 || pid == 222 || pid == 333 },
+		map[uint32]bool{111: true},
+		"target@example.com",
+		15*time.Millisecond,
+		func(staleHub LanguageServerHub, gotEmail string) {
+			healed++
+			phase = 2
+			_ = os.Remove(filepath.Join(daemonDir, "hub_new.json"))
+			_ = os.WriteFile(filepath.Join(daemonDir, "hub_healed.json"), []byte(fmt.Sprintf(`{"pid":333,"httpPort":%s,"csrfToken":"c3"}`, portNew)), 0o600)
+		},
+	)
+	if err != nil {
+		t.Fatalf("WaitForAccountEmailAcrossHubsExcluding failed: %v", err)
+	}
+	if healed != 1 || hub.PID != 333 || email != "target@example.com" {
+		t.Fatalf("expected healed=1 PID=333 target@example.com, got healed=%d hub=%+v email=%s", healed, hub, email)
+	}
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
 func TestHybridTurnDetector_UsesRPCFirstAndFallsBackToSQLite(t *testing.T) {
 	now := time.Date(2026, 11, 29, 20, 40, 0, 0, time.UTC)
 

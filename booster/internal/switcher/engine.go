@@ -26,13 +26,14 @@ const (
 
 // SwitchResult summarizes a completed manual or automatic switch operation.
 type SwitchResult struct {
-	FromEmail  string        `json:"from_email"`
-	ToEmail    string        `json:"to_email"`
-	Mode       string        `json:"mode"`
-	Reason     string        `json:"reason,omitempty"`
-	DurationMs int64         `json:"duration_ms"`
-	SwitchedAt time.Time     `json:"switched_at"`
-	Duration   time.Duration `json:"-"`
+	FromEmail          string        `json:"from_email"`
+	ToEmail            string        `json:"to_email"`
+	Mode               string        `json:"mode"`
+	Reason             string        `json:"reason,omitempty"`
+	DurationMs         int64         `json:"duration_ms"`
+	SnapshottedThreads int           `json:"snapshotted_threads"`
+	SwitchedAt         time.Time     `json:"switched_at"`
+	Duration           time.Duration `json:"-"`
 }
 
 // SwitchEvent records recent switch transitions for telemetry and UI history.
@@ -63,17 +64,19 @@ type EngineStatus struct {
 
 // EngineDeps wires external dependencies into the Pure-Go Switcher Engine (allowing full unit-test injection).
 type EngineDeps struct {
-	Store              *vault.MultiStore
-	Config             *ConfigStore
-	Quotas             *QuotaStore
-	IdleGate           *idlegate.Gate
-	Health             *vault.HealthMonitor
-	TimelineDirs       []string
-	Refresher          TokenRefresher
-	WriteCredentials   func(cred vault.StoredCredential) error
-	RecycleLS          func(ctx context.Context, targetEmail string) (string, error)
-	QueryActiveSummary func() *idlegate.UserQuotaCreditsSummary
-	OnSwitched         func(targetEmail string)
+	Store                 *vault.MultiStore
+	Config                *ConfigStore
+	Quotas                *QuotaStore
+	IdleGate              *idlegate.Gate
+	Health                *vault.HealthMonitor
+	TimelineDirs          []string
+	Refresher             TokenRefresher
+	WriteCredentials      func(cred vault.StoredCredential) error
+	RecycleLS             func(ctx context.Context, targetEmail string) (string, error)
+	RecycleLSWithReassert func(ctx context.Context, targetEmail string, reassert func() error) (string, error)
+	QueryActiveSummary    func() *idlegate.UserQuotaCreditsSummary
+	CapturePreSwitch      func(ctx context.Context) int
+	OnSwitched            func(targetEmail string)
 }
 
 // Engine coordinates manual switches, threshold-driven auto-switches, and staggered background quota refreshes.
@@ -102,8 +105,16 @@ func NewEngine(deps EngineDeps) *Engine {
 	if deps.WriteCredentials == nil {
 		deps.WriteCredentials = DefaultWriteCompositeCredentials
 	}
-	if deps.RecycleLS == nil {
-		deps.RecycleLS = DefaultRecycleLanguageServer
+	if deps.RecycleLSWithReassert == nil {
+		if deps.RecycleLS != nil {
+			legacyRecycle := deps.RecycleLS
+			deps.RecycleLSWithReassert = func(ctx context.Context, targetEmail string, _ func() error) (string, error) {
+				return legacyRecycle(ctx, targetEmail)
+			}
+		} else {
+			deps.RecycleLSWithReassert = DefaultRecycleLanguageServerWithReassert
+			deps.RecycleLS = DefaultRecycleLanguageServer
+		}
 	}
 	if deps.QueryActiveSummary == nil {
 		deps.QueryActiveSummary = idlegate.QueryDefaultUserStatusSummary
@@ -175,30 +186,47 @@ func (e *Engine) Status() EngineStatus {
 	return st
 }
 
-// SwitchManual immediately switches to targetEmail (or smart-picks the #1 Weekly+5h candidate for the active pool if targetEmail == ""),
-// bypassing IDLE_GATE so explicit operator commands never fail with a busy-gate error.
+// SwitchManual immediately switches to targetEmail (or smart-picks the #1 Weekly+5h candidate with automatic failover
+// across backup candidates if a candidate's token is revoked), snapshotting and resuming active agent conversations.
 func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchResult, error) {
 	e.switchMu.Lock()
 	defer e.switchMu.Unlock()
 
 	activeEmail, activePool := e.currentActiveContext()
 	target := strings.ToLower(strings.TrimSpace(targetEmail))
-	reason := "manual_click"
-	if target == "" {
-		cand, err := e.pickTopCandidate(activeEmail, activePool)
-		if err != nil {
-			e.setState(StateIdle, "Không tìm thấy tài khoản dự phòng phù hợp", err.Error())
-			return SwitchResult{}, err
-		}
-		target = cand.Email
-		reason = "manual_smart_pick"
+
+	// Safe fast no-op if clicking "Chuyển" on the account already running in RAM
+	if target != "" && activeEmail != "" && strings.EqualFold(target, activeEmail) {
+		msg := fmt.Sprintf("✅ Tài khoản %s hiện đang hoạt động", target)
+		e.setState(StateIdle, msg, "")
+		return SwitchResult{
+			FromEmail:  activeEmail,
+			ToEmail:    target,
+			Mode:       "manual",
+			Reason:     "already_active",
+			SwitchedAt: time.Now(),
+		}, nil
 	}
 
-	return e.executeSwitchLocked(ctx, activeEmail, target, "manual", reason)
+	if target == "" {
+		cred, err := e.selectAndPrepareCandidate(ctx, activeEmail, activePool)
+		if err != nil {
+			e.setState(StateIdle, "Không tìm thấy tài khoản dự phòng hợp lệ", err.Error())
+			return SwitchResult{}, err
+		}
+		return e.executePreparedSwitchLocked(ctx, activeEmail, cred, "manual", "manual_smart_pick")
+	}
+
+	cred, err := e.prepareCredential(ctx, target)
+	if err != nil {
+		e.failSwitch(time.Now(), activeEmail, target, "manual", err)
+		return SwitchResult{}, err
+	}
+	return e.executePreparedSwitchLocked(ctx, activeEmail, cred, "manual", "manual_click")
 }
 
 // TriggerAutoSwitch waits calmly if IDLE_GATE is protecting a running agent session (never emitting a false failure error),
-// then re-checks candidate ranking and executes the hot switch once Antigravity is safe to switch.
+// then selects the top healthy candidate (with failover) and executes the hot switch once safe.
 func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchResult, error) {
 	if !e.autoMu.TryLock() {
 		return SwitchResult{}, nil
@@ -221,13 +249,13 @@ func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchRe
 	defer e.switchMu.Unlock()
 
 	activeEmail, activePool := e.currentActiveContext()
-	cand, err := e.pickTopCandidate(activeEmail, activePool)
+	cred, err := e.selectAndPrepareCandidate(ctx, activeEmail, activePool)
 	if err != nil {
 		e.setState(StateIdle, "Không còn tài khoản dự phòng đủ điều kiện để tự động chuyển", "")
 		return SwitchResult{}, err
 	}
 
-	return e.executeSwitchLocked(ctx, activeEmail, cand.Email, "auto", reason)
+	return e.executePreparedSwitchLocked(ctx, activeEmail, cred, "auto", reason)
 }
 
 func (e *Engine) currentActiveContext() (string, string) {
@@ -238,13 +266,13 @@ func (e *Engine) currentActiveContext() (string, string) {
 	return "", ""
 }
 
-func (e *Engine) pickTopCandidate(activeEmail string, activePool string) (Candidate, error) {
+func (e *Engine) rankCandidates(activeEmail string, activePool string) ([]Candidate, error) {
 	if e.deps.Store == nil {
-		return Candidate{}, errors.New("chưa cấu hình kho tài khoản")
+		return nil, errors.New("chưa cấu hình kho tài khoản")
 	}
 	creds, err := e.deps.Store.ListAccountCredentials()
 	if err != nil {
-		return Candidate{}, err
+		return nil, err
 	}
 	var healthSnap map[string]vault.TokenHealth
 	if e.deps.Health != nil {
@@ -252,139 +280,146 @@ func (e *Engine) pickTopCandidate(activeEmail string, activePool string) (Candid
 	}
 	ranked := RankCandidatesForPool(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, e.deps.Config.Get(), activePool)
 	if len(ranked) == 0 {
-		return Candidate{}, errors.New("không có tài khoản dự phòng nào đang BẬT và hợp lệ")
+		return nil, errors.New("không có tài khoản dự phòng nào đang BẬT và hợp lệ")
 	}
-	return ranked[0], nil
+	return ranked, nil
 }
 
-// EvaluateAutoSwitchTrigger determines the effective model pool ("gemini" | "claude" | "both") and whether automatic switching should fire.
-// An overage Google One AI Credits balance of 0 does NOT trigger switching while regular subscription model quota remains above QuotaThreshold.
-func EvaluateAutoSwitchTrigger(
-	sum *idlegate.UserQuotaCreditsSummary,
-	quota AccountQuota,
-	hasQuota bool,
-	cfg Config,
-	quotaStalled bool,
-) (effectivePool string, reason string) {
-	var activePool string
-	if sum != nil {
-		activePool = sum.ActiveModelPool
+// selectAndPrepareCandidate iterates ranked candidates and automatically fails over to the next candidate
+// if the top candidate's refresh_token fails validation/refresh.
+func (e *Engine) selectAndPrepareCandidate(ctx context.Context, activeEmail string, activePool string) (vault.StoredCredential, error) {
+	ranked, err := e.rankCandidates(activeEmail, activePool)
+	if err != nil {
+		return vault.StoredCredential{}, err
 	}
-	effectivePool = ResolveEffectivePool(cfg.QuotaPoolMode, activePool)
-	if quotaStalled {
-		return effectivePool, "hết AI credits / quota trên phiên đang chạy"
+	limit := len(ranked)
+	if limit > 5 {
+		limit = 5
 	}
-
-	var frac float64
-	hasFrac := false
-	switch effectivePool {
-	case PoolModeClaude:
-		if sum != nil && strings.EqualFold(sum.ActiveModelPool, PoolModeClaude) && sum.HasActiveModelQuota {
-			frac, hasFrac = sum.ActiveModelFraction, true
-		} else if sum != nil && sum.HasClaudeQuota {
-			frac, hasFrac = sum.ClaudeMinFraction, true
-		} else if hasQuota {
-			frac, hasFrac = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction), true
+	var lastErr error
+	for i := 0; i < limit; i++ {
+		cred, pErr := e.prepareCredential(ctx, ranked[i].Email)
+		if pErr == nil {
+			return cred, nil
 		}
-	case PoolModeBoth:
-		var gemFrac, claudeFrac float64
-		hasGem, hasClaude := false, false
-		if sum != nil && sum.HasGeminiQuota {
-			gemFrac, hasGem = sum.GeminiMinFraction, true
-		} else if hasQuota {
-			gemFrac, hasGem = math.Min(quota.WeeklyFraction, quota.FiveHourFraction), true
-		}
-		if sum != nil && sum.HasClaudeQuota {
-			claudeFrac, hasClaude = sum.ClaudeMinFraction, true
-		} else if hasQuota {
-			claudeFrac, hasClaude = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction), true
-		}
-		switch {
-		case hasGem && hasClaude:
-			frac, hasFrac = math.Min(gemFrac, claudeFrac), true
-		case hasGem:
-			frac, hasFrac = gemFrac, true
-		case hasClaude:
-			frac, hasFrac = claudeFrac, true
-		}
-	default: // PoolModeGemini
-		if sum != nil && strings.EqualFold(sum.ActiveModelPool, PoolModeGemini) && sum.HasActiveModelQuota {
-			frac, hasFrac = sum.ActiveModelFraction, true
-		} else if sum != nil && sum.HasGeminiQuota {
-			frac, hasFrac = sum.GeminiMinFraction, true
-		} else if sum != nil && sum.HasModelQuota {
-			frac, hasFrac = sum.MinModelFraction, true
-		} else if hasQuota {
-			frac, hasFrac = math.Min(quota.WeeklyFraction, quota.FiveHourFraction), true
-		}
+		lastErr = pErr
 	}
-
-	if hasFrac && frac <= cfg.QuotaThreshold {
-		switch effectivePool {
-		case PoolModeClaude:
-			return effectivePool, fmt.Sprintf("quota Claude·GPT %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
-		case PoolModeBoth:
-			return effectivePool, fmt.Sprintf("quota Gemini/Claude %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
-		default:
-			return effectivePool, fmt.Sprintf("quota Gemini %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
-		}
-	}
-	return effectivePool, ""
+	return vault.StoredCredential{}, lastErr
 }
 
-func (e *Engine) executeSwitchLocked(ctx context.Context, fromEmail, targetEmail, mode, reason string) (SwitchResult, error) {
+func (e *Engine) prepareCredential(ctx context.Context, targetEmail string) (vault.StoredCredential, error) {
+	if e.deps.Store == nil {
+		return vault.StoredCredential{}, errors.New("chưa cấu hình kho tài khoản")
+	}
+	cred, err := e.deps.Store.GetAccountCredential(targetEmail)
+	if err != nil {
+		return vault.StoredCredential{}, err
+	}
+
+	needsRefresh := strings.TrimSpace(cred.AccessToken) == "" || cred.Expiry.IsZero() || time.Until(cred.Expiry) < 25*time.Minute
+	if needsRefresh && e.deps.Refresher != nil {
+		refCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		refAcc, refErr := e.deps.Refresher(refCtx, cred.RefreshToken)
+		cancel()
+		if refErr == nil && strings.TrimSpace(refAcc.AccessToken) != "" {
+			cred.AccessToken = strings.TrimSpace(refAcc.AccessToken)
+			if strings.TrimSpace(refAcc.RefreshToken) != "" {
+				cred.RefreshToken = strings.TrimSpace(refAcc.RefreshToken)
+			}
+			cred.Expiry = refAcc.Expiry
+			wasOff := strings.EqualFold(cred.Status, "off")
+			_ = e.deps.Store.SaveAuthenticatedAccount(vault.AccountInput{
+				Email:        cred.Email,
+				AccessToken:  cred.AccessToken,
+				RefreshToken: cred.RefreshToken,
+				ExpiresIn:    refAcc.ExpiresIn,
+				Expiry:       cred.Expiry,
+				Tier:         cred.Tier,
+				ProjectID:    cred.ProjectID,
+			})
+			if wasOff {
+				_ = e.deps.Store.SetAccountStatus(cred.Email, "off")
+			}
+		} else if refErr != nil {
+			lowErr := strings.ToLower(refErr.Error())
+			if strings.Contains(lowErr, "invalid_grant") {
+				return vault.StoredCredential{}, fmt.Errorf("token của %s đã hết hạn/bị thu hồi (cần Re-OAuth): %w", targetEmail, refErr)
+			}
+			// Fallback to cached AccessToken if still valid (> 2m) during transient network hiccups
+			if strings.TrimSpace(cred.AccessToken) == "" || cred.Expiry.IsZero() || time.Until(cred.Expiry) <= 2*time.Minute {
+				return vault.StoredCredential{}, fmt.Errorf("làm mới token của %s thất bại: %w", targetEmail, refErr)
+			}
+		}
+	}
+	return cred, nil
+}
+
+func (e *Engine) waitBriefSubprocessSettle(ctx context.Context) {
+	if e.deps.IdleGate == nil {
+		return
+	}
+	gst := e.deps.IdleGate.Status()
+	if gst.ActiveRanCount <= 0 || gst.QuotaStalled {
+		return
+	}
+	// Give fast child commands (git/go/pwsh) up to 1.8s to exit cleanly before recycling language_server
+	deadline := time.Now().Add(1800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+		if e.deps.IdleGate.Status().ActiveRanCount == 0 {
+			return
+		}
+	}
+}
+
+func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail string, cred vault.StoredCredential, mode string, reason string) (SwitchResult, error) {
+	targetEmail := strings.ToLower(strings.TrimSpace(cred.Email))
 	start := time.Now()
 	e.setState(StateSwitching, fmt.Sprintf("⚡ Đang chuyển sang %s...", targetEmail), "")
 	e.logTimeline(start, 0, "SWITCH_START", fmt.Sprintf("Bắt đầu chuyển tài khoản (%s) từ %s sang %s", mode, nonEmptyEmail(fromEmail), targetEmail))
 
-	cred, err := e.deps.Store.GetAccountCredential(targetEmail)
-	if err != nil {
-		e.failSwitch(start, fromEmail, targetEmail, mode, err)
-		return SwitchResult{}, err
+	if mode == "manual" {
+		e.waitBriefSubprocessSettle(ctx)
 	}
 
-	// Refresh expiring or empty access_token before writing to WinCred
-	if (strings.TrimSpace(cred.AccessToken) == "" || (!cred.Expiry.IsZero() && time.Until(cred.Expiry) < 5*time.Minute)) && e.deps.Refresher != nil {
-		refAcc, refErr := e.deps.Refresher(ctx, cred.RefreshToken)
-		if refErr != nil {
-			wrapErr := fmt.Errorf("làm mới token của %s thất bại: %w", targetEmail, refErr)
-			e.failSwitch(start, fromEmail, targetEmail, mode, wrapErr)
-			return SwitchResult{}, wrapErr
-		}
-		cred.AccessToken = refAcc.AccessToken
-		if strings.TrimSpace(refAcc.RefreshToken) != "" {
-			cred.RefreshToken = refAcc.RefreshToken
-		}
-		cred.Expiry = refAcc.Expiry
-		_ = e.deps.Store.SaveAuthenticatedAccount(vault.AccountInput{
-			Email:        cred.Email,
-			AccessToken:  cred.AccessToken,
-			RefreshToken: cred.RefreshToken,
-			ExpiresIn:    refAcc.ExpiresIn,
-			Expiry:       cred.Expiry,
-			Tier:         cred.Tier,
-			ProjectID:    cred.ProjectID,
-		})
+	// 1. Snapshot active / mid-turn / error-stalled agent conversations BEFORE recycling language_server!
+	snapCount := 0
+	if e.deps.CapturePreSwitch != nil {
+		snapCount = e.deps.CapturePreSwitch(ctx)
 	}
+	e.logTimeline(start, time.Since(start), "SNAPSHOT_DONE", fmt.Sprintf("Đã snapshot desktop=%d thread(s)", snapCount))
 
+	// 2. Write target credential to WinCred + CLI fallbacks
 	if err := e.deps.WriteCredentials(cred); err != nil {
 		e.failSwitch(start, fromEmail, targetEmail, mode, err)
 		return SwitchResult{}, err
 	}
 	e.logTimeline(start, time.Since(start), "WINCRED_WRITE", fmt.Sprintf("Đã ghi token mới của %s vào WinCred", targetEmail))
 
-	verifiedEmail, err := e.deps.RecycleLS(ctx, targetEmail)
+	// 3. Recycle language_server WITHOUT AuthLogoutRPC, re-asserting WinCred after old PIDs exit
+	verifiedEmail, err := e.deps.RecycleLSWithReassert(ctx, targetEmail, func() error {
+		return e.deps.WriteCredentials(cred)
+	})
 	if err != nil {
 		e.failSwitch(start, fromEmail, targetEmail, mode, err)
 		return SwitchResult{}, err
 	}
-	e.logTimeline(start, time.Since(start), "KILL_LS", "Language Server đã được yêu cầu khởi động lại")
+	e.logTimeline(start, time.Since(start), "KILL_LS", "Language Server đã được khởi động lại sạch")
 	e.logTimeline(start, time.Since(start), "RAM_CHECK_DONE", fmt.Sprintf("Xác thực RAM thành công: %s", verifiedEmail))
 
 	dur := time.Since(start)
 	e.logTimeline(start, dur, "SWITCH_SUCCESS", fmt.Sprintf("Chuyển sang %s thành công hoàn tất", targetEmail))
 
-	msg := fmt.Sprintf("✅ Đã chuyển sang %s (%dms)", targetEmail, dur.Milliseconds())
+	var msg string
+	if snapCount > 0 && e.deps.Config.Get().AutoResumeStalled {
+		msg = fmt.Sprintf("✅ Đã chuyển sang %s (%dms) · tiếp tục %d phiên agent", targetEmail, dur.Milliseconds(), snapCount)
+	} else {
+		msg = fmt.Sprintf("✅ Đã chuyển sang %s (%dms)", targetEmail, dur.Milliseconds())
+	}
 	e.setState(StateIdle, msg, "")
 	e.appendEvent(SwitchEvent{
 		Timestamp:  time.Now(),
@@ -401,13 +436,14 @@ func (e *Engine) executeSwitchLocked(ctx context.Context, fromEmail, targetEmail
 	}
 
 	return SwitchResult{
-		FromEmail:  fromEmail,
-		ToEmail:    targetEmail,
-		Mode:       mode,
-		Reason:     reason,
-		DurationMs: dur.Milliseconds(),
-		SwitchedAt: time.Now(),
-		Duration:   dur,
+		FromEmail:          fromEmail,
+		ToEmail:            targetEmail,
+		Mode:               mode,
+		Reason:             reason,
+		DurationMs:         dur.Milliseconds(),
+		SnapshottedThreads: snapCount,
+		SwitchedAt:         time.Now(),
+		Duration:           dur,
 	}, nil
 }
 
@@ -529,6 +565,81 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 	}
 	e.setState(StateIdle, prevMsg, "")
 	return updated, nil
+}
+
+// EvaluateAutoSwitchTrigger determines the effective model pool ("gemini" | "claude" | "both") and whether automatic switching should fire.
+// An overage Google One AI Credits balance of 0 does NOT trigger switching while regular subscription model quota remains above QuotaThreshold.
+func EvaluateAutoSwitchTrigger(
+	sum *idlegate.UserQuotaCreditsSummary,
+	quota AccountQuota,
+	hasQuota bool,
+	cfg Config,
+	quotaStalled bool,
+) (effectivePool string, reason string) {
+	var activePool string
+	if sum != nil {
+		activePool = sum.ActiveModelPool
+	}
+	effectivePool = ResolveEffectivePool(cfg.QuotaPoolMode, activePool)
+	if quotaStalled {
+		return effectivePool, "hết AI credits / quota trên phiên đang chạy"
+	}
+
+	var frac float64
+	hasFrac := false
+	switch effectivePool {
+	case PoolModeClaude:
+		if sum != nil && strings.EqualFold(sum.ActiveModelPool, PoolModeClaude) && sum.HasActiveModelQuota {
+			frac, hasFrac = sum.ActiveModelFraction, true
+		} else if sum != nil && sum.HasClaudeQuota {
+			frac, hasFrac = sum.ClaudeMinFraction, true
+		} else if hasQuota {
+			frac, hasFrac = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction), true
+		}
+	case PoolModeBoth:
+		var gemFrac, claudeFrac float64
+		hasGem, hasClaude := false, false
+		if sum != nil && sum.HasGeminiQuota {
+			gemFrac, hasGem = sum.GeminiMinFraction, true
+		} else if hasQuota {
+			gemFrac, hasGem = math.Min(quota.WeeklyFraction, quota.FiveHourFraction), true
+		}
+		if sum != nil && sum.HasClaudeQuota {
+			claudeFrac, hasClaude = sum.ClaudeMinFraction, true
+		} else if hasQuota {
+			claudeFrac, hasClaude = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction), true
+		}
+		switch {
+		case hasGem && hasClaude:
+			frac, hasFrac = math.Min(gemFrac, claudeFrac), true
+		case hasGem:
+			frac, hasFrac = gemFrac, true
+		case hasClaude:
+			frac, hasFrac = claudeFrac, true
+		}
+	default: // PoolModeGemini
+		if sum != nil && strings.EqualFold(sum.ActiveModelPool, PoolModeGemini) && sum.HasActiveModelQuota {
+			frac, hasFrac = sum.ActiveModelFraction, true
+		} else if sum != nil && sum.HasGeminiQuota {
+			frac, hasFrac = sum.GeminiMinFraction, true
+		} else if sum != nil && sum.HasModelQuota {
+			frac, hasFrac = sum.MinModelFraction, true
+		} else if hasQuota {
+			frac, hasFrac = math.Min(quota.WeeklyFraction, quota.FiveHourFraction), true
+		}
+	}
+
+	if hasFrac && frac <= cfg.QuotaThreshold {
+		switch effectivePool {
+		case PoolModeClaude:
+			return effectivePool, fmt.Sprintf("quota Claude·GPT %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+		case PoolModeBoth:
+			return effectivePool, fmt.Sprintf("quota Gemini/Claude %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+		default:
+			return effectivePool, fmt.Sprintf("quota Gemini %.1f%% <= %.0f%%", frac*100, cfg.QuotaThreshold*100)
+		}
+	}
+	return effectivePool, ""
 }
 
 // Run starts the Pure-Go background auto-switch monitor and staggered quota poller until ctx is canceled.

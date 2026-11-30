@@ -451,7 +451,10 @@
           showToast('❌ ' + (data.error || 'Chuyển tài khoản thất bại'), true);
           return;
         }
-        showToast('✅ Đã chuyển thành công sang ' + data.to_email + ' (' + data.duration_ms + 'ms)!', false);
+        const snapNote = (data.snapshotted_threads || 0) > 0
+          ? (' · đang tiếp tục ' + data.snapshotted_threads + ' phiên agent!')
+          : '!';
+        showToast('✅ Đã chuyển thành công sang ' + data.to_email + ' (' + data.duration_ms + 'ms)' + snapNote, false);
         refreshStatus();
       } finally {
         switchingBusy = false;

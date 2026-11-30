@@ -21,6 +21,7 @@ const (
 	credTypeGeneric         = 1
 	credPersistLocalMachine = 2
 	processTerminate        = 0x0001
+	processSynchronize      = 0x00100000
 )
 
 type winCredentialW struct {
@@ -39,15 +40,16 @@ type winCredentialW struct {
 }
 
 var (
-	advapi32         = system32LazyDLL("advapi32.dll")
-	procCredWriteW   = advapi32.NewProc("CredWriteW")
-	procCredReadW    = advapi32.NewProc("CredReadW")
-	procCredFree     = advapi32.NewProc("CredFree")
-	kernel32Sw       = system32LazyDLL("kernel32.dll")
-	procOpenProcess  = kernel32Sw.NewProc("OpenProcess")
-	procTerminate    = kernel32Sw.NewProc("TerminateProcess")
-	procCloseHandle  = kernel32Sw.NewProc("CloseHandle")
-	wincredTargetIDs = []string{
+	advapi32                = system32LazyDLL("advapi32.dll")
+	procCredWriteW          = advapi32.NewProc("CredWriteW")
+	procCredReadW           = advapi32.NewProc("CredReadW")
+	procCredFree            = advapi32.NewProc("CredFree")
+	kernel32Sw              = system32LazyDLL("kernel32.dll")
+	procOpenProcess         = kernel32Sw.NewProc("OpenProcess")
+	procTerminate           = kernel32Sw.NewProc("TerminateProcess")
+	procWaitForSingleObject = kernel32Sw.NewProc("WaitForSingleObject")
+	procCloseHandle         = kernel32Sw.NewProc("CloseHandle")
+	wincredTargetIDs        = []string{
 		"gemini:antigravity",
 		"LegacyGeneric:target=gemini:antigravity",
 	}
@@ -61,22 +63,30 @@ func system32LazyDLL(name string) *syscall.LazyDLL {
 	return syscall.NewLazyDLL(filepath.Join(root, "System32", name))
 }
 
+type wincredNestedToken struct {
+	AccessToken  string `json:"access_token"`
+	TokenType    string `json:"token_type"`
+	RefreshToken string `json:"refresh_token"`
+	Expiry       string `json:"expiry"`
+	ExpiresIn    int64  `json:"expires_in"`
+}
+
 type wincredPayload struct {
-	Token struct {
-		AccessToken  string `json:"access_token"`
-		TokenType    string `json:"token_type"`
-		RefreshToken string `json:"refresh_token"`
-		Expiry       string `json:"expiry"`
-		ExpiresIn    int64  `json:"expires_in"`
-	} `json:"token"`
-	AuthMethod   string `json:"auth_method"`
-	IDTokenEmail string `json:"id_token_email"`
-	WriterID     string `json:"writer_id"`
+	Token        wincredNestedToken `json:"token"`
+	AccessToken  string             `json:"access_token,omitempty"`
+	RefreshToken string             `json:"refresh_token,omitempty"`
+	TokenType    string             `json:"token_type,omitempty"`
+	Expiry       string             `json:"expiry,omitempty"`
+	AuthMethod   string             `json:"auth_method"`
+	IDTokenEmail string             `json:"id_token_email"`
+	Email        string             `json:"email,omitempty"`
+	ProjectID    string             `json:"project_id,omitempty"`
+	WriterID     string             `json:"writer_id"`
 }
 
 // DefaultWriteCompositeCredentials writes the target account's OAuth credentials into both Windows Credential Manager
-// targets ("gemini:antigravity" and "LegacyGeneric:target=gemini:antigravity"), verifies read-back integrity,
-// and updates the Antigravity CLI fallback token file if present.
+// targets ("gemini:antigravity" and "LegacyGeneric:target=gemini:antigravity") using Antigravity's native consumer
+// schema, verifies read-back integrity across both targets, and syncs CLI/jetski fallback token files if present.
 func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 	email := strings.ToLower(strings.TrimSpace(cred.Email))
 	if email == "" || strings.TrimSpace(cred.RefreshToken) == "" || strings.TrimSpace(cred.AccessToken) == "" {
@@ -91,20 +101,43 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 	if secs < 60 {
 		secs = 3599
 	}
+	expStr := exp.Format(time.RFC3339Nano)
+	accessTok := strings.TrimSpace(cred.AccessToken)
+	refreshTok := strings.TrimSpace(cred.RefreshToken)
 
-	var p wincredPayload
-	p.Token.AccessToken = strings.TrimSpace(cred.AccessToken)
-	p.Token.TokenType = "Bearer"
-	p.Token.RefreshToken = strings.TrimSpace(cred.RefreshToken)
-	p.Token.Expiry = exp.Format(time.RFC3339Nano)
-	p.Token.ExpiresIn = secs
-	p.AuthMethod = "oauth"
-	p.IDTokenEmail = email
-	p.WriterID = "agy-pure-go"
+	p := wincredPayload{
+		Token: wincredNestedToken{
+			AccessToken:  accessTok,
+			TokenType:    "Bearer",
+			RefreshToken: refreshTok,
+			Expiry:       expStr,
+			ExpiresIn:    secs,
+		},
+		AccessToken:  accessTok,
+		RefreshToken: refreshTok,
+		TokenType:    "Bearer",
+		Expiry:       expStr,
+		AuthMethod:   "consumer",
+		IDTokenEmail: email,
+		Email:        email,
+		ProjectID:    strings.TrimSpace(cred.ProjectID),
+		WriterID:     fmt.Sprintf("agy-purego-%d", time.Now().UnixNano()),
+	}
 
 	blob, err := json.Marshal(p)
 	if err != nil {
 		return err
+	}
+	if len(blob) > 2400 {
+		// Compact fallback so unusually long tokens stay safely below Win32 CredWriteW's 2560-byte limit.
+		p.AccessToken = ""
+		p.RefreshToken = ""
+		p.TokenType = ""
+		p.Expiry = ""
+		blob, err = json.Marshal(p)
+		if err != nil {
+			return err
+		}
 	}
 	if len(blob) > 2560 {
 		return fmt.Errorf("credential blob vượt giới hạn WinCred (%d > 2560 bytes)", len(blob))
@@ -134,34 +167,41 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 		}
 	}
 
-	// Read-back verification on primary target
-	readBack, err := readWinCredBlob(wincredTargetIDs[0])
-	if err != nil {
-		return fmt.Errorf("kiểm tra đọc lại WinCred thất bại: %w", err)
-	}
-	var verify wincredPayload
-	if err := json.Unmarshal(readBack, &verify); err != nil {
-		return fmt.Errorf("dữ liệu đọc lại WinCred lỗi JSON: %w", err)
-	}
-	if !strings.EqualFold(verify.IDTokenEmail, email) || verify.Token.AccessToken != p.Token.AccessToken {
-		return fmt.Errorf("đối chiếu WinCred không khớp cho %s", email)
+	// Read-back verification across BOTH primary and legacy generic targets
+	for _, target := range wincredTargetIDs {
+		readBack, err := readWinCredBlob(target)
+		if err != nil {
+			return fmt.Errorf("kiểm tra đọc lại WinCred(%s) thất bại: %w", target, err)
+		}
+		var verify wincredPayload
+		if err := json.Unmarshal(readBack, &verify); err != nil {
+			return fmt.Errorf("dữ liệu đọc lại WinCred(%s) lỗi JSON: %w", target, err)
+		}
+		if !strings.EqualFold(verify.IDTokenEmail, email) || verify.Token.AccessToken != accessTok {
+			return fmt.Errorf("đối chiếu WinCred(%s) không khớp cho %s", target, email)
+		}
 	}
 
-	// Best-effort sync to ~/.gemini/antigravity-cli/antigravity-oauth-token if directory exists
+	// Best-effort sync to CLI / standalone token files if their directories exist on disk
 	if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
-		cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
-		if st, sErr := os.Stat(cliDir); sErr == nil && st.IsDir() {
-			cliPayload := map[string]any{
-				"access_token":   p.Token.AccessToken,
-				"refresh_token":  p.Token.RefreshToken,
-				"token_type":     "Bearer",
-				"expiry":         p.Token.Expiry,
-				"auth_method":    "oauth",
-				"id_token_email": email,
-				"project_id":     cred.ProjectID,
-				"token":          p.Token,
+		fallbackPayload := map[string]any{
+			"access_token":   accessTok,
+			"refresh_token":  refreshTok,
+			"token_type":     "Bearer",
+			"expiry":         expStr,
+			"auth_method":    "consumer",
+			"id_token_email": email,
+			"email":          email,
+			"project_id":     strings.TrimSpace(cred.ProjectID),
+			"token":          p.Token,
+		}
+		for _, dir := range []string{
+			filepath.Join(home, ".gemini", "antigravity-cli"),
+			filepath.Join(home, ".gemini", "jetski"),
+		} {
+			if st, sErr := os.Stat(dir); sErr == nil && st.IsDir() {
+				_ = writeJSONAtomicFile(filepath.Join(dir, "antigravity-oauth-token"), fallbackPayload)
 			}
-			_ = writeJSONAtomicFile(filepath.Join(cliDir, "antigravity-oauth-token"), cliPayload)
 		}
 	}
 
@@ -195,80 +235,121 @@ func readWinCredBlob(target string) ([]byte, error) {
 	return out, nil
 }
 
-// DefaultRecycleLanguageServer logs out old auth state best-effort, terminates running language_server.exe
-// instances without touching Antigravity.exe, cleans stale daemon hub descriptors, and waits until the
-// respawned language_server reports targetEmail in RAM.
+// DefaultRecycleLanguageServer terminates running language_server.exe instances cleanly and verifies targetEmail in RAM.
 func DefaultRecycleLanguageServer(ctx context.Context, targetEmail string) (string, error) {
+	return DefaultRecycleLanguageServerWithReassert(ctx, targetEmail, nil)
+}
+
+// DefaultRecycleLanguageServerWithReassert terminates running language_server.exe instances WITHOUT calling AuthLogoutRPC
+// (which would erase the newly written WinCred entry), waits synchronously via WaitForSingleObject until old PIDs exit,
+// sweeps dead hub/ls descriptors, re-asserts WinCred to defeat any shutdown token flush, and verifies targetEmail in RAM
+// with automatic self-healing retry if Antigravity spawned a hub in a race window.
+func DefaultRecycleLanguageServerWithReassert(ctx context.Context, targetEmail string, reassert func() error) (string, error) {
 	desktopAlive, _ := idlegate.HasProcessRunning("Antigravity.exe")
 	daemonDir := idlegate.DefaultDaemonDir()
 
-	// 1. Best-effort Connect-RPC AuthLogout on live hubs before terminating language_server
-	hubs := idlegate.ParseLiveDaemonHubs(daemonDir, idlegate.IsProcessAlive)
-	for _, h := range hubs {
-		logoutCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-		_ = idlegate.AuthLogoutRPC(logoutCtx, fmt.Sprintf("http://127.0.0.1:%d", h.HTTPPort), h.CSRFToken)
-		cancel()
-	}
-
-	// 2. Terminate only language_server*.exe processes
 	lsPIDs, _ := idlegate.FindLanguageServerPIDs()
-	killedPIDs := map[uint32]bool{}
+	excludedPIDs := map[uint32]bool{}
 	for _, pid := range lsPIDs {
-		if terminateProcessWin32(pid) == nil {
-			killedPIDs[pid] = true
-		}
+		excludedPIDs[pid] = true
+		_ = terminateAndWaitProcessWin32(pid, 3000)
 	}
 
-	// Remove daemon hub descriptors belonging to terminated language_server PIDs
-	if daemonDir != "" && len(killedPIDs) > 0 {
-		if entries, err := os.ReadDir(daemonDir); err == nil {
-			for _, ent := range entries {
-				name := strings.ToLower(ent.Name())
-				if !strings.HasPrefix(name, "hub_") || !strings.HasSuffix(name, ".json") {
-					continue
-				}
-				full := filepath.Join(daemonDir, ent.Name())
-				raw, rErr := os.ReadFile(full)
-				if rErr != nil {
-					continue
-				}
-				var hdr struct {
-					PID uint32 `json:"pid"`
-				}
-				if json.Unmarshal(raw, &hdr) == nil && killedPIDs[hdr.PID] {
-					_ = os.Remove(full)
-				}
-			}
+	sweepDeadDaemonDescriptors(daemonDir, excludedPIDs)
+
+	// Re-assert target credentials right after all old language_server processes exit so any dying flush is overwritten.
+	if reassert != nil {
+		if err := reassert(); err != nil {
+			return "", err
 		}
 	}
 
 	if !desktopAlive && len(lsPIDs) == 0 {
-		// Cold switch while Antigravity IDE is closed
 		return targetEmail, nil
 	}
 
-	// 3. Poll Connect-RPC GetUserStatus across newly spawned hub(s) until RAM matches targetEmail
-	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 28*time.Second)
 	defer cancel()
-	_, verifiedEmail, err := idlegate.WaitForAccountEmailAcrossHubs(waitCtx, daemonDir, idlegate.IsProcessAlive, targetEmail, 400*time.Millisecond)
+
+	_, verifiedEmail, err := idlegate.WaitForAccountEmailAcrossHubsExcluding(
+		waitCtx,
+		daemonDir,
+		idlegate.IsProcessAlive,
+		excludedPIDs,
+		targetEmail,
+		350*time.Millisecond,
+		func(staleHub idlegate.LanguageServerHub, _ string) {
+			if reassert != nil {
+				_ = reassert()
+			}
+			excludedPIDs[staleHub.PID] = true
+			_ = terminateAndWaitProcessWin32(staleHub.PID, 2500)
+			sweepDeadDaemonDescriptors(daemonDir, excludedPIDs)
+			if reassert != nil {
+				_ = reassert()
+			}
+		},
+	)
 	if err != nil {
 		return "", fmt.Errorf("xác thực tài khoản mới trên RAM thất bại: %w", err)
 	}
 	return verifiedEmail, nil
 }
 
-func terminateProcessWin32(pid uint32) error {
+func sweepDeadDaemonDescriptors(daemonDir string, deadPIDs map[uint32]bool) {
+	if strings.TrimSpace(daemonDir) == "" {
+		return
+	}
+	entries, err := os.ReadDir(daemonDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := strings.ToLower(ent.Name())
+		if (!strings.HasPrefix(name, "hub_") && !strings.HasPrefix(name, "ls_")) || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		full := filepath.Join(daemonDir, ent.Name())
+		raw, rErr := os.ReadFile(full)
+		if rErr != nil {
+			continue
+		}
+		var hdr struct {
+			PID uint32 `json:"pid"`
+		}
+		if json.Unmarshal(raw, &hdr) != nil {
+			continue
+		}
+		if hdr.PID == 0 || deadPIDs[hdr.PID] || !idlegate.IsProcessAlive(hdr.PID) {
+			_ = os.Remove(full)
+		}
+	}
+}
+
+func terminateAndWaitProcessWin32(pid uint32, waitMs uint32) error {
 	if pid == 0 {
 		return nil
 	}
-	h, _, callErr := procOpenProcess.Call(uintptr(processTerminate), 0, uintptr(pid))
+	h, _, callErr := procOpenProcess.Call(uintptr(processTerminate|processSynchronize), 0, uintptr(pid))
+	hasSync := true
 	if h == 0 {
-		return callErr
+		hasSync = false
+		h, _, callErr = procOpenProcess.Call(uintptr(processTerminate), 0, uintptr(pid))
+		if h == 0 {
+			return callErr
+		}
 	}
 	defer procCloseHandle.Call(h)
+
 	ok, _, termErr := procTerminate.Call(h, 1)
 	if ok == 0 {
 		return termErr
+	}
+	if hasSync && waitMs > 0 {
+		_, _, _ = procWaitForSingleObject.Call(h, uintptr(waitMs))
 	}
 	return nil
 }

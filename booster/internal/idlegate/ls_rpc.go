@@ -451,6 +451,45 @@ func AuthLogoutRPC(ctx context.Context, baseURL string, csrfToken string) error 
 	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/AuthLogout", csrfToken, struct{}{}, nil)
 }
 
+// SmartFocusConversationRPC focuses a conversation in Antigravity IDE prior to loading and resuming it.
+func SmartFocusConversationRPC(ctx context.Context, baseURL string, csrfToken string, cascadeID string) error {
+	payload := struct {
+		CascadeID string `json:"cascadeId"`
+	}{CascadeID: strings.TrimSpace(cascadeID)}
+	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/SmartFocusConversation", csrfToken, payload, nil)
+}
+
+// QuerySupportedModelIDsRPC fetches the active override model ID and the set of supported model IDs on a live language_server.
+func QuerySupportedModelIDsRPC(ctx context.Context, baseURL string, csrfToken string) (string, map[string]bool, error) {
+	var parsed struct {
+		UserStatus struct {
+			CascadeModelConfigData struct {
+				DefaultOverrideModelConfig struct {
+					ModelOrAlias struct {
+						Model string `json:"model"`
+					} `json:"modelOrAlias"`
+				} `json:"defaultOverrideModelConfig"`
+				ClientModelConfigs []struct {
+					ModelOrAlias struct {
+						Model string `json:"model"`
+					} `json:"modelOrAlias"`
+				} `json:"clientModelConfigs"`
+			} `json:"cascadeModelConfigData"`
+		} `json:"userStatus"`
+	}
+	if err := postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/GetUserStatus", csrfToken, struct{}{}, &parsed); err != nil {
+		return "", nil, err
+	}
+	activeID := strings.TrimSpace(parsed.UserStatus.CascadeModelConfigData.DefaultOverrideModelConfig.ModelOrAlias.Model)
+	supported := make(map[string]bool, len(parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs))
+	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
+		if m := strings.TrimSpace(cfg.ModelOrAlias.Model); m != "" {
+			supported[m] = true
+		}
+	}
+	return activeID, supported, nil
+}
+
 // LoadTrajectoryRPC ensures a snapshotted cascade conversation is hydrated in the restarted language_server.
 func LoadTrajectoryRPC(ctx context.Context, baseURL string, csrfToken string, cascadeID string) error {
 	payload := struct {
@@ -492,6 +531,20 @@ func SendUserCascadeMessageRPC(ctx context.Context, baseURL string, csrfToken st
 
 // WaitForAccountEmailAcrossHubs polls live hub_*.json instances until one reports expectedEmail via GetUserStatus.
 func WaitForAccountEmailAcrossHubs(ctx context.Context, daemonDir string, isAlive func(uint32) bool, expectedEmail string, pollInterval time.Duration) (LanguageServerHub, string, error) {
+	return WaitForAccountEmailAcrossHubsExcluding(ctx, daemonDir, isAlive, nil, expectedEmail, pollInterval, nil)
+}
+
+// WaitForAccountEmailAcrossHubsExcluding polls live non-excluded hub_*.json instances until one reports expectedEmail via GetUserStatus.
+// If a newly spawned hub repeatedly reports a non-empty stale email (>= 3 polls), onStaleHub is invoked once to allow self-healing recycle.
+func WaitForAccountEmailAcrossHubsExcluding(
+	ctx context.Context,
+	daemonDir string,
+	isAlive func(uint32) bool,
+	excludedPIDs map[uint32]bool,
+	expectedEmail string,
+	pollInterval time.Duration,
+	onStaleHub func(hub LanguageServerHub, gotEmail string),
+) (LanguageServerHub, string, error) {
 	want := strings.ToLower(strings.TrimSpace(expectedEmail))
 	if want == "" {
 		return LanguageServerHub{}, "", fmt.Errorf("expectedEmail is empty")
@@ -500,14 +553,26 @@ func WaitForAccountEmailAcrossHubs(ctx context.Context, daemonDir string, isAliv
 		pollInterval = 400 * time.Millisecond
 	}
 
+	ignored := make(map[uint32]bool, len(excludedPIDs))
+	for pid, v := range excludedPIDs {
+		if v {
+			ignored[pid] = true
+		}
+	}
+
 	var lastSeen string
 	var lastErr error
+	staleHits := map[uint32]int{}
+	healedOnce := false
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	probeOnce := func() (LanguageServerHub, string, bool) {
 		hubs := ParseLiveDaemonHubs(daemonDir, isAlive)
 		for _, hub := range hubs {
+			if ignored[hub.PID] {
+				continue
+			}
 			callCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 			got, err := QueryUserStatusRPC(callCtx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken)
 			cancel()
@@ -515,9 +580,18 @@ func WaitForAccountEmailAcrossHubs(ctx context.Context, daemonDir string, isAliv
 				lastErr = err
 				continue
 			}
-			lastSeen = got
-			if strings.EqualFold(strings.TrimSpace(got), want) {
-				return hub, got, true
+			gotTrim := strings.TrimSpace(got)
+			lastSeen = gotTrim
+			if strings.EqualFold(gotTrim, want) {
+				return hub, gotTrim, true
+			}
+			if gotTrim != "" {
+				staleHits[hub.PID]++
+				if staleHits[hub.PID] >= 3 && onStaleHub != nil && !healedOnce {
+					healedOnce = true
+					ignored[hub.PID] = true
+					onStaleHub(hub, gotTrim)
+				}
 			}
 		}
 		return LanguageServerHub{}, "", false
@@ -650,4 +724,96 @@ func inspectTranscriptTail(path string) (midTurn bool, quotaStalled bool) {
 		return false, false
 	}
 	return false, false
+}
+
+// ScanInterruptedBrainConversations scans recent conversation transcripts (modified within maxAge)
+// and returns conversationID -> resume reason ("quota_error" for any terminal ERROR_MESSAGE,
+// "interrupted" for mid-turn tool pause), ignoring completed idle conversations.
+func ScanInterruptedBrainConversations(brainDir string, now time.Time, maxAge time.Duration) map[string]string {
+	out := map[string]string{}
+	if strings.TrimSpace(brainDir) == "" {
+		return out
+	}
+	if maxAge <= 0 {
+		maxAge = 15 * time.Minute
+	}
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return out
+	}
+	cutoff := now.Add(-maxAge)
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		id := strings.TrimSpace(ent.Name())
+		if id == "" {
+			continue
+		}
+		tp := filepath.Join(brainDir, id, ".system_generated", "logs", "transcript.jsonl")
+		info, statErr := os.Stat(tp)
+		if statErr != nil || info.ModTime().Before(cutoff) {
+			continue
+		}
+		if reason := inspectTranscriptResumeReason(tp); reason != "" {
+			out[id] = reason
+		}
+	}
+	return out
+}
+
+func inspectTranscriptResumeReason(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	const tailWindow int64 = 32 * 1024
+	start := info.Size() - tailWindow
+	if start < 0 {
+		start = 0
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return ""
+	}
+	buf, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	lines := bytes.Split(bytes.TrimSpace(buf), []byte{'\n'})
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var step struct {
+			Source    string `json:"source"`
+			Type      string `json:"type"`
+			Status    string `json:"status"`
+			Error     string `json:"error"`
+			ToolCalls []any  `json:"tool_calls"`
+		}
+		if json.Unmarshal(line, &step) != nil {
+			continue
+		}
+		if step.Type == "ERROR_MESSAGE" || strings.TrimSpace(step.Error) != "" {
+			return "quota_error"
+		}
+		if step.Type == "USER_INPUT" {
+			return ""
+		}
+		if step.Source == "MODEL" && step.Type == "GENERIC" && step.Status == "DONE" {
+			return "interrupted"
+		}
+		if step.Type == "PLANNER_RESPONSE" && len(step.ToolCalls) > 0 {
+			return "interrupted"
+		}
+		return ""
+	}
+	return ""
 }

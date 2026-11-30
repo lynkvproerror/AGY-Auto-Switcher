@@ -209,6 +209,9 @@ func main() {
 		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 			return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
 		},
+		CapturePreSwitch: func(ctx context.Context) int {
+			return len(continuityCoord.CapturePreSwitchSnapshot(ctx))
+		},
 		OnSwitched: func(targetEmail string) {
 			go continuityCoord.HandleSwitchTransition(watchCtx, targetEmail)
 		},

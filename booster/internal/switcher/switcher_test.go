@@ -556,3 +556,93 @@ func TestEvaluateAutoSwitchTrigger_ClaudePoolAndZeroAICreditsNoFalseTrigger(t *t
 		t.Fatalf("expected PoolModeBoth trigger when Claude=12%%, got pool=%q reason=%q", pool3, reason3)
 	}
 }
+
+func TestEngine_SmartSwitchFailoverAlreadyActiveNoOpAndPreSwitchSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "accounts_store")
+	vStore := vault.NewMultiStore([]string{storeDir})
+
+	for _, acc := range []vault.AccountInput{
+		{Email: "cur@example.com", AccessToken: "ya29.cur", RefreshToken: "1//cur", Expiry: time.Now().Add(time.Hour), Tier: "PRO"},
+		{Email: "badtoken@example.com", AccessToken: "", RefreshToken: "1//revoked", Expiry: time.Now().Add(-time.Hour), Tier: "PRO"},
+		{Email: "goodbackup@example.com", AccessToken: "ya29.soon", RefreshToken: "1//good", Expiry: time.Now().Add(5 * time.Minute), Tier: "PRO"},
+	} {
+		if err := vStore.SaveAuthenticatedAccount(acc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "quota_log"), "")
+	qs.Set(switcher.AccountQuota{Email: "cur@example.com", Tier: "PRO", WeeklyFraction: 0.15, FiveHourFraction: 0.15})
+	qs.Set(switcher.AccountQuota{Email: "badtoken@example.com", Tier: "PRO", WeeklyFraction: 0.99, FiveHourFraction: 0.99})
+	qs.Set(switcher.AccountQuota{Email: "goodbackup@example.com", Tier: "PRO", WeeklyFraction: 0.92, FiveHourFraction: 0.90})
+
+	active := "cur@example.com"
+	recycledCount := 0
+	snapshottedBeforeRecycle := false
+	capturedCalled := false
+	var resumedThreadsCount int
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:  vStore,
+		Config: switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas: qs,
+		Refresher: func(_ context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+			if rt == "1//revoked" {
+				return oauthflow.AuthorizedAccount{}, fmt.Errorf("oauth refresh failed: invalid_grant")
+			}
+			return oauthflow.AuthorizedAccount{
+				AccessToken:  "ya29.fresh_" + rt,
+				RefreshToken: rt,
+				ExpiresIn:    3600,
+				Expiry:       time.Now().Add(time.Hour),
+			}, nil
+		},
+		WriteCredentials: func(cred vault.StoredCredential) error {
+			return nil
+		},
+		RecycleLSWithReassert: func(_ context.Context, targetEmail string, reassert func() error) (string, error) {
+			if !capturedCalled {
+				t.Fatal("CapturePreSwitch must run BEFORE RecycleLSWithReassert")
+			}
+			snapshottedBeforeRecycle = true
+			if reassert != nil {
+				if err := reassert(); err != nil {
+					return "", err
+				}
+			}
+			recycledCount++
+			active = targetEmail
+			return targetEmail, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: active, MinModelFraction: 0.15, HasModelQuota: true}
+		},
+		CapturePreSwitch: func(_ context.Context) int {
+			capturedCalled = true
+			return 2
+		},
+		OnSwitched: func(targetEmail string) {
+			resumedThreadsCount = 2
+		},
+	})
+
+	// 1. Clicking "Chuyển" on the ALREADY active account is a fast safe no-op (zero LS recycle!)
+	noopRes, err := eng.SwitchManual(context.Background(), "cur@example.com")
+	if err != nil {
+		t.Fatalf("expected already-active SwitchManual to succeed as no-op, got %v", err)
+	}
+	if noopRes.ToEmail != "cur@example.com" || recycledCount != 0 {
+		t.Fatalf("expected 0 LS recycles on already-active switch, got recycled=%d res=%+v", recycledCount, noopRes)
+	}
+
+	// 2. Smart Switch ("") skips badtoken@example.com on refresh failure and fails over to goodbackup@example.com!
+	smartRes, err := eng.SwitchManual(context.Background(), "")
+	if err != nil {
+		t.Fatalf("expected Smart Switch failover to succeed, got %v", err)
+	}
+	if smartRes.ToEmail != "goodbackup@example.com" || !snapshottedBeforeRecycle || resumedThreadsCount != 2 {
+		t.Fatalf("expected failover to goodbackup@example.com with pre-switch snapshot, got res=%+v snapBefore=%v resumed=%d",
+			smartRes, snapshottedBeforeRecycle, resumedThreadsCount)
+	}
+}

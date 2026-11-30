@@ -631,47 +631,60 @@ func EvaluateAutoSwitchTrigger(
 		return effectivePool, "hết AI credits / quota trên phiên đang chạy"
 	}
 
+	addFrac := func(cur *float64, has *bool, v float64) {
+		if !*has || v < *cur {
+			*cur = v
+			*has = true
+		}
+	}
+
 	var frac float64
 	hasFrac := false
+	hasCloudBuckets := hasQuota && (quota.ProjectID != "" || quota.WeeklyReset != "" || quota.FiveHourReset != "" || quota.ClaudeWeeklyReset != "" || quota.ClaudeFiveHourReset != "")
+
 	switch effectivePool {
 	case PoolModeClaude:
 		if sum != nil && strings.EqualFold(sum.ActiveModelPool, PoolModeClaude) && sum.HasActiveModelQuota {
-			frac, hasFrac = sum.ActiveModelFraction, true
-		} else if sum != nil && sum.HasClaudeQuota {
-			frac, hasFrac = sum.ClaudeMinFraction, true
-		} else if hasQuota {
-			frac, hasFrac = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction), true
-		}
-	case PoolModeBoth:
-		var gemFrac, claudeFrac float64
-		hasGem, hasClaude := false, false
-		if sum != nil && sum.HasGeminiQuota {
-			gemFrac, hasGem = sum.GeminiMinFraction, true
-		} else if hasQuota {
-			gemFrac, hasGem = math.Min(quota.WeeklyFraction, quota.FiveHourFraction), true
+			addFrac(&frac, &hasFrac, sum.ActiveModelFraction)
 		}
 		if sum != nil && sum.HasClaudeQuota {
-			claudeFrac, hasClaude = sum.ClaudeMinFraction, true
-		} else if hasQuota {
-			claudeFrac, hasClaude = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction), true
+			addFrac(&frac, &hasFrac, sum.ClaudeMinFraction)
 		}
-		switch {
-		case hasGem && hasClaude:
-			frac, hasFrac = math.Min(gemFrac, claudeFrac), true
-		case hasGem:
-			frac, hasFrac = gemFrac, true
-		case hasClaude:
-			frac, hasFrac = claudeFrac, true
+		if hasCloudBuckets && quota.HasClaudeQuota {
+			addFrac(&frac, &hasFrac, math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction))
+		} else if !hasFrac && hasQuota {
+			addFrac(&frac, &hasFrac, math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction))
+		}
+	case PoolModeBoth:
+		if sum != nil && sum.HasGeminiQuota {
+			addFrac(&frac, &hasFrac, sum.GeminiMinFraction)
+		}
+		if hasCloudBuckets {
+			addFrac(&frac, &hasFrac, math.Min(quota.WeeklyFraction, quota.FiveHourFraction))
+		} else if sum == nil && hasQuota {
+			addFrac(&frac, &hasFrac, math.Min(quota.WeeklyFraction, quota.FiveHourFraction))
+		}
+		if sum != nil && sum.HasClaudeQuota {
+			addFrac(&frac, &hasFrac, sum.ClaudeMinFraction)
+		}
+		if hasCloudBuckets && quota.HasClaudeQuota {
+			addFrac(&frac, &hasFrac, math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction))
+		} else if sum == nil && hasQuota {
+			addFrac(&frac, &hasFrac, math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction))
 		}
 	default: // PoolModeGemini
 		if sum != nil && strings.EqualFold(sum.ActiveModelPool, PoolModeGemini) && sum.HasActiveModelQuota {
-			frac, hasFrac = sum.ActiveModelFraction, true
-		} else if sum != nil && sum.HasGeminiQuota {
-			frac, hasFrac = sum.GeminiMinFraction, true
+			addFrac(&frac, &hasFrac, sum.ActiveModelFraction)
+		}
+		if sum != nil && sum.HasGeminiQuota {
+			addFrac(&frac, &hasFrac, sum.GeminiMinFraction)
 		} else if sum != nil && sum.HasModelQuota {
-			frac, hasFrac = sum.MinModelFraction, true
-		} else if hasQuota {
-			frac, hasFrac = math.Min(quota.WeeklyFraction, quota.FiveHourFraction), true
+			addFrac(&frac, &hasFrac, sum.MinModelFraction)
+		}
+		if hasCloudBuckets {
+			addFrac(&frac, &hasFrac, math.Min(quota.WeeklyFraction, quota.FiveHourFraction))
+		} else if !hasFrac && hasQuota {
+			addFrac(&frac, &hasFrac, math.Min(quota.WeeklyFraction, quota.FiveHourFraction))
 		}
 	}
 
@@ -716,6 +729,9 @@ func (e *Engine) Run(ctx context.Context) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
+	var lastActiveQuotaPoll time.Time
+	var lastActivePollEmail string
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -738,6 +754,18 @@ func (e *Engine) Run(ctx context.Context) {
 				continue
 			}
 			e.deps.Quotas.UpdateFromLiveSummary(sum)
+
+			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 25s so UI bars and trigger stay tightly synced
+			if !strings.EqualFold(lastActivePollEmail, sum.Email) || time.Since(lastActiveQuotaPoll) >= 25*time.Second {
+				lastActivePollEmail = sum.Email
+				lastActiveQuotaPoll = time.Now()
+				activeEmailCopy := sum.Email
+				go func() {
+					qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
+					defer cancelQ()
+					_, _ = e.RefreshQuotas(qCtx, activeEmailCopy)
+				}()
+			}
 
 			quotaStalled := false
 			if e.deps.IdleGate != nil {

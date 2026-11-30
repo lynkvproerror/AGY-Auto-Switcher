@@ -115,6 +115,15 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 		}
 	} else {
 		cur.MinModelFraction = sum.MinModelFraction
+		// Keep synthetic RAM-only entries (where Cloud Code buckets have not yet been fetched) aligned with live summary
+		if cur.ProjectID == "" && cur.WeeklyReset == "" && cur.FiveHourReset == "" {
+			gemMin := sum.MinModelFraction
+			if sum.HasGeminiQuota {
+				gemMin = sum.GeminiMinFraction
+			}
+			cur.WeeklyFraction = gemMin
+			cur.FiveHourFraction = gemMin
+		}
 		if sum.HasAICreditsInfo {
 			cur.AICreditsAmount = sum.AICreditsAmount
 			cur.AICreditsMinUse = sum.AICreditsMinUse

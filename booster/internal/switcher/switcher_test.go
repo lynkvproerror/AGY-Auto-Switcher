@@ -555,6 +555,24 @@ func TestEvaluateAutoSwitchTrigger_ClaudePoolAndZeroAICreditsNoFalseTrigger(t *t
 	if pool3 != "both" || reason3 == "" {
 		t.Fatalf("expected PoolModeBoth trigger when Claude=12%%, got pool=%q reason=%q", pool3, reason3)
 	}
+
+	// 4. Default override model (Neon) still shows 28% in RAM, while another Gemini model (Carbon=19%) or Cloud Code 5h/Weekly bucket (18%) is <= 20% -> MUST trigger!
+	pool4, reason4 := switcher.EvaluateAutoSwitchTrigger(&idlegate.UserQuotaCreditsSummary{
+		Email:               "pro@example.com",
+		ActiveModelPool:     "gemini",
+		ActiveModelFraction: 0.28,
+		HasActiveModelQuota: true,
+		GeminiMinFraction:   0.25,
+		HasGeminiQuota:      true,
+	}, switcher.AccountQuota{
+		Email:            "pro@example.com",
+		WeeklyFraction:   0.41,
+		FiveHourFraction: 0.18,
+		FiveHourReset:    "2026-11-30T15:00:00Z",
+	}, true, cfg, false)
+	if pool4 != "gemini" || reason4 == "" {
+		t.Fatalf("expected auto-switch trigger when Cloud Code 5h=18%% <= 20%% even if cached RAM override=28%%, got pool=%q reason=%q", pool4, reason4)
+	}
 }
 
 func TestEngine_SmartSwitchFailoverAlreadyActiveNoOpAndPreSwitchSnapshot(t *testing.T) {

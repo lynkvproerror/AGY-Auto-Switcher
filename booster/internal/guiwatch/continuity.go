@@ -34,16 +34,19 @@ type ContinuityStatus struct {
 
 // ContinuityConfig configures pre-switch thread snapshotting, RAM identity polling, and conditional continuation dispatch.
 type ContinuityConfig struct {
-	DaemonDir          string
-	BrainDir           string
-	IsProcessAlive     func(uint32) bool
-	HistoryDirs        []string
-	VerifyTimeout      time.Duration
-	PollInterval       time.Duration
-	SettleDelay        time.Duration
-	SnapshotMaxAge     time.Duration
-	WakeupVerifyWindow time.Duration
-	ResumePrompt       string
+	DaemonDir            string
+	BrainDir             string
+	IsProcessAlive       func(uint32) bool
+	HistoryDirs          []string
+	VerifyTimeout        time.Duration
+	PollInterval         time.Duration
+	SettleDelay          time.Duration
+	SnapshotMaxAge       time.Duration
+	WakeupVerifyWindow   time.Duration
+	HotSwapWatchWindow   time.Duration
+	HotSwapWatchInterval time.Duration
+	OnModelIncompatible  func(email string, modelID string)
+	ResumePrompt         string
 }
 
 // ActiveThreadRecord represents an active, mid-turn, or error-interrupted root agent thread captured before switching.
@@ -70,6 +73,8 @@ type ContinuityCoordinator struct {
 	cfg ContinuityConfig
 
 	mu                sync.RWMutex
+	hotSwapGen        uint64
+	rescuedSteps      map[string]time.Time
 	pendingThreads    []ActiveThreadRecord
 	lastTargetEmail   string
 	lastVerifiedEmail string
@@ -104,10 +109,19 @@ func NewContinuityCoordinator(cfg ContinuityConfig) *ContinuityCoordinator {
 	if cfg.WakeupVerifyWindow <= 0 {
 		cfg.WakeupVerifyWindow = 4500 * time.Millisecond
 	}
+	if cfg.HotSwapWatchWindow <= 0 {
+		cfg.HotSwapWatchWindow = 90 * time.Second
+	}
+	if cfg.HotSwapWatchInterval <= 0 {
+		cfg.HotSwapWatchInterval = 3 * time.Second
+	}
 	if strings.TrimSpace(cfg.ResumePrompt) == "" {
 		cfg.ResumePrompt = "Tài khoản đã được chuyển tự động thành công. Vui lòng tiếp tục công việc đang thực hiện."
 	}
-	return &ContinuityCoordinator{cfg: cfg}
+	return &ContinuityCoordinator{
+		cfg:          cfg,
+		rescuedSteps: make(map[string]time.Time),
+	}
 }
 
 // DiscoverActiveThreadHistoryDirs returns all active_threads_history directories across repo and stores.
@@ -289,13 +303,30 @@ func pruneSnapshotDir(dir string, keep int) {
 	}
 }
 
-// HandleHotSwapTransition verifies targetEmail in the live non-restarted Language Server and only rescues
-// trajectories that actually emit an error (e.g. model cohort mismatch or 429) without injecting any prompts
-// into healthy running or sleeping conversations.
+func (c *ContinuityCoordinator) nextHotSwapGen() uint64 {
+	c.mu.Lock()
+	c.hotSwapGen++
+	gen := c.hotSwapGen
+	c.mu.Unlock()
+	return gen
+}
+
+func (c *ContinuityCoordinator) currentHotSwapGen() uint64 {
+	c.mu.RLock()
+	gen := c.hotSwapGen
+	c.mu.RUnlock()
+	return gen
+}
+
+// HandleHotSwapTransition verifies targetEmail in the live non-restarted Language Server and runs both an immediate
+// check and a bounded post-switch watchdog window (default 90s) so active conversations executing local tools across
+// the hot-swap that emit a delayed 404/model_mismatch on their next LLM call (+35s, +49s...) are rescued once with
+// zero prompt injection into healthy conversations.
 func (c *ContinuityCoordinator) HandleHotSwapTransition(ctx context.Context, targetEmail string) {
 	if c == nil || strings.TrimSpace(targetEmail) == "" {
 		return
 	}
+	myGen := c.nextHotSwapGen()
 	now := time.Now()
 	verifyCtx, cancelVerify := context.WithTimeout(ctx, c.cfg.VerifyTimeout)
 	hub, verifiedEmail, verifyErr := idlegate.WaitForAccountEmailAcrossHubs(
@@ -320,21 +351,66 @@ func (c *ContinuityCoordinator) HandleHotSwapTransition(ctx context.Context, tar
 	}
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
-	rpcCtx, cancelRPC := context.WithTimeout(ctx, 5*time.Second)
-	trajs, trajErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(rpcCtx, baseURL, hub.CSRFToken)
-	catalog, _ := idlegate.QueryModelCatalogRPC(rpcCtx, baseURL, hub.CSRFToken)
-	cancelRPC()
-	if trajErr != nil {
-		trajs = map[string]idlegate.TrajectoryInfo{}
+	scanPass := func(checkEmail bool) (int, bool) {
+		if c.currentHotSwapGen() != myGen || ctx.Err() != nil {
+			return 0, false
+		}
+		if checkEmail {
+			eCtx, cancelE := context.WithTimeout(ctx, 1500*time.Millisecond)
+			curEmail, eErr := idlegate.QueryUserStatusRPC(eCtx, baseURL, hub.CSRFToken)
+			cancelE()
+			if eErr == nil && strings.TrimSpace(curEmail) != "" && !strings.EqualFold(strings.TrimSpace(curEmail), strings.TrimSpace(targetEmail)) {
+				return 0, false
+			}
+		}
+		rpcCtx, cancelRPC := context.WithTimeout(ctx, 5*time.Second)
+		trajs, trajErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(rpcCtx, baseURL, hub.CSRFToken)
+		catalog, _ := idlegate.QueryModelCatalogRPC(rpcCtx, baseURL, hub.CSRFToken)
+		cancelRPC()
+		if trajErr != nil {
+			return 0, true
+		}
+		n := c.rescueRecentPostSwitchErrors(ctx, baseURL, hub.CSRFToken, targetEmail, trajs, catalog, nil, now)
+		return n, true
 	}
 
-	rescued := c.rescueRecentPostSwitchErrors(ctx, baseURL, hub.CSRFToken, targetEmail, trajs, catalog, nil, now)
+	totalRescued, keepWatching := scanPass(false)
 	c.recordOutcome(
-		fmt.Sprintf("HOT_SWAP_OK (rescued=%d)", rescued),
+		fmt.Sprintf("HOT_SWAP_OK (rescued=%d)", totalRescued),
 		targetEmail,
 		verifiedEmail,
-		fmt.Sprintf("Đổi nóng trên RAM sang %s hoàn tất không chèn prompt (rescued=%d)", verifiedEmail, rescued),
+		fmt.Sprintf("Đổi nóng trên RAM sang %s hoàn tất không chèn prompt (rescued=%d)", verifiedEmail, totalRescued),
 	)
+	if !keepWatching || c.cfg.HotSwapWatchWindow <= c.cfg.SettleDelay {
+		return
+	}
+
+	deadline := now.Add(c.cfg.HotSwapWatchWindow)
+	watchTicker := time.NewTicker(c.cfg.HotSwapWatchInterval)
+	defer watchTicker.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-watchTicker.C:
+			if time.Now().After(deadline) {
+				return
+			}
+			n, cont := scanPass(true)
+			if !cont {
+				return
+			}
+			if n > 0 {
+				totalRescued += n
+				c.recordOutcome(
+					fmt.Sprintf("HOT_SWAP_OK (rescued=%d)", totalRescued),
+					targetEmail,
+					verifiedEmail,
+					fmt.Sprintf("Watchdog hậu kiểm tự cứu %d phiên lỗi trễ trên %s (tổng rescued=%d)", n, verifiedEmail, totalRescued),
+				)
+			}
+		}
+	}
 }
 
 // HandleSwitchTransition verifies targetEmail in the restarted Language Server and resumes any
@@ -358,6 +434,7 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 	}
 	now := time.Now()
 	c.mu.Lock()
+	c.hotSwapGen++
 	if strings.EqualFold(c.lastTargetEmail, targetEmail) && !c.lastSwitchAt.IsZero() && now.Sub(c.lastSwitchAt) < 2*time.Second && len(explicitThreads) == 0 {
 		c.mu.Unlock()
 		return
@@ -513,28 +590,55 @@ func (c *ContinuityCoordinator) rescueRecentPostSwitchErrors(
 		}
 	}
 	for _, id := range ids {
+		info := trajs[id]
 		dCtx, cancelD := context.WithTimeout(ctx, 2*time.Second)
-		errReason, isErr, err := idlegate.DetectRecentTrajectoryErrorRPC(dCtx, baseURL, csrfToken, id)
+		detail, err := idlegate.DetectRecentTrajectoryErrorDetailRPC(dCtx, baseURL, csrfToken, id, info.StepCount)
 		cancelD()
-		if err != nil || !isErr {
+		if err != nil || !detail.IsError {
 			continue
 		}
-		info := trajs[id]
+		if !detail.CreatedAt.IsZero() && detail.CreatedAt.Before(switchStartedAt.Add(-3*time.Second)) {
+			continue
+		}
+		stepKey := fmt.Sprintf("%s:%d", id, detail.ErrorStepIndex)
+		c.mu.RLock()
+		_, alreadyRescued := c.rescuedSteps[stepKey]
+		c.mu.RUnlock()
+		if alreadyRescued {
+			continue
+		}
+
+		slug := idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, id)
 		th := ActiveThreadRecord{
 			ThreadID:     id,
 			IsMainPane:   newestViewID != "" && id == newestViewID,
-			ModelSlug:    idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, id),
-			Reason:       errReason,
+			Model:        detail.FailedModel,
+			ModelSlug:    slug,
+			Reason:       detail.Reason,
 			PreStepCount: info.StepCount,
 			CapturedAt:   switchStartedAt,
 		}
-		th.Model = resolveThreadModelOnNewAccount(th, catalog)
+		if detail.Reason == "model_mismatch" && strings.TrimSpace(detail.FailedModel) != "" {
+			if c.cfg.OnModelIncompatible != nil {
+				c.cfg.OnModelIncompatible(targetEmail, detail.FailedModel)
+			}
+			th.Model = idlegate.ResolveAlternateModelExcluding(detail.FailedModel, slug, catalog)
+		}
+		if strings.TrimSpace(th.Model) == "" {
+			th.Model = resolveThreadModelOnNewAccount(th, catalog)
+		}
 		if err := resumeAndVerifyThreadWakeup(ctx, baseURL, csrfToken, th, th.PreStepCount, c.cfg.ResumePrompt, c.cfg.WakeupVerifyWindow, c.cfg.PollInterval); err != nil {
-			c.recordEvent("AUTO_RESCUE_FAILED", targetEmail, fmt.Sprintf("Thread %s (%s) lỗi tự cứu: %v", id, errReason, err))
+			c.recordEvent("AUTO_RESCUE_FAILED", targetEmail, fmt.Sprintf("Thread %s (%s) lỗi tự cứu: %v", id, detail.Reason, err))
 			continue
 		}
+		c.mu.Lock()
+		if c.rescuedSteps == nil {
+			c.rescuedSteps = make(map[string]time.Time)
+		}
+		c.rescuedSteps[stepKey] = time.Now()
+		c.mu.Unlock()
 		rescued++
-		c.recordEvent("AUTO_RESCUE_SENT", targetEmail, fmt.Sprintf("Đã tự động khôi phục thread %s (%s -> model=%s)", id, errReason, th.Model))
+		c.recordEvent("AUTO_RESCUE_SENT", targetEmail, fmt.Sprintf("Đã tự động khôi phục thread %s (%s -> model=%s)", id, detail.Reason, th.Model))
 	}
 	return rescued
 }

@@ -30,7 +30,44 @@ type AccountQuota struct {
 	IsForbidden            bool      `json:"is_forbidden,omitempty"`
 	TosBlocked             bool      `json:"tos_blocked,omitempty"`
 	ErrorMessage           string    `json:"error_message,omitempty"`
+	SupportedModels        []string  `json:"supported_models,omitempty"`
+	UnsupportedModels      []string  `json:"unsupported_models,omitempty"`
 	LastUpdated            time.Time `json:"last_updated,omitempty"`
+}
+
+// SupportsRequiredModels evaluates whether this account is compatible with all active conversation models.
+// Any model recorded in UnsupportedModels (e.g. from a prior HTTP 404 entity cohort rejection) immediately marks
+// the account incompatible; if SupportedModels has been populated and lacks a required model (while not already
+// covered by a tier alias), it also marks the account incompatible.
+func (q AccountQuota) SupportsRequiredModels(required []string) bool {
+	if len(required) == 0 {
+		return true
+	}
+	unsup := make(map[string]bool, len(q.UnsupportedModels))
+	for _, m := range q.UnsupportedModels {
+		if t := strings.TrimSpace(m); t != "" {
+			unsup[t] = true
+		}
+	}
+	sup := make(map[string]bool, len(q.SupportedModels))
+	for _, m := range q.SupportedModels {
+		if t := strings.TrimSpace(m); t != "" {
+			sup[t] = true
+		}
+	}
+	for _, req := range required {
+		r := strings.TrimSpace(req)
+		if r == "" {
+			continue
+		}
+		if unsup[r] {
+			return false
+		}
+		if len(sup) > 0 && !sup[r] {
+			return false
+		}
+	}
+	return true
 }
 
 // Candidate represents a ranked account entry for candidate selection and UI presentation.
@@ -295,6 +332,21 @@ func RankCandidatesForPool(
 	cfg Config,
 	activeModelPool string,
 ) []Candidate {
+	return RankCandidatesForPoolAndModels(creds, quotas, health, activeEmail, cfg, activeModelPool, nil)
+}
+
+// RankCandidatesForPoolAndModels prioritizes candidates compatible with requiredModels ahead of accounts known
+// to lack or reject any active conversation model (e.g. HTTP 404 cohort mismatch), keeping incompatible accounts
+// at the tail only as a last-resort fallback so active agents never crash when a compatible account exists.
+func RankCandidatesForPoolAndModels(
+	creds []vault.StoredCredential,
+	quotas map[string]AccountQuota,
+	health map[string]vault.TokenHealth,
+	activeEmail string,
+	cfg Config,
+	activeModelPool string,
+	requiredModels []string,
+) []Candidate {
 	pool := ResolveEffectivePool(cfg.QuotaPoolMode, activeModelPool)
 	all := BuildAccountViewsForPool(creds, quotas, health, activeEmail, cfg, activeModelPool)
 	var eligible []Candidate
@@ -307,14 +359,31 @@ func RankCandidatesForPool(
 			fallback = append(fallback, c)
 		}
 	}
+	isCompat := func(email string) bool {
+		if len(requiredModels) == 0 || quotas == nil {
+			return true
+		}
+		q, ok := quotas[strings.ToLower(strings.TrimSpace(email))]
+		if !ok {
+			return true
+		}
+		return q.SupportsRequiredModels(requiredModels)
+	}
+	lessFn := func(a, b Candidate) bool {
+		ca, cb := isCompat(a.Email), isCompat(b.Email)
+		if ca != cb {
+			return ca
+		}
+		return compareCandidatesForPool(a, b, cfg.PreferHighWeekly, pool)
+	}
 	sort.SliceStable(eligible, func(i, j int) bool {
-		return compareCandidatesForPool(eligible[i], eligible[j], cfg.PreferHighWeekly, pool)
+		return lessFn(eligible[i], eligible[j])
 	})
 	if len(eligible) > 0 {
 		return eligible
 	}
 	sort.SliceStable(fallback, func(i, j int) bool {
-		return compareCandidatesForPool(fallback[i], fallback[j], cfg.PreferHighWeekly, pool)
+		return lessFn(fallback[i], fallback[j])
 	})
 	return fallback
 }

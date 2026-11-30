@@ -50,7 +50,7 @@ func NewQuotaStore(logDir string, baseURL string) *QuotaStore {
 	}
 }
 
-// Set inserts or updates an AccountQuota entry in memory.
+// Set inserts or updates an AccountQuota entry in memory, preserving previously learned model cohort lists when omitted.
 func (qs *QuotaStore) Set(q AccountQuota) {
 	email := strings.ToLower(strings.TrimSpace(q.Email))
 	if email == "" {
@@ -58,8 +58,51 @@ func (qs *QuotaStore) Set(q AccountQuota) {
 	}
 	q.Email = email
 	qs.mu.Lock()
+	if prev, ok := qs.byEmail[email]; ok {
+		if len(q.SupportedModels) == 0 && len(prev.SupportedModels) > 0 {
+			q.SupportedModels = append([]string(nil), prev.SupportedModels...)
+		}
+		if len(q.UnsupportedModels) == 0 && len(prev.UnsupportedModels) > 0 {
+			q.UnsupportedModels = append([]string(nil), prev.UnsupportedModels...)
+		}
+	}
 	qs.byEmail[email] = q
 	qs.mu.Unlock()
+}
+
+// RecordUnsupportedModel records that email's backend cohort rejected modelID (e.g. HTTP 404 entity not found)
+// and persists the updated quota matrix to disk so future switches avoid this account while modelID is active.
+func (qs *QuotaStore) RecordUnsupportedModel(email string, modelID string) {
+	em := strings.ToLower(strings.TrimSpace(email))
+	mid := strings.TrimSpace(modelID)
+	if em == "" || mid == "" {
+		return
+	}
+	qs.mu.Lock()
+	cur, exists := qs.byEmail[em]
+	if !exists {
+		cur = AccountQuota{
+			Email:                  em,
+			Tier:                   "PRO",
+			WeeklyFraction:         0.50,
+			FiveHourFraction:       0.50,
+			ClaudeWeeklyFraction:   1.0,
+			ClaudeFiveHourFraction: 1.0,
+			MinModelFraction:       0.50,
+			LastUpdated:            time.Now().UTC(),
+		}
+	}
+	for _, existing := range cur.UnsupportedModels {
+		if existing == mid {
+			qs.mu.Unlock()
+			return
+		}
+	}
+	cur.UnsupportedModels = append(cur.UnsupportedModels, mid)
+	sort.Strings(cur.UnsupportedModels)
+	qs.byEmail[em] = cur
+	qs.mu.Unlock()
+	_ = qs.SaveToDisk()
 }
 
 // Get retrieves an AccountQuota entry by email.
@@ -129,6 +172,9 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 			cur.AICreditsMinUse = sum.AICreditsMinUse
 		}
 	}
+	if len(sum.SupportedModels) > 0 {
+		cur.SupportedModels = append([]string(nil), sum.SupportedModels...)
+	}
 	qs.byEmail[email] = cur
 	qs.mu.Unlock()
 }
@@ -189,18 +235,20 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 	}
 	var doc struct {
 		Matrix map[string]struct {
-			Email           string     `json:"email"`
-			Tier            string     `json:"tier"`
-			Gemini          diskBucket `json:"gemini"`
-			Claude          diskBucket `json:"claude"`
-			AICreditsAmount int        `json:"ai_credits_amount"`
-			AICreditsMinUse int        `json:"ai_credits_min_use"`
-			ProjectID       string     `json:"project_id"`
-			Status          string     `json:"status"`
-			IsForbidden     bool       `json:"is_forbidden"`
-			TosBlocked      bool       `json:"tos_blocked"`
-			ErrorMessage    string     `json:"error_message"`
-			LastUpdated     time.Time  `json:"last_updated"`
+			Email             string     `json:"email"`
+			Tier              string     `json:"tier"`
+			Gemini            diskBucket `json:"gemini"`
+			Claude            diskBucket `json:"claude"`
+			AICreditsAmount   int        `json:"ai_credits_amount"`
+			AICreditsMinUse   int        `json:"ai_credits_min_use"`
+			ProjectID         string     `json:"project_id"`
+			Status            string     `json:"status"`
+			IsForbidden       bool       `json:"is_forbidden"`
+			TosBlocked        bool       `json:"tos_blocked"`
+			ErrorMessage      string     `json:"error_message"`
+			SupportedModels   []string   `json:"supported_models"`
+			UnsupportedModels []string   `json:"unsupported_models"`
+			LastUpdated       time.Time  `json:"last_updated"`
 		} `json:"matrix"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
@@ -249,6 +297,8 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			IsForbidden:            item.IsForbidden,
 			TosBlocked:             item.TosBlocked,
 			ErrorMessage:           item.ErrorMessage,
+			SupportedModels:        append([]string(nil), item.SupportedModels...),
+			UnsupportedModels:      append([]string(nil), item.UnsupportedModels...),
 			LastUpdated:            item.LastUpdated,
 		}
 		loaded++
@@ -282,18 +332,20 @@ func (qs *QuotaStore) SaveToDisk() error {
 		WeeklyReset       string  `json:"weekly_reset,omitempty"`
 	}
 	type logEntry struct {
-		Email           string    `json:"email"`
-		Tier            string    `json:"tier,omitempty"`
-		Gemini          logBucket `json:"gemini"`
-		Claude          logBucket `json:"claude"`
-		AICreditsAmount int       `json:"ai_credits_amount"`
-		AICreditsMinUse int       `json:"ai_credits_min_use,omitempty"`
-		ProjectID       string    `json:"project_id,omitempty"`
-		Status          string    `json:"status"`
-		IsForbidden     bool      `json:"is_forbidden,omitempty"`
-		TosBlocked      bool      `json:"tos_blocked,omitempty"`
-		ErrorMessage    string    `json:"error_message,omitempty"`
-		LastUpdated     time.Time `json:"last_updated"`
+		Email             string    `json:"email"`
+		Tier              string    `json:"tier,omitempty"`
+		Gemini            logBucket `json:"gemini"`
+		Claude            logBucket `json:"claude"`
+		AICreditsAmount   int       `json:"ai_credits_amount"`
+		AICreditsMinUse   int       `json:"ai_credits_min_use,omitempty"`
+		ProjectID         string    `json:"project_id,omitempty"`
+		Status            string    `json:"status"`
+		IsForbidden       bool      `json:"is_forbidden,omitempty"`
+		TosBlocked        bool      `json:"tos_blocked,omitempty"`
+		ErrorMessage      string    `json:"error_message,omitempty"`
+		SupportedModels   []string  `json:"supported_models,omitempty"`
+		UnsupportedModels []string  `json:"unsupported_models,omitempty"`
+		LastUpdated       time.Time `json:"last_updated"`
 	}
 	matrix := make(map[string]logEntry, len(snap))
 	for email, q := range snap {
@@ -316,14 +368,16 @@ func (qs *QuotaStore) SaveToDisk() error {
 				FiveHourReset:     q.ClaudeFiveHourReset,
 				WeeklyReset:       q.ClaudeWeeklyReset,
 			},
-			AICreditsAmount: q.AICreditsAmount,
-			AICreditsMinUse: q.AICreditsMinUse,
-			ProjectID:       q.ProjectID,
-			Status:          q.Status,
-			IsForbidden:     q.IsForbidden,
-			TosBlocked:      q.TosBlocked,
-			ErrorMessage:    q.ErrorMessage,
-			LastUpdated:     q.LastUpdated,
+			AICreditsAmount:   q.AICreditsAmount,
+			AICreditsMinUse:   q.AICreditsMinUse,
+			ProjectID:         q.ProjectID,
+			Status:            q.Status,
+			IsForbidden:       q.IsForbidden,
+			TosBlocked:        q.TosBlocked,
+			ErrorMessage:      q.ErrorMessage,
+			SupportedModels:   q.SupportedModels,
+			UnsupportedModels: q.UnsupportedModels,
+			LastUpdated:       q.LastUpdated,
 		}
 	}
 	doc := map[string]any{

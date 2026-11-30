@@ -563,3 +563,116 @@ func TestQueryModelCatalog_AliasesAndSkipsDisabled(t *testing.T) {
 		t.Fatalf("expected gemini-4-carbon-medium aliased to MODEL_PLACEHOLDER_M526 (preserve effort tier), got %q", got)
 	}
 }
+
+func TestDetectRecentTrajectoryErrorDetail_UsesStepOffsetAndClassifies404Entity(t *testing.T) {
+	var gotOffset int
+	refreshCalled := false
+	errAt := time.Now().UTC().Format(time.RFC3339Nano)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData":
+			refreshCalled = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"clientModelConfigs": []any{}})
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					"ae4cdd0f-root": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_RUNNING",
+						"stepCount":          186353,
+						"lastModifiedTime":   errAt,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "ae4cdd0f-root"},
+					},
+					"sub-child": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_RUNNING",
+						"stepCount":          12,
+						"lastModifiedTime":   errAt,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "ae4cdd0f-root"},
+					},
+				},
+			})
+		case "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps":
+			var req struct {
+				CascadeID  string `json:"cascadeId"`
+				StepOffset int    `json:"stepOffset"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotOffset = req.StepOffset
+			if req.StepOffset != 186347 {
+				http.Error(w, "missing bounded stepOffset on 186k trajectory", http.StatusGatewayTimeout)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"steps": []any{
+					map[string]any{
+						"type":     "CORTEX_STEP_TYPE_RUN_COMMAND",
+						"metadata": map[string]any{"generatorModel": "MODEL_PLACEHOLDER_M427"},
+					},
+					map[string]any{
+						"type":     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+						"metadata": map[string]any{"createdAt": errAt},
+					},
+					map[string]any{
+						"type":     "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+						"status":   "CORTEX_STEP_STATUS_DONE",
+						"metadata": map[string]any{"createdAt": errAt},
+						"errorMessage": map[string]any{
+							"error": map[string]any{
+								"userErrorMessage":  "Agent execution terminated due to error.",
+								"modelErrorMessage": "NOT_FOUND (code 404): Requested entity was not found.",
+								"shortError":        "NOT_FOUND (code 404): Requested entity was not found.",
+							},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	if err := RefreshModelConfigDataRPC(context.Background(), srv.URL, "csrf"); err != nil || !refreshCalled {
+		t.Fatalf("RefreshModelConfigDataRPC failed: called=%v err=%v", refreshCalled, err)
+	}
+
+	activeModels, err := QueryActiveConversationModelsRPC(context.Background(), srv.URL, "csrf", time.Now().Add(-5*time.Minute))
+	if err != nil || len(activeModels) != 1 || activeModels[0] != "MODEL_PLACEHOLDER_M427" {
+		t.Fatalf("expected active model [MODEL_PLACEHOLDER_M427], got %v (err=%v)", activeModels, err)
+	}
+
+	detail, err := DetectRecentTrajectoryErrorDetailRPC(context.Background(), srv.URL, "csrf", "ae4cdd0f-root", 186353)
+	if err != nil {
+		t.Fatalf("DetectRecentTrajectoryErrorDetailRPC failed: %v", err)
+	}
+	if gotOffset != 186347 {
+		t.Fatalf("expected stepOffset=186347, got %d", gotOffset)
+	}
+	if !detail.IsError || detail.Reason != "model_mismatch" || detail.FailedModel != "MODEL_PLACEHOLDER_M427" {
+		t.Fatalf("expected model_mismatch with FailedModel=MODEL_PLACEHOLDER_M427, got %+v", detail)
+	}
+
+	// Even if GetUserStatus still claimed M427 was supported alongside M525, ResolveAlternateModelExcluding MUST exclude M427!
+	cat := ModelCatalog{
+		DefaultModel: "MODEL_PLACEHOLDER_M427",
+		SupportedModels: map[string]bool{
+			"MODEL_PLACEHOLDER_M427": true,
+			"MODEL_PLACEHOLDER_M525": true,
+			"MODEL_PLACEHOLDER_M526": true,
+		},
+		SlugToModel: map[string]string{
+			"gemini-4-carbon-high":     "MODEL_PLACEHOLDER_M427",
+			"gemini-4-hydrogen-high":   "MODEL_PLACEHOLDER_M525",
+			"gemini-4-hydrogen-medium": "MODEL_PLACEHOLDER_M526",
+		},
+		ModelToLabel: map[string]string{
+			"MODEL_PLACEHOLDER_M427": "Gemini 4 Carbon (High)",
+			"MODEL_PLACEHOLDER_M525": "Gemini 4 Hydrogen (High)",
+			"MODEL_PLACEHOLDER_M526": "Gemini 4 Hydrogen (Medium)",
+		},
+	}
+	alt := ResolveAlternateModelExcluding("MODEL_PLACEHOLDER_M427", "gemini-4-carbon-high", cat)
+	if alt != "MODEL_PLACEHOLDER_M525" {
+		t.Fatalf("expected tier-matched alternate MODEL_PLACEHOLDER_M525 excluding failing M427, got %q", alt)
+	}
+}

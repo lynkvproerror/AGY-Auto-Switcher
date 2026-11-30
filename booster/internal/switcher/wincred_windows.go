@@ -240,10 +240,25 @@ func readWinCredBlob(target string) ([]byte, error) {
 	return out, nil
 }
 
+// DefaultReadWinCredAccessToken reads the currently stored OAuth access_token from WinCred gemini:antigravity.
+func DefaultReadWinCredAccessToken() string {
+	for _, target := range wincredTargetIDs {
+		raw, err := readWinCredBlob(target)
+		if err != nil {
+			continue
+		}
+		var parsed wincredPayload
+		if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Token.AccessToken) != "" {
+			return strings.TrimSpace(parsed.Token.AccessToken)
+		}
+	}
+	return ""
+}
+
 // DefaultTryHotSwapLanguageServer attempts in-memory OAuth token synchronization via HasAuthToken + GetAuthStatus
-// on running language_server hubs after credentials are written to WinCred, preserving all active agents,
-// subagents, background commands, and schedules without killing language_server. Returns swapped=false when
-// the running process keeps its previous session email in RAM so the engine can cleanly fall back to recycle.
+// + GetCascadeModelConfigData on running language_server hubs after credentials are written to WinCred, preserving
+// all active agents, subagents, background commands, and schedules without killing language_server. Returns swapped=false
+// when the running process keeps its previous session email in RAM so the engine can cleanly fall back to recycle.
 func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (string, bool, error) {
 	daemonDir := idlegate.DefaultDaemonDir()
 	hubs := idlegate.ParseLiveDaemonHubs(daemonDir, idlegate.IsProcessAlive)
@@ -260,6 +275,7 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 			cCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 			_, _ = idlegate.HasAuthTokenRPC(cCtx, baseURL, hub.CSRFToken)
 			_ = idlegate.GetAuthStatusRPC(cCtx, baseURL, hub.CSRFToken)
+			_ = idlegate.RefreshModelConfigDataRPC(cCtx, baseURL, hub.CSRFToken)
 			em, err := idlegate.QueryUserStatusRPC(cCtx, baseURL, hub.CSRFToken)
 			cancel()
 			if err != nil || !strings.EqualFold(strings.TrimSpace(em), strings.TrimSpace(targetEmail)) {

@@ -176,8 +176,11 @@ func main() {
 
 	timelineDirs := guiwatch.DiscoverTimelineDirs(*repoRoot, stores...)
 	historyDirs := guiwatch.DiscoverActiveThreadHistoryDirs(*repoRoot, stores...)
+	cfgStore := switcher.NewConfigStore(filepath.Join(*repoRoot, "switcher_config.json"))
+	quotaStore := switcher.NewQuotaStore(filepath.Join(*repoRoot, "logs", "quota_log"), "")
 	continuityCoord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
-		HistoryDirs: historyDirs,
+		HistoryDirs:         historyDirs,
+		OnModelIncompatible: quotaStore.RecordUnsupportedModel,
 	})
 
 	idleGate, gateErr := idlegate.NewGate(idlegate.NewDetector(), idlegate.GateConfig{
@@ -197,8 +200,6 @@ func main() {
 	})
 	go healthMon.Run(watchCtx, 15*time.Minute)
 
-	cfgStore := switcher.NewConfigStore(filepath.Join(*repoRoot, "switcher_config.json"))
-	quotaStore := switcher.NewQuotaStore(filepath.Join(*repoRoot, "logs", "quota_log"), "")
 	swEngine := switcher.NewEngine(switcher.EngineDeps{
 		Store:        vStore,
 		Config:       cfgStore,

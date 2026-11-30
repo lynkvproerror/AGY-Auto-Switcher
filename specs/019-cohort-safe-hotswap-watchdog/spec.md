@@ -1,0 +1,24 @@
+# Spec: Cohort-Safe Candidate Selection, StepOffset Error Detection, 90s Post-Switch Watchdog & Anti-Drift Guard
+
+- **Status:** `completed`
+- **Profile:** `fullstack`
+- **Created:** `2026-11-30`
+
+## Objective (What & Why)
+- **What:** Eliminate post-switch `HTTP 404: Requested entity was not found` model cohort crashes across active conversations by (1) prioritizing candidate accounts compatible with currently active conversation models and immediately refreshing model catalog state during in-memory hot-swap, (2) querying tail trajectory steps with bounded `stepOffset` (`<10ms` even on `180k+`-step conversations) while classifying `404 Requested entity was not found` alongside `unknown model key` and remapping away from the failing model ID, (3) running a continuous `90s` post-switch watchdog window to catch delayed mid-turn LLM calls (`+35s`, `+49s`), and (4) healing stale background token-refresh drift in memory without triggering redundant account switches.
+- **Why:** During the `17:49:22` in-memory hot-swap onto an account lacking `Carbon (High)` entitlement while two conversations were mid-tool-execution, both conversations threw `NOT_FOUND (code 404): Requested entity was not found` at `+35s` and `+49s` after the switch, and post-switch recovery missed them because `HandleHotSwapTransition` only checked once at `+2.6s`, `GetCascadeTrajectorySteps` without `stepOffset` timed out on `186k`-step trajectories, and `transcript.jsonl` on disk omits error steps. Additionally, stale background token refresh callbacks at ~58 minutes briefly reverted the in-memory identity and caused an unnecessary switch.
+- **Target Users:** Operators running long, multi-agent creative and engineering sessions across multiple accounts in mixed model cohorts.
+
+## Boundaries
+- **Always do:** Prefer candidate accounts that have not rejected active conversation models; force live model catalog reload during in-memory hot-swap; pass bounded `stepOffset` on trajectory step inspections; exclude the failing model ID when remapping a `404` / `model_mismatch` conversation onto a tier-matched sibling model; monitor post-switch conversations across a bounded `90s` watchdog window with strict `(threadID, stepCount)` single-rescue deduplication; re-synchronize in-memory identity when background refresh drifts away from the pinned credential.
+- **Ask first:** Changing user-configured quota thresholds or disabling accounts permanently.
+- **Never do:** Request full `0..stepCount` trajectory histories without `stepOffset`; re-send a failing model ID after it caused `404` or `model_mismatch`; inject prompts into healthy running or idle conversations; log raw email addresses or tokens.
+
+## Acceptance Criteria (Given / When / Then)
+- **AC-1:** Given active root conversations using a specific model identifier (`MODEL_PLACEHOLDER_M427`) and multiple eligible backup accounts where one account is known to reject or lack `MODEL_PLACEHOLDER_M427` while another supports it, When candidate ranking and selection run, Then compatible accounts are prioritized ahead of incompatible accounts (retaining incompatible accounts only as last-resort fallbacks), and in-memory hot-swap refreshes the live model catalog immediately.
+- **AC-2:** Given a conversation with `186,350` steps whose tail step is `CORTEX_STEP_TYPE_ERROR_MESSAGE` containing `NOT_FOUND (code 404): Requested entity was not found.` preceded by a step with `generatorModel: MODEL_PLACEHOLDER_M427`, When tail error detection runs, Then it requests `GetCascadeTrajectorySteps` with `stepOffset = stepCount - 6`, classifies the error as `model_mismatch`, extracts `FailedModel = MODEL_PLACEHOLDER_M427` and error `CreatedAt`, and resolves an enabled tier-matched sibling model (`MODEL_PLACEHOLDER_M525`) strictly excluding `MODEL_PLACEHOLDER_M427`.
+- **AC-3:** Given an active conversation executing local tools across an in-memory hot-swap that only calls the model endpoint `+35s` or `+49s` later and fails with `404 Requested entity was not found`, When `HandleHotSwapTransition` monitors the post-switch watchdog window, Then it detects the delayed post-switch error within one watchdog tick, records the incompatible model against that account, and wakes the affected conversation exactly once (deduplicated by `(threadID, stepCount)`) while leaving healthy conversations untouched.
+- **AC-4:** Given an account pinned in credential storage by the switcher while a stale in-memory refresh callback inside the language server temporarily reverts `GetUserStatus` to a previous account email without changing stored credentials, When the background monitor ticks, Then it detects the in-memory drift against the pinned credential and re-synchronizes the language server back to the pinned account without triggering a redundant switch.
+
+## Clarifications & Open Questions
+- Resolved: Operator approved immediate implementation (`"Triển khai"`) of all 4 protection layers.

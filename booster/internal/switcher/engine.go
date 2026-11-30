@@ -77,7 +77,9 @@ type EngineDeps struct {
 	HotSwapLS             func(ctx context.Context, targetEmail string) (verifiedEmail string, swapped bool, err error)
 	RecycleLS             func(ctx context.Context, targetEmail string) (string, error)
 	RecycleLSWithReassert func(ctx context.Context, targetEmail string, reassert func() error) (string, error)
+	ReadStoredAccessToken func() string
 	QueryActiveSummary    func() *idlegate.UserQuotaCreditsSummary
+	QueryActiveModels     func() []string
 	CapturePreSwitch      func(ctx context.Context) int
 	OnSwitched            func(targetEmail string)
 	OnHotSwitched         func(targetEmail string)
@@ -95,11 +97,13 @@ type Engine struct {
 	statusMsg      string
 	lastErr        string
 	lastSwitchedAt time.Time
+	pinnedEmail    string
 	events         []SwitchEvent
 }
 
 // NewEngine constructs a Pure-Go Switcher Engine with production defaults for any omitted OS callbacks.
 func NewEngine(deps EngineDeps) *Engine {
+	hasMockedOS := deps.WriteCredentials != nil || deps.RecycleLS != nil || deps.RecycleLSWithReassert != nil || deps.HotSwapLS != nil
 	if deps.Config == nil {
 		deps.Config = NewConfigStore("")
 	}
@@ -108,6 +112,9 @@ func NewEngine(deps EngineDeps) *Engine {
 	}
 	if deps.WriteCredentials == nil {
 		deps.WriteCredentials = DefaultWriteCompositeCredentials
+	}
+	if !hasMockedOS && deps.ReadStoredAccessToken == nil {
+		deps.ReadStoredAccessToken = DefaultReadWinCredAccessToken
 	}
 	if deps.RecycleLSWithReassert == nil {
 		if deps.RecycleLS != nil {
@@ -125,6 +132,9 @@ func NewEngine(deps EngineDeps) *Engine {
 	}
 	if deps.QueryActiveSummary == nil {
 		deps.QueryActiveSummary = idlegate.QueryDefaultUserStatusSummary
+	}
+	if !hasMockedOS && deps.QueryActiveModels == nil {
+		deps.QueryActiveModels = idlegate.QueryDefaultActiveConversationModels
 	}
 	return &Engine{
 		deps:      deps,
@@ -348,7 +358,11 @@ func (e *Engine) rankCandidates(activeEmail string, activePool string) ([]Candid
 	if e.deps.Health != nil {
 		healthSnap = e.deps.Health.Snapshot()
 	}
-	ranked := RankCandidatesForPool(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, e.deps.Config.Get(), activePool)
+	var reqModels []string
+	if e.deps.QueryActiveModels != nil {
+		reqModels = e.deps.QueryActiveModels()
+	}
+	ranked := RankCandidatesForPoolAndModels(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, e.deps.Config.Get(), activePool, reqModels)
 	if len(ranked) == 0 {
 		return nil, errors.New("không có tài khoản dự phòng nào đang BẬT và hợp lệ")
 	}
@@ -491,10 +505,13 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		e.failSwitch(start, fromEmail, targetEmail, mode, err)
 		return SwitchResult{}, err
 	}
+	e.stateMu.Lock()
+	e.pinnedEmail = targetEmail
+	e.stateMu.Unlock()
 	e.logTimeline(start, time.Since(start), "WINCRED_WRITE", fmt.Sprintf("Đã ghi token mới của %s vào WinCred", targetEmail))
 
-	// 2. Try zero-restart RAM Hot-Swap first (HasAuthToken + GetAuthStatus sync) so running agents,
-	// subagents, background commands, and schedules continue uninterrupted without injecting any prompts.
+	// 2. Try zero-restart RAM Hot-Swap first (HasAuthToken + GetAuthStatus + GetCascadeModelConfigData sync)
+	// so running agents, subagents, background commands, and schedules continue uninterrupted without injecting prompts.
 	hotSwapped := false
 	snapCount := 0
 	var verifiedEmail string
@@ -503,6 +520,9 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 			hotSwapped = true
 			verifiedEmail = em
 			e.logTimeline(start, time.Since(start), "HOT_SWAP_RAM", fmt.Sprintf("Đổi nóng trực tiếp trên RAM không tắt Language Server: %s", verifiedEmail))
+			if sum := e.deps.QueryActiveSummary(); sum != nil {
+				e.deps.Quotas.UpdateFromLiveSummary(sum)
+			}
 		}
 	}
 
@@ -824,6 +844,60 @@ func EvaluateAutoSwitchTriggerWithCounts(
 	return effectivePool, ""
 }
 
+// ReconcilePinnedAccount detects when a stale in-memory token refresh callback (AuthClient.onTokenRefreshed)
+// inside language_server.exe reverts GetUserStatus back to an earlier account while WinCred still holds pinnedEmail,
+// healing the in-memory session back to pinnedEmail via HotSwapLS without triggering a redundant switch.
+func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string) bool {
+	live := strings.ToLower(strings.TrimSpace(liveRAMEmail))
+	if live == "" || e.deps.Store == nil || e.deps.ReadStoredAccessToken == nil || e.deps.HotSwapLS == nil {
+		return false
+	}
+	e.stateMu.RLock()
+	pinned := e.pinnedEmail
+	curState := e.state
+	e.stateMu.RUnlock()
+	if curState == StateSwitching {
+		return false
+	}
+	if pinned == "" {
+		e.stateMu.Lock()
+		if e.pinnedEmail == "" {
+			e.pinnedEmail = live
+		}
+		e.stateMu.Unlock()
+		return false
+	}
+	if strings.EqualFold(pinned, live) {
+		return false
+	}
+
+	cred, err := e.deps.Store.GetAccountCredential(pinned)
+	if err != nil || strings.TrimSpace(cred.AccessToken) == "" {
+		return false
+	}
+	storedTok := strings.TrimSpace(e.deps.ReadStoredAccessToken())
+	if storedTok == "" {
+		return false
+	}
+	if storedTok != strings.TrimSpace(cred.AccessToken) {
+		// WinCred itself changed externally (e.g. operator signed in via Antigravity IDE), so follow the new account.
+		e.stateMu.Lock()
+		e.pinnedEmail = live
+		e.stateMu.Unlock()
+		return false
+	}
+
+	hCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	em, ok, _ := e.deps.HotSwapLS(hCtx, pinned)
+	cancel()
+	if ok && strings.EqualFold(strings.TrimSpace(em), pinned) {
+		now := time.Now()
+		e.logTimeline(now, 0, "RAM_DRIFT_HEAL", fmt.Sprintf("Đã khôi phục phiên RAM bị trôi từ %s về %s", live, pinned))
+		return true
+	}
+	return false
+}
+
 // Run starts the Pure-Go background auto-switch monitor and staggered quota poller until ctx is canceled.
 func (e *Engine) Run(ctx context.Context) {
 	e.deps.Quotas.HydrateFromDisk()
@@ -874,6 +948,9 @@ func (e *Engine) Run(ctx context.Context) {
 
 			sum := e.deps.QueryActiveSummary()
 			if sum == nil || strings.TrimSpace(sum.Email) == "" {
+				continue
+			}
+			if e.ReconcilePinnedAccount(ctx, sum.Email) {
 				continue
 			}
 			e.deps.Quotas.UpdateFromLiveSummary(sum)

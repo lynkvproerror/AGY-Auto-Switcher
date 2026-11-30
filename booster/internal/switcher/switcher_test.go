@@ -1023,3 +1023,138 @@ func TestEngine_HotSwapInRAMSkipsRecycleAndPromptInjection(t *testing.T) {
 		t.Fatalf("expected 1 OnHotSwitched monitor call, got %d", hotSwapMonitorCalls)
 	}
 }
+
+func TestRankCandidatesForPoolAndModels_PrioritizesCohortCompatibleAccounts(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{tmp})
+	for _, em := range []string{"cur@example.com", "acc9727@example.com", "accccbd@example.com"} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29.ok-" + em,
+			RefreshToken: "1//ok-" + em,
+			Expiry:       time.Now().Add(50 * time.Minute),
+			Tier:         "PRO",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	qs := switcher.NewQuotaStore(tmp, "")
+	// acc9727 has higher raw quota (95%), but rejected MODEL_PLACEHOLDER_M427; accccbd (80%) supports M427!
+	qs.Set(switcher.AccountQuota{
+		Email:            "acc9727@example.com",
+		Tier:             "PRO",
+		WeeklyFraction:   0.95,
+		FiveHourFraction: 0.95,
+	})
+	qs.RecordUnsupportedModel("acc9727@example.com", "MODEL_PLACEHOLDER_M427")
+	qs.Set(switcher.AccountQuota{
+		Email:            "accccbd@example.com",
+		Tier:             "PRO",
+		WeeklyFraction:   0.80,
+		FiveHourFraction: 0.80,
+		SupportedModels:  []string{"MODEL_PLACEHOLDER_M427", "MODEL_PLACEHOLDER_M525"},
+	})
+
+	// Verify persistence across SaveToDisk + HydrateFromDisk
+	if err := qs.SaveToDisk(); err != nil {
+		t.Fatal(err)
+	}
+	qsReloaded := switcher.NewQuotaStore(tmp, "")
+	qsReloaded.HydrateFromDisk()
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:           qsReloaded,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "cur@example.com", MinModelFraction: 0.12, HasModelQuota: true}
+		},
+		QueryActiveModels: func() []string {
+			return []string{"MODEL_PLACEHOLDER_M427"}
+		},
+	})
+
+	res, err := eng.TriggerAutoSwitch(context.Background(), "cohort-aware switch")
+	if err != nil {
+		t.Fatalf("TriggerAutoSwitch failed: %v", err)
+	}
+	if res.ToEmail != "accccbd@example.com" {
+		t.Fatalf("expected cohort-compatible acccccbd@example.com prioritized over M427-incompatible acc9727@example.com, got %q", res.ToEmail)
+	}
+}
+
+func TestEngine_AntiTokenDriftHealsRAMWithoutRedundantSwitch(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{tmp})
+	for _, em := range []string{"stale@example.com", "pinned@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29.tok-" + em,
+			RefreshToken: "1//rt-" + em,
+			Expiry:       time.Now().Add(50 * time.Minute),
+			Tier:         "PRO",
+		})
+	}
+
+	var mu sync.Mutex
+	ramEmail := "stale@example.com"
+	wincredToken := ""
+	hotSwapCalls := 0
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:  vStore,
+		Config: switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas: switcher.NewQuotaStore(tmp, ""),
+		WriteCredentials: func(c vault.StoredCredential) error {
+			mu.Lock()
+			wincredToken = c.AccessToken
+			mu.Unlock()
+			return nil
+		},
+		ReadStoredAccessToken: func() string {
+			mu.Lock()
+			defer mu.Unlock()
+			return wincredToken
+		},
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			hotSwapCalls++
+			ramEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := ramEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, MinModelFraction: 0.80, HasModelQuota: true}
+		},
+	})
+
+	// 1. Switch pins pinned@example.com in WinCred & RAM
+	if _, err := eng.SwitchManual(context.Background(), "pinned@example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Simulate minute-58 onTokenRefreshed callback mutating RAM back to stale@example.com while WinCred stays ya29.tok-pinned@example.com
+	mu.Lock()
+	ramEmail = "stale@example.com"
+	mu.Unlock()
+
+	healed := eng.ReconcilePinnedAccount(context.Background(), "stale@example.com")
+	if !healed {
+		t.Fatal("expected ReconcilePinnedAccount to detect and heal RAM token drift")
+	}
+	mu.Lock()
+	gotRAM := ramEmail
+	gotCalls := hotSwapCalls
+	mu.Unlock()
+	if gotRAM != "pinned@example.com" || gotCalls != 2 {
+		t.Fatalf("expected RAM healed back to pinned@example.com via HotSwapLS (calls=2), got ram=%q calls=%d", gotRAM, gotCalls)
+	}
+}

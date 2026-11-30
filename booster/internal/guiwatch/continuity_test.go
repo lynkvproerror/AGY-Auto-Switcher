@@ -771,6 +771,175 @@ func TestVerifyAndResumePostSwitch_RescuesPostSwitchUnknownModelError(t *testing
 	}
 }
 
+func TestHandleHotSwapTransition_WatchdogCatchesDelayed404OnceAndRecordsIncompatibleModel(t *testing.T) {
+	daemonDir := t.TempDir()
+	brainDir := t.TempDir()
+	historyDir := t.TempDir()
+
+	var mu sync.Mutex
+	meditationCrashed := false
+	meditationRecovered := false
+	sendCounts := map[string]int{}
+	sentModels := map[string]string{}
+	incompatibleRecorded := ""
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, r *http.Request) {
+		// Simulate account acc9727 where GetUserStatus still lists M427 & M525, yet M427 throws backend 404!
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "acc9727@example.com",
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"}},
+					"clientModelConfigs": []any{
+						map[string]any{
+							"label":        "Gemini 4 Carbon (High)",
+							"modelId":      "gemini-4-carbon-high",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+						},
+						map[string]any{
+							"label":        "Gemini 4 Hydrogen (High)",
+							"modelId":      "gemini-4-hydrogen-high",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M525"},
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		crashed := meditationCrashed
+		recovered := meditationRecovered
+		mu.Unlock()
+
+		medStatus := "CASCADE_RUN_STATUS_RUNNING"
+		medSteps := 1075
+		if crashed && !recovered {
+			medStatus = "CASCADE_RUN_STATUS_IDLE"
+			medSteps = 1077
+		} else if recovered {
+			medStatus = "CASCADE_RUN_STATUS_IDLE"
+			medSteps = 1077 // Even if stepCount lags in SQLite across subsequent watchdog ticks, must NOT re-send!
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"conv-meditation": map[string]any{
+					"status":           medStatus,
+					"stepCount":        medSteps,
+					"lastModifiedTime": nowStr,
+				},
+				"conv-healthy": map[string]any{
+					"status":           "CASCADE_RUN_STATUS_RUNNING",
+					"stepCount":        500,
+					"lastModifiedTime": nowStr,
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			CascadeID  string `json:"cascadeId"`
+			StepOffset int    `json:"stepOffset"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.StepOffset <= 0 {
+			http.Error(w, "stepOffset required", http.StatusBadRequest)
+			return
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"steps": []any{
+				map[string]any{
+					"type":     "CORTEX_STEP_TYPE_CODE_ACTION",
+					"metadata": map[string]any{"generatorModel": "MODEL_PLACEHOLDER_M427"},
+				},
+				map[string]any{
+					"type":     "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+					"status":   "CORTEX_STEP_STATUS_DONE",
+					"metadata": map[string]any{"createdAt": nowStr},
+					"errorMessage": map[string]any{
+						"error": map[string]any{
+							"userErrorMessage":  "Agent execution terminated due to error.",
+							"modelErrorMessage": "NOT_FOUND (code 404): Requested entity was not found.",
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeID     string `json:"cascadeId"`
+			CascadeConfig struct {
+				PlannerConfig struct {
+					PlanModel string `json:"planModel"`
+				} `json:"plannerConfig"`
+			} `json:"cascadeConfig"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		sendCounts[body.CascadeID]++
+		sentModels[body.CascadeID] = body.CascadeConfig.PlannerConfig.PlanModel
+		meditationRecovered = true
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":999,"httpPort":%s,"csrfToken":"csrf-999"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:            daemonDir,
+		BrainDir:             brainDir,
+		IsProcessAlive:       func(pid uint32) bool { return pid == 999 },
+		HistoryDirs:          []string{historyDir},
+		VerifyTimeout:        2 * time.Second,
+		PollInterval:         15 * time.Millisecond,
+		SettleDelay:          15 * time.Millisecond,
+		WakeupVerifyWindow:   40 * time.Millisecond,
+		HotSwapWatchWindow:   240 * time.Millisecond,
+		HotSwapWatchInterval: 25 * time.Millisecond,
+		OnModelIncompatible: func(email string, modelID string) {
+			mu.Lock()
+			incompatibleRecorded = email + ":" + modelID
+			mu.Unlock()
+		},
+	})
+
+	// Trigger delayed 404 AFTER initial SettleDelay (15ms) has already passed!
+	go func() {
+		time.Sleep(75 * time.Millisecond)
+		mu.Lock()
+		meditationCrashed = true
+		mu.Unlock()
+	}()
+
+	coord.HandleHotSwapTransition(context.Background(), "acc9727@example.com")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sendCounts["conv-healthy"] != 0 {
+		t.Fatalf("healthy conversation must receive 0 prompts, got %d", sendCounts["conv-healthy"])
+	}
+	if sendCounts["conv-meditation"] != 1 {
+		t.Fatalf("expected delayed 404 conversation rescued exactly 1 time across watchdog window, got %d", sendCounts["conv-meditation"])
+	}
+	if sentModels["conv-meditation"] != "MODEL_PLACEHOLDER_M525" {
+		t.Fatalf("expected delayed 404 on M427 remapped to MODEL_PLACEHOLDER_M525, got %q", sentModels["conv-meditation"])
+	}
+	if incompatibleRecorded != "acc9727@example.com:MODEL_PLACEHOLDER_M427" {
+		t.Fatalf("expected OnModelIncompatible recorded acc9727@example.com:MODEL_PLACEHOLDER_M427, got %q", incompatibleRecorded)
+	}
+}
+
 func TestLiveHostCompatibility_CapturePreSwitchSnapshotReadOnly(t *testing.T) {
 	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
 		HistoryDirs: []string{t.TempDir()},

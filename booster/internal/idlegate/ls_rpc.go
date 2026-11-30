@@ -276,9 +276,10 @@ type UserQuotaCreditsSummary struct {
 	HasGeminiQuota         bool    `json:"has_gemini_quota"`
 	ClaudeMinFraction      float64 `json:"claude_min_fraction"`
 	HasClaudeQuota         bool    `json:"has_claude_quota"`
-	MinModelFraction       float64 `json:"min_model_fraction"`
-	HasModelQuota          bool    `json:"has_model_quota"`
-	LowCreditsWarning      bool    `json:"low_credits_warning"`
+	MinModelFraction       float64  `json:"min_model_fraction"`
+	HasModelQuota          bool     `json:"has_model_quota"`
+	LowCreditsWarning      bool     `json:"low_credits_warning"`
+	SupportedModels        []string `json:"supported_models,omitempty"`
 }
 
 // ClassifyModelPool classifies a model label/identifier into "claude" (3P Claude & GPT pool) or "gemini".
@@ -346,6 +347,8 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 				} `json:"defaultOverrideModelConfig"`
 				ClientModelConfigs []struct {
 					Label        string `json:"label"`
+					ModelID      string `json:"modelId"`
+					Disabled     bool   `json:"disabled"`
 					ModelOrAlias struct {
 						Model string `json:"model"`
 					} `json:"modelOrAlias"`
@@ -402,8 +405,14 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 		}
 	}
 
+	seenSupported := make(map[string]bool)
 	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
 		cfgID := strings.TrimSpace(cfg.ModelOrAlias.Model)
+		slug := strings.ToLower(strings.TrimSpace(cfg.ModelID))
+		if cfgID != "" && !cfg.Disabled && !strings.HasSuffix(slug, "-disabled") && !seenSupported[cfgID] {
+			seenSupported[cfgID] = true
+			sum.SupportedModels = append(sum.SupportedModels, cfgID)
+		}
 		pool := ClassifyModelPool(cfg.Label, cfgID)
 
 		var frac float64
@@ -507,13 +516,43 @@ func GetAuthStatusRPC(ctx context.Context, baseURL string, csrfToken string) err
 	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/GetAuthStatus", csrfToken, struct{}{}, nil)
 }
 
+// RefreshModelConfigDataRPC triggers GetCascadeModelConfigData on a live language_server so CodeAssistClient
+// immediately reloads the newly hot-swapped account's served model catalog in memory.
+func RefreshModelConfigDataRPC(ctx context.Context, baseURL string, csrfToken string) error {
+	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData", csrfToken, struct{}{}, nil)
+}
+
+// TrajectoryErrorDetail describes a trailing termination error step on a live Cascade trajectory.
+type TrajectoryErrorDetail struct {
+	Reason         string
+	FailedModel    string
+	ErrorStepIndex int
+	CreatedAt      time.Time
+	IsError        bool
+}
+
 // DetectRecentTrajectoryErrorRPC inspects the tail steps of cascadeID on a live language_server for post-switch
-// termination errors such as "unknown model key ...: model not found" or quota exhaustion.
+// termination errors such as "unknown model key ...: model not found", 404 entity not found, or quota exhaustion.
 func DetectRecentTrajectoryErrorRPC(ctx context.Context, baseURL string, csrfToken string, cascadeID string) (string, bool, error) {
+	detail, err := DetectRecentTrajectoryErrorDetailRPC(ctx, baseURL, csrfToken, cascadeID, 0)
+	if err != nil {
+		return "", false, err
+	}
+	return detail.Reason, detail.IsError, nil
+}
+
+// DetectRecentTrajectoryErrorDetailRPC inspects only the tail steps of cascadeID (via stepOffset = max(0, stepCount - 6),
+// avoiding >100MB full-history serialization timeouts on 180k+ step trajectories), classifies 404 entity cohort errors
+// alongside unknown model keys, and extracts the preceding step's generatorModel and error timestamp.
+func DetectRecentTrajectoryErrorDetailRPC(ctx context.Context, baseURL string, csrfToken string, cascadeID string, stepCount int) (TrajectoryErrorDetail, error) {
 	var parsed struct {
 		Steps []struct {
-			Type         string `json:"type"`
-			Status       string `json:"status"`
+			Type     string `json:"type"`
+			Status   string `json:"status"`
+			Metadata *struct {
+				CreatedAt      string `json:"createdAt"`
+				GeneratorModel string `json:"generatorModel"`
+			} `json:"metadata"`
 			ErrorMessage *struct {
 				Error *struct {
 					UserErrorMessage  string `json:"userErrorMessage"`
@@ -523,28 +562,61 @@ func DetectRecentTrajectoryErrorRPC(ctx context.Context, baseURL string, csrfTok
 			} `json:"errorMessage"`
 		} `json:"steps"`
 	}
+	offset := 0
+	if stepCount > 6 {
+		offset = stepCount - 6
+	}
 	payload := struct {
-		CascadeID string `json:"cascadeId"`
-	}{CascadeID: strings.TrimSpace(cascadeID)}
+		CascadeID  string `json:"cascadeId"`
+		StepOffset int    `json:"stepOffset,omitempty"`
+	}{
+		CascadeID:  strings.TrimSpace(cascadeID),
+		StepOffset: offset,
+	}
 	if err := postConnectRPCWithClient(ctx, sharedLongRPCHTTPClient, baseURL, "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", csrfToken, payload, &parsed); err != nil {
-		return "", false, err
+		return TrajectoryErrorDetail{}, err
 	}
 	if len(parsed.Steps) == 0 {
-		return "", false, nil
+		return TrajectoryErrorDetail{}, nil
 	}
-	start := len(parsed.Steps) - 3
-	if start < 0 {
-		start = 0
-	}
+
 	// Only inspect trailing error step if execution has NOT subsequently recovered with a newer non-error step.
-	last := parsed.Steps[len(parsed.Steps)-1]
+	lastIdx := len(parsed.Steps) - 1
+	last := parsed.Steps[lastIdx]
 	lastIsErr := strings.Contains(strings.ToUpper(last.Type), "ERROR") ||
 		strings.Contains(strings.ToUpper(last.Status), "ERROR") ||
 		last.ErrorMessage != nil
 	if !lastIsErr {
-		return "", false, nil
+		return TrajectoryErrorDetail{}, nil
 	}
-	for i := len(parsed.Steps) - 1; i >= start; i-- {
+
+	var failedModel string
+	for i := lastIdx; i >= 0; i-- {
+		if parsed.Steps[i].Metadata != nil {
+			if gm := strings.TrimSpace(parsed.Steps[i].Metadata.GeneratorModel); gm != "" {
+				failedModel = gm
+				break
+			}
+		}
+	}
+
+	var createdAt time.Time
+	if last.Metadata != nil {
+		if ts, ok := ParseTrajectoryTimestamp(last.Metadata.CreatedAt); ok {
+			createdAt = ts
+		}
+	}
+	errStepIdx := offset + lastIdx
+	if stepCount > 0 && offset == 0 && stepCount >= len(parsed.Steps) {
+		errStepIdx = stepCount - 1
+	}
+
+	start := len(parsed.Steps) - 3
+	if start < 0 {
+		start = 0
+	}
+	reason := "api_error"
+	for i := lastIdx; i >= start; i-- {
 		st := parsed.Steps[i]
 		if st.ErrorMessage != nil && st.ErrorMessage.Error != nil {
 			combined := strings.ToLower(strings.Join([]string{
@@ -553,19 +625,212 @@ func DetectRecentTrajectoryErrorRPC(ctx context.Context, baseURL string, csrfTok
 				st.ErrorMessage.Error.ShortError,
 			}, " "))
 			switch {
-			case strings.Contains(combined, "unknown model key") || strings.Contains(combined, "model not found"):
-				return "model_mismatch", true, nil
+			case strings.Contains(combined, "unknown model key") ||
+				strings.Contains(combined, "model not found") ||
+				strings.Contains(combined, "requested entity was not found") ||
+				strings.Contains(combined, "not_found (code 404)") ||
+				strings.Contains(combined, "http 404 not found"):
+				reason = "model_mismatch"
 			case strings.Contains(combined, "quota") || strings.Contains(combined, "exhausted") || strings.Contains(combined, "429"):
-				return "quota_error", true, nil
+				reason = "quota_error"
 			case strings.TrimSpace(combined) != "":
-				return "api_error", true, nil
+				reason = "api_error"
 			}
-		}
-		if strings.Contains(strings.ToUpper(st.Type), "ERROR_MESSAGE") {
-			return "api_error", true, nil
+			break
 		}
 	}
-	return "", false, nil
+	return TrajectoryErrorDetail{
+		Reason:         reason,
+		FailedModel:    failedModel,
+		ErrorStepIndex: errStepIdx,
+		CreatedAt:      createdAt,
+		IsError:        true,
+	}, nil
+}
+
+// QueryActiveConversationModelsRPC returns the deduplicated sorted list of generatorModel enums used by active
+// or recently updated root conversations on a live language_server (bounded via stepOffset for <10ms latency).
+func QueryActiveConversationModelsRPC(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time) ([]string, error) {
+	trajs, err := QueryCascadeTrajectoriesDetailedRPC(ctx, baseURL, csrfToken)
+	if err != nil {
+		return nil, err
+	}
+	type cand struct {
+		id    string
+		steps int
+		mod   time.Time
+	}
+	var cands []cand
+	for id, info := range trajs {
+		if IsSubagentTrajectory(id, info) {
+			continue
+		}
+		var mod time.Time
+		if ts, ok := ParseTrajectoryTimestamp(info.LastModifiedTime); ok {
+			mod = ts
+		}
+		if !IsActiveRunningCascadeStatus(info.Status) {
+			if mod.IsZero() || mod.Before(freshSince) {
+				continue
+			}
+		} else if !mod.IsZero() && mod.Before(freshSince.Add(-20*time.Minute)) {
+			continue
+		}
+		cands = append(cands, cand{id: id, steps: info.StepCount, mod: mod})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		return cands[i].mod.After(cands[j].mod)
+	})
+	if len(cands) > 8 {
+		cands = cands[:8]
+	}
+
+	seen := make(map[string]bool)
+	for _, c := range cands {
+		offset := 0
+		if c.steps > 6 {
+			offset = c.steps - 6
+		}
+		var parsed struct {
+			Steps []struct {
+				Metadata *struct {
+					GeneratorModel string `json:"generatorModel"`
+				} `json:"metadata"`
+			} `json:"steps"`
+		}
+		payload := struct {
+			CascadeID  string `json:"cascadeId"`
+			StepOffset int    `json:"stepOffset,omitempty"`
+		}{
+			CascadeID:  c.id,
+			StepOffset: offset,
+		}
+		sCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+		sErr := postConnectRPC(sCtx, baseURL, "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", csrfToken, payload, &parsed)
+		cancel()
+		if sErr != nil {
+			continue
+		}
+		for i := len(parsed.Steps) - 1; i >= 0; i-- {
+			if parsed.Steps[i].Metadata != nil {
+				if gm := strings.TrimSpace(parsed.Steps[i].Metadata.GeneratorModel); gm != "" {
+					seen[gm] = true
+					break
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for m := range seen {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// QueryDefaultActiveConversationModels queries live daemon hubs for the generatorModel enums used by active root conversations.
+func QueryDefaultActiveConversationModels() []string {
+	hubs := ParseLiveDaemonHubs(DefaultDaemonDir(), IsProcessAlive)
+	seen := make(map[string]bool)
+	freshSince := time.Now().Add(-5 * time.Minute)
+	for _, hub := range hubs {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		models, err := QueryActiveConversationModelsRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken, freshSince)
+		cancel()
+		if err != nil {
+			continue
+		}
+		for _, m := range models {
+			seen[m] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for m := range seen {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ResolveAlternateModelExcluding resolves a tier-matched sibling model from cat while strictly excluding failedModel
+// (critical when an account cohort rejects failedModel with HTTP 404 even if GetUserStatus still lists failedModel).
+func ResolveAlternateModelExcluding(failedModel string, modelSlug string, cat ModelCatalog) string {
+	failed := strings.TrimSpace(failedModel)
+	hint := strings.ToLower(strings.TrimSpace(modelSlug + " " + cat.ModelToLabel[failed]))
+	tier := "high"
+	switch {
+	case strings.Contains(hint, "xhigh"):
+		tier = "xhigh"
+	case strings.Contains(hint, "medium"):
+		tier = "medium"
+	case strings.Contains(hint, "low"):
+		tier = "low"
+	case strings.Contains(hint, "thinking"):
+		tier = "thinking"
+	case strings.Contains(hint, "high"):
+		tier = "high"
+	}
+
+	isAllowed := func(m string) bool {
+		m = strings.TrimSpace(m)
+		if m == "" || m == failed {
+			return false
+		}
+		return len(cat.SupportedModels) == 0 || cat.SupportedModels[m]
+	}
+
+	pool := ClassifyModelPool(cat.ModelToLabel[failed]+" "+modelSlug, failed)
+	if pool == "gemini" {
+		for _, fam := range []string{"gemini-4-hydrogen-", "gemini-4-carbon-", "gemini-4-neon-", "gemini-4-argon-"} {
+			if cand := strings.TrimSpace(cat.SlugToModel[fam+tier]); isAllowed(cand) {
+				return cand
+			}
+		}
+		var keys []string
+		for m := range cat.ModelToLabel {
+			keys = append(keys, m)
+		}
+		sort.Strings(keys)
+		for _, m := range keys {
+			if !isAllowed(m) || ClassifyModelPool(cat.ModelToLabel[m], m) != "gemini" {
+				continue
+			}
+			lbl := strings.ToLower(cat.ModelToLabel[m])
+			if strings.Contains(lbl, "("+tier+")") || strings.HasSuffix(lbl, " "+tier) {
+				return m
+			}
+		}
+	} else {
+		var keys []string
+		for m := range cat.ModelToLabel {
+			keys = append(keys, m)
+		}
+		sort.Strings(keys)
+		for _, m := range keys {
+			if !isAllowed(m) || ClassifyModelPool(cat.ModelToLabel[m], m) != "claude" {
+				continue
+			}
+			lbl := strings.ToLower(cat.ModelToLabel[m])
+			if strings.Contains(lbl, "("+tier+")") || strings.HasSuffix(lbl, " "+tier) {
+				return m
+			}
+		}
+	}
+
+	if isAllowed(cat.DefaultModel) {
+		return strings.TrimSpace(cat.DefaultModel)
+	}
+	var fallbackKeys []string
+	for m := range cat.SupportedModels {
+		fallbackKeys = append(fallbackKeys, m)
+	}
+	sort.Strings(fallbackKeys)
+	for _, m := range fallbackKeys {
+		if isAllowed(m) {
+			return m
+		}
+	}
+	return ""
 }
 
 // SmartFocusConversationRPC focuses a conversation in Antigravity IDE prior to loading and resuming it.

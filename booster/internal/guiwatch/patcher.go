@@ -73,16 +73,23 @@ const (
 	// endpoint "/exa.language_server_pb.LanguageServerService/GetUserStatus" (0x14137C53C, len 59).
 	userStatusEndpointTableVA = uint64(0x1412F2770)
 
-	// Site 17: ExecuteSwitchWithGate (0x1409E322F) handles explicit UI manual switch clicks.
-	// Redirect its NewSwitchGate("") call through alignment cave (0x1409E3425) with dedicated mutex "AGYManSw"
-	// (0x141E5A9D8..0x141E5A9EF) so manual clicks keep inProcSem safety without being blocked by Booster's AutoSwitch CallerBoundary.
-	manualSwitchGateHookVA  = uint64(0x1409E322F)
-	manualSwitchGateCaveVA  = uint64(0x1409E3425)
-	manualSwitchGateRdataVA = uint64(0x141E5A9D8)
+	// Site 17: ExecuteSwitchWithGate (0x1409E320D, 0x1409E322F, 0x1409E3425, 0x141E5A9D8) handles explicit UI manual switch clicks.
+	// NOP 0x1409E320D (jne +0x66) so non-nil autoCtrl.gate from _App_SwitchAccount_func2 never bypasses manual gate init,
+	// load "AGYManSw" in zero-call cave (0x1409E3425), and return to 0x1409E3235 so call NewSwitchGate stays at its pclntab safepoint.
+	manualSwitchGateForceInitVA = uint64(0x1409E320D)
+	manualSwitchGateHookVA      = uint64(0x1409E322F)
+	manualSwitchGateCaveVA      = uint64(0x1409E3425)
+	manualSwitchGateRdataVA     = uint64(0x141E5A9D8)
 
 	// Site 18: SortCandidatesBurnDownWithTier.func1 (0x1409EA26F) compared WeeklyFraction ascending (ucomisd xmm1, xmm2).
 	// Flip to ucomisd xmm2, xmm1 so highest WeeklyFraction sorts first, breaking ties by highest FiveHourFraction (0x1409EA23D).
 	preferHighWeeklyQuotaDescVA = uint64(0x1409EA26F)
+
+	// Site 19: _AutomationController_triggerSwitch_func1 (0x1409E7CF6 -> zero-call cave 0x1409D2524):
+	// Skip emitting the red "Tự động chuyển chưa hoàn tất: ..." status banner when err == ErrSwitchGateBusy (0x1412D4808)
+	// while Auto-Switch safely waits for Booster's IDLE_GATE to release.
+	suppressAutoSwitchBusyStatusHookVA = uint64(0x1409E7CF6)
+	suppressAutoSwitchBusyStatusCaveVA = uint64(0x1409D2524)
 )
 
 type codePatchSite struct {
@@ -179,16 +186,22 @@ var (
 			patched: mustHex("3cc53741010000003b000000000000003cc53741010000003b00000000000000"),
 		},
 		{
+			name:    "ManualSwitchGateForceInit",
+			va:      manualSwitchGateForceInitVA,
+			orig:    mustHex("7566"),
+			patched: mustHex("9090"),
+		},
+		{
 			name:    "ManualSwitchGateHook",
 			va:      manualSwitchGateHookVA,
 			orig:    mustHex("31c031db89d9e806f8ffff"),
-			patched: mustHex("e9f1010000909090909090"),
+			patched: mustHex("e9f101000090e806f8ffff"),
 		},
 		{
 			name:    "ManualSwitchGateCave",
 			va:      manualSwitchGateCaveVA,
 			orig:    mustHex("cccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
-			patched: mustHex("488d05ac754701bb01000000b901000000e805f6ffffe9fafdffff"),
+			patched: mustHex("488d05ac754701bb01000000b901000000e9fafdffffcccccccccc"),
 		},
 		{
 			name:    "ManualSwitchGateRdata",
@@ -201,6 +214,18 @@ var (
 			va:      preferHighWeeklyQuotaDescVA,
 			orig:    mustHex("660f2eca0f97c0"),
 			patched: mustHex("660f2ed10f97c0"),
+		},
+		{
+			name:    "SuppressAutoSwitchBusyStatusHook",
+			va:      suppressAutoSwitchBusyStatusHookVA,
+			orig:    mustHex("4c8b024d85c0"),
+			patched: mustHex("e929a8feff90"),
+		},
+		{
+			name:    "SuppressAutoSwitchBusyStatusCave",
+			va:      suppressAutoSwitchBusyStatusCaveVA,
+			orig:    mustHex("cccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+			patched: mustHex("488b4208483b05d92290000f841a5801004c8b024d85c0e9bc570100"),
 		},
 	}
 

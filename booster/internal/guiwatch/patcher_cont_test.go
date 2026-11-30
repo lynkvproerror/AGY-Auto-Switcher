@@ -22,8 +22,8 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("BuildProBinary failed: %v", err)
 	}
-	if res.PatchedSites != 25 {
-		t.Fatalf("expected 25 patched sites (17 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
+	if res.PatchedSites != 28 {
+		t.Fatalf("expected 28 patched sites (20 code/rodata + 6 text/branding + 2 icon packs), got %d", res.PatchedSites)
 	}
 	if !IsFullyPatchedProBinary(dstExe) {
 		t.Fatalf("expected IsFullyPatchedProBinary(%s) == true", dstExe)
@@ -150,14 +150,30 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 		t.Fatalf("0x1412F2770 endpoint table mismatch: got %x want %x", raw[offEP:offEP+32], wantEP)
 	}
 
-	// Verify Site 17: ExecuteSwitchWithGate uses dedicated manual mutex ("AGYManSw") instead of Booster CallerBoundary
+	// Verify Site 17: ExecuteSwitchWithGate forces dedicated manual mutex ("AGYManSw") even when caller passes non-nil gate,
+	// keeping call NewSwitchGate at its original pclntab safepoint (0x1409E3235) with zero CALLs in cave (0x1409E3425).
+	offForce, err := vaToFileOffset(raw, 0x1409E320D)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(ManualSwitchGateForceInit): %v", err)
+	}
+	if !bytes.Equal(raw[offForce:offForce+2], []byte{0x90, 0x90}) {
+		t.Fatalf("0x1409E320D non-nil gate bypass not NOPed: got %x want 9090", raw[offForce:offForce+2])
+	}
 	offHook, err := vaToFileOffset(raw, 0x1409E322F)
 	if err != nil {
 		t.Fatalf("vaToFileOffset(ManualSwitchGateHook): %v", err)
 	}
-	wantHook, _ := hex.DecodeString("e9f1010000909090909090")
+	wantHook, _ := hex.DecodeString("e9f101000090e806f8ffff")
 	if !bytes.Equal(raw[offHook:offHook+uint32(len(wantHook))], wantHook) {
 		t.Fatalf("0x1409E322F manual hook mismatch: got %x want %x", raw[offHook:offHook+uint32(len(wantHook))], wantHook)
+	}
+	offCave17, err := vaToFileOffset(raw, 0x1409E3425)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(ManualSwitchGateCave): %v", err)
+	}
+	wantCave17, _ := hex.DecodeString("488d05ac754701bb01000000b901000000e9fafdffffcccccccccc")
+	if !bytes.Equal(raw[offCave17:offCave17+uint32(len(wantCave17))], wantCave17) {
+		t.Fatalf("0x1409E3425 manual cave mismatch: got %x want %x", raw[offCave17:offCave17+uint32(len(wantCave17))], wantCave17)
 	}
 	offRd, err := vaToFileOffset(raw, 0x141E5A9D8)
 	if err != nil {
@@ -166,6 +182,24 @@ func TestBuildProBinary_PatchesContinuationDispatchAndCliRelaunch(t *testing.T) 
 	wantRd, _ := hex.DecodeString("e8a9e5410100000008000000000000004147594d616e5377")
 	if !bytes.Equal(raw[offRd:offRd+uint32(len(wantRd))], wantRd) {
 		t.Fatalf("0x141E5A9D8 manual rdata mismatch: got %x want %x", raw[offRd:offRd+uint32(len(wantRd))], wantRd)
+	}
+
+	// Verify Site 19: triggerSwitch.func1 skips emitting red incomplete-switch banner on ErrSwitchGateBusy (zero-call cave)
+	offHook19, err := vaToFileOffset(raw, 0x1409E7CF6)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(SuppressAutoSwitchBusyStatusHook): %v", err)
+	}
+	wantHook19, _ := hex.DecodeString("e929a8feff90")
+	if !bytes.Equal(raw[offHook19:offHook19+uint32(len(wantHook19))], wantHook19) {
+		t.Fatalf("0x1409E7CF6 busy-status hook mismatch: got %x want %x", raw[offHook19:offHook19+uint32(len(wantHook19))], wantHook19)
+	}
+	offCave19, err := vaToFileOffset(raw, 0x1409D2524)
+	if err != nil {
+		t.Fatalf("vaToFileOffset(SuppressAutoSwitchBusyStatusCave): %v", err)
+	}
+	wantCave19, _ := hex.DecodeString("488b4208483b05d92290000f841a5801004c8b024d85c0e9bc570100")
+	if !bytes.Equal(raw[offCave19:offCave19+uint32(len(wantCave19))], wantCave19) {
+		t.Fatalf("0x1409D2524 busy-status cave mismatch: got %x want %x", raw[offCave19:offCave19+uint32(len(wantCave19))], wantCave19)
 	}
 
 	// Verify idempotency on second pass

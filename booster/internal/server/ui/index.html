@@ -248,6 +248,22 @@
     let idleGateEnabled = true;
     let configDirty = false;
     let switchingBusy = false;
+    let manualRefreshStartedAt = 0;
+    let manualRefreshSawActive = false;
+    let fastPollTimer = null;
+
+    function ensureFastPoll() {
+      if (!fastPollTimer) {
+        fastPollTimer = setInterval(refreshStatus, 450);
+      }
+    }
+
+    function stopFastPoll() {
+      if (fastPollTimer) {
+        clearInterval(fastPollTimer);
+        fastPollTimer = null;
+      }
+    }
 
     const thrInput = document.getElementById('cfgThresholdPct');
     if (thrInput) {
@@ -311,10 +327,33 @@
         stBadge.textContent = sw.state || 'IDLE';
         stBadge.className = 'badge ' + (sw.state === 'WAITING_IDLE' || sw.state === 'SWITCHING' ? 'badge-warn' : 'badge-ok');
         const btnRefAll = document.getElementById('btnRefreshAllQuota');
+        const isRefreshing = sw.state === 'REFRESHING_QUOTA';
         if (btnRefAll) {
-          const isRefreshing = sw.state === 'REFRESHING_QUOTA';
           btnRefAll.disabled = isRefreshing;
-          btnRefAll.textContent = isRefreshing ? '⏳ Đang cập nhật...' : '🔄 Cập nhật toàn bộ';
+          if (isRefreshing) {
+            const doneCnt = sw.refresh_done || 0;
+            const totCnt = sw.refresh_total || 0;
+            btnRefAll.textContent = totCnt > 0 ? ('⏳ Đang cập nhật (' + doneCnt + '/' + totCnt + ')...') : '⏳ Đang cập nhật...';
+          } else {
+            btnRefAll.textContent = '🔄 Cập nhật toàn bộ';
+          }
+        }
+        if (isRefreshing) {
+          manualRefreshSawActive = true;
+          ensureFastPoll();
+        } else if (manualRefreshStartedAt > 0) {
+          const elapsedMs = Date.now() - manualRefreshStartedAt;
+          if (manualRefreshSawActive || elapsedMs > 650) {
+            const accCnt = (sw.accounts || []).length;
+            showToast('✅ Đã cập nhật toàn bộ ' + accCnt + ' tài khoản (' + (elapsedMs / 1000).toFixed(1) + 's)!', false);
+            manualRefreshStartedAt = 0;
+            manualRefreshSawActive = false;
+            stopFastPoll();
+          } else {
+            ensureFastPoll();
+          }
+        } else {
+          stopFastPoll();
         }
 
         const effPool = (sw.effective_pool || 'gemini').toLowerCase();
@@ -463,6 +502,7 @@
         btn.disabled = true;
         btn.textContent = '⏳ Đang cập nhật...';
       }
+      const startedClickAt = !email ? Date.now() : 0;
       const res = await fetch('/api/switcher/refresh-quota', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -477,7 +517,14 @@
         showToast('❌ ' + (data.error || 'Cập nhật thất bại'), true);
         return;
       }
-      showToast(email ? ('🔄 Đã kiểm tra Token & cập nhật Quota/Credits cho ' + email) : '🔄 Đang đồng bộ kho, kiểm tra Token & cập nhật Quota/Credits toàn bộ tài khoản...', false);
+      if (!email) {
+        manualRefreshStartedAt = startedClickAt;
+        manualRefreshSawActive = false;
+        showToast('⚡ Đang cập nhật song song toàn bộ tài khoản...', false);
+        ensureFastPoll();
+      } else {
+        showToast('🔄 Đã kiểm tra Token & cập nhật Quota/Credits cho ' + email, false);
+      }
       refreshStatus();
     }
 

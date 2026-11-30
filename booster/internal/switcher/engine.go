@@ -56,6 +56,8 @@ type EngineStatus struct {
 	ActiveModelLabel string        `json:"active_model_label,omitempty"`
 	ActiveModelPool  string        `json:"active_model_pool,omitempty"`
 	EffectivePool    string        `json:"effective_pool,omitempty"`
+	RefreshDone      int           `json:"refresh_done,omitempty"`
+	RefreshTotal     int           `json:"refresh_total,omitempty"`
 	LastError        string        `json:"last_error,omitempty"`
 	LastSwitchedAt   time.Time     `json:"last_switched_at,omitempty"`
 	Config           Config        `json:"config"`
@@ -87,12 +89,20 @@ type EngineDeps struct {
 	OnHotSwitched         func(targetEmail string)
 }
 
-// Engine coordinates manual switches, threshold-driven auto-switches, and staggered background quota refreshes.
+type refreshBatchFlight struct {
+	done    chan struct{}
+	updated int
+	err     error
+}
+
+// Engine coordinates manual switches, threshold-driven auto-switches, and parallel background quota refreshes.
 type Engine struct {
 	deps EngineDeps
 
-	switchMu sync.Mutex
-	autoMu   sync.Mutex
+	switchMu       sync.Mutex
+	autoMu         sync.Mutex
+	batchRefreshMu sync.Mutex
+	batchFlight    *refreshBatchFlight
 
 	stateMu        sync.RWMutex
 	state          string
@@ -100,6 +110,8 @@ type Engine struct {
 	lastErr        string
 	lastSwitchedAt time.Time
 	pinnedEmail    string
+	refreshDone    int
+	refreshTotal   int
 	events         []SwitchEvent
 }
 
@@ -201,6 +213,8 @@ func (e *Engine) Status() EngineStatus {
 		ActiveModelLabel: activeModelLabel,
 		ActiveModelPool:  activeModelPool,
 		EffectivePool:    effectivePool,
+		RefreshDone:      e.refreshDone,
+		RefreshTotal:     e.refreshTotal,
 		LastError:        e.lastErr,
 		LastSwitchedAt:   e.lastSwitchedAt,
 		Config:           cfg,
@@ -707,52 +721,160 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 		return 1, nil
 	}
 
-	_, _ = e.deps.Store.SyncExistingAccountsAcrossStores()
+	return e.runCoalescedBatchRefresh(ctx, makeRefresher)
+}
 
+func (e *Engine) runCoalescedBatchRefresh(
+	ctx context.Context,
+	makeRefresher func(cred vault.StoredCredential, didRefresh *bool, latestExpiry *time.Time) TokenRefresher,
+) (int, error) {
+	e.batchRefreshMu.Lock()
+	if e.batchFlight != nil {
+		flight := e.batchFlight
+		e.batchRefreshMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.updated, flight.err
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	flight := &refreshBatchFlight{done: make(chan struct{})}
+	e.batchFlight = flight
+	e.batchRefreshMu.Unlock()
+
+	defer func() {
+		close(flight.done)
+		e.batchRefreshMu.Lock()
+		if e.batchFlight == flight {
+			e.batchFlight = nil
+		}
+		e.batchRefreshMu.Unlock()
+	}()
+
+	flight.updated, flight.err = e.executeParallelRefreshBatch(ctx, makeRefresher)
+	return flight.updated, flight.err
+}
+
+func (e *Engine) executeParallelRefreshBatch(
+	ctx context.Context,
+	makeRefresher func(cred vault.StoredCredential, didRefresh *bool, latestExpiry *time.Time) TokenRefresher,
+) (int, error) {
+	e.stateMu.Lock()
+	prevMsg := e.statusMsg
+	if e.state == StateIdle {
+		e.state = StateRefreshingQuota
+		e.statusMsg = "🔄 Đang đồng bộ kho & cập nhật nhanh..."
+	}
+	e.refreshDone = 0
+	e.refreshTotal = 0
+	e.stateMu.Unlock()
+
+	defer func() {
+		e.stateMu.Lock()
+		e.refreshDone = 0
+		e.refreshTotal = 0
+		if e.state == StateRefreshingQuota {
+			e.state = StateIdle
+			e.statusMsg = prevMsg
+		}
+		e.stateMu.Unlock()
+	}()
+
+	_, _ = e.deps.Store.SyncExistingAccountsAcrossStores()
 	creds, err := e.deps.Store.ListAccountCredentials()
 	if err != nil {
 		return 0, err
 	}
-	e.stateMu.RLock()
-	wasIdle := e.state == StateIdle
-	prevMsg := e.statusMsg
-	e.stateMu.RUnlock()
-	if wasIdle {
-		e.setState(StateRefreshingQuota, "🔄 Đang đồng bộ kho, kiểm tra Token & cập nhật Quota/Credits...", "")
-	}
-	updated := 0
-	for i, c := range creds {
-		if ctx.Err() != nil {
-			break
-		}
-		if strings.EqualFold(c.Status, "off") {
-			if e.deps.Health != nil {
-				e.deps.Health.CheckAccount(ctx, c, false)
-			}
-			continue
-		}
-		didRefresh := false
-		latestExpiry := c.Expiry
-		_, fErr := e.deps.Quotas.FetchAccountQuota(ctx, c, makeRefresher(c, &didRefresh, &latestExpiry))
-		if e.deps.Health != nil {
-			e.deps.Health.RecordOutcome(c.Email, latestExpiry, didRefresh, fErr)
-		}
-		if fErr == nil {
-			updated++
-		}
-		if i < len(creds)-1 {
-			select {
-			case <-ctx.Done():
-			case <-time.After(350 * time.Millisecond):
+
+	activeEmail, _ := e.currentActiveContext()
+	if activeEmail != "" && len(creds) > 1 {
+		for idx, c := range creds {
+			if idx > 0 && strings.EqualFold(c.Email, activeEmail) {
+				reordered := make([]vault.StoredCredential, 0, len(creds))
+				reordered = append(reordered, c)
+				reordered = append(reordered, creds[:idx]...)
+				reordered = append(reordered, creds[idx+1:]...)
+				creds = reordered
+				break
 			}
 		}
 	}
+
+	total := len(creds)
 	e.stateMu.Lock()
+	e.refreshTotal = total
+	e.refreshDone = 0
 	if e.state == StateRefreshingQuota {
-		e.state = StateIdle
-		e.statusMsg = prevMsg
+		e.statusMsg = fmt.Sprintf("🔄 Đang cập nhật nhanh (0/%d tài khoản)...", total)
 	}
 	e.stateMu.Unlock()
+
+	if total == 0 {
+		return 0, nil
+	}
+
+	const maxRefreshWorkers = 8
+	workers := maxRefreshWorkers
+	if total < workers {
+		workers = total
+	}
+	jobs := make(chan vault.StoredCredential, total)
+	for _, c := range creds {
+		jobs <- c
+	}
+	close(jobs)
+
+	var (
+		wg        sync.WaitGroup
+		counterMu sync.Mutex
+		updated   int
+		doneCount int
+	)
+
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for c := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if strings.EqualFold(c.Status, "off") {
+					if e.deps.Health != nil {
+						e.deps.Health.CheckAccount(ctx, c, false)
+					}
+				} else {
+					didRefresh := false
+					latestExpiry := c.Expiry
+					_, fErr := e.deps.Quotas.FetchAccountQuotaNoSave(ctx, c, makeRefresher(c, &didRefresh, &latestExpiry))
+					if e.deps.Health != nil {
+						e.deps.Health.RecordOutcome(c.Email, latestExpiry, didRefresh, fErr)
+					}
+					if fErr == nil {
+						counterMu.Lock()
+						updated++
+						counterMu.Unlock()
+					}
+				}
+
+				counterMu.Lock()
+				doneCount++
+				curDone := doneCount
+				counterMu.Unlock()
+
+				e.stateMu.Lock()
+				e.refreshDone = curDone
+				if e.state == StateRefreshingQuota {
+					e.statusMsg = fmt.Sprintf("🔄 Đang cập nhật nhanh (%d/%d tài khoản)...", curDone, total)
+				}
+				e.stateMu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
+	_ = e.deps.Quotas.SaveToDisk()
 	return updated, nil
 }
 

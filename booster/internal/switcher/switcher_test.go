@@ -1192,3 +1192,144 @@ func TestEngine_AntiTokenDriftHealsRAMWithoutRedundantSwitch(t *testing.T) {
 			gotRAM, gotCalls, gotRescues, gotLogouts)
 	}
 }
+
+func TestRefreshQuotas_ParallelPoolAndSingleflight(t *testing.T) {
+	var mu sync.Mutex
+	quotaCalls := 0
+	refreshTokenCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(65 * time.Millisecond)
+		auth := r.Header.Get("Authorization")
+		// Simulate acc-00 returning HTTP 401 on its initial cached token before refresh
+		if strings.Contains(auth, "stale-401") {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/v1internal:loadCodeAssist":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"paidTier": map[string]any{
+					"id":   "g1-pro-tier",
+					"name": "Google AI Pro",
+					"availableCredits": []any{
+						map[string]any{"creditType": "GOOGLE_ONE_AI", "creditAmount": "200", "minimumCreditAmountForUsage": "50"},
+					},
+				},
+			})
+		case "/v1internal:retrieveUserQuotaSummary":
+			mu.Lock()
+			quotaCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"buckets": []any{
+					map[string]any{"bucketId": "gemini-weekly", "remainingFraction": 0.85},
+					map[string]any{"bucketId": "gemini-5h", "remainingFraction": 0.90},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	qlogDir := filepath.Join(tmp, "qlog")
+	vStore := vault.NewMultiStore([]string{storeDir})
+
+	const totalAccs = 16
+	for i := 0; i < totalAccs; i++ {
+		em := fmt.Sprintf("acc-%02d@example.com", i)
+		tok := fmt.Sprintf("ya29.ok-%02d", i)
+		if i == 0 {
+			tok = "ya29.stale-401"
+		}
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  tok,
+			RefreshToken: fmt.Sprintf("1//rt-%02d", i),
+			Expiry:       time.Now().Add(45 * time.Minute),
+			Tier:         "PRO",
+			ProjectID:    "aicode-consumers",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	qs := switcher.NewQuotaStore(qlogDir, srv.URL)
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "acc-05@example.com"}
+		},
+		Refresher: func(_ context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+			mu.Lock()
+			refreshTokenCalls++
+			mu.Unlock()
+			return oauthflow.AuthorizedAccount{
+				AccessToken:  "ya29.fresh-" + rt,
+				RefreshToken: rt,
+				ExpiresIn:    3600,
+				Expiry:       time.Now().Add(time.Hour),
+			}, nil
+		},
+	})
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	var u1, u2 int
+	var e1, e2 error
+	seenTotal := 0
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		u1, e1 = eng.RefreshQuotas(context.Background(), "")
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(25 * time.Millisecond)
+		st := eng.Status()
+		mu.Lock()
+		seenTotal = st.RefreshTotal
+		mu.Unlock()
+		u2, e2 = eng.RefreshQuotas(context.Background(), "")
+	}()
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	if e1 != nil || e2 != nil || u1 != totalAccs || u2 != totalAccs {
+		t.Fatalf("expected both coalesced RefreshQuotas calls to return %d, got u1=%d(%v) u2=%d(%v)", totalAccs, u1, e1, u2, e2)
+	}
+	// Sequential 16 * 130ms + 15 * 350ms = ~7.3s; 8-worker parallel pool + concurrent RPCs finishes in ~200-350ms!
+	if elapsed > 650*time.Millisecond {
+		t.Fatalf("expected 16-account parallel refresh to finish in <650ms, took %v", elapsed)
+	}
+	mu.Lock()
+	gotQCalls := quotaCalls
+	gotRefCalls := refreshTokenCalls
+	gotSeenTotal := seenTotal
+	mu.Unlock()
+
+	if gotSeenTotal != totalAccs {
+		t.Fatalf("expected Status().RefreshTotal=%d while in-flight, got %d", totalAccs, gotSeenTotal)
+	}
+	if gotRefCalls != 1 {
+		t.Fatalf("expected exactly 1 token refresh for the single 401 account, got %d", gotRefCalls)
+	}
+	// 16 accounts + at most 1 retry for acc-00 after 401 == <= 17 (proving singleflight coalesced the 2nd batch!)
+	if gotQCalls > totalAccs+1 {
+		t.Fatalf("expected singleflight to prevent duplicate batch quota calls (<=%d), got %d", totalAccs+1, gotQCalls)
+	}
+
+	reloaded := switcher.NewQuotaStore(qlogDir, srv.URL)
+	if n := reloaded.HydrateFromDisk(); n != totalAccs {
+		t.Fatalf("expected %d accounts persisted to disk once at batch completion, got %d", totalAccs, n)
+	}
+}

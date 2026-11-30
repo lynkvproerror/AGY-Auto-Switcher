@@ -40,11 +40,17 @@ func NewQuotaStore(logDir string, baseURL string) *QuotaStore {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = defaultCloudCodeBaseURL
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ForceAttemptHTTP2 = true
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
 	return &QuotaStore{
 		logDir:  logDir,
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		httpClient: &http.Client{
-			Timeout: 12 * time.Second,
+			Transport: tr,
+			Timeout:   12 * time.Second,
 		},
 		byEmail: make(map[string]AccountQuota),
 	}
@@ -408,27 +414,44 @@ func parseCreditInt(v any) (int, bool) {
 	}
 }
 
-// FetchAccountQuota queries Cloud Code loadCodeAssist + retrieveUserQuotaSummary for a single account,
-// decoding GOOGLE_ONE_AI credits, nested groups[].buckets[].bucketId, and proto3 omitted zero values.
+// FetchAccountQuota queries Cloud Code loadCodeAssist + retrieveUserQuotaSummary for a single account
+// and immediately persists the updated quota matrix to disk.
 func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCredential, refresher TokenRefresher) (AccountQuota, error) {
+	out, err := qs.FetchAccountQuotaNoSave(ctx, cred, refresher)
+	if err != nil {
+		return out, err
+	}
+	_ = qs.SaveToDisk()
+	return out, nil
+}
+
+// FetchAccountQuotaNoSave queries Cloud Code loadCodeAssist + retrieveUserQuotaSummary (concurrently whenever
+// projectID is already known) and updates the in-memory QuotaStore without flushing to disk on every account.
+func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.StoredCredential, refresher TokenRefresher) (AccountQuota, error) {
 	email := strings.ToLower(strings.TrimSpace(cred.Email))
 	accessToken := strings.TrimSpace(cred.AccessToken)
 	didRefresh := false
-	tryRefresh := func() error {
+	var refreshMu sync.Mutex
+	tryRefresh := func() (string, error) {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+		if didRefresh && accessToken != "" {
+			return accessToken, nil
+		}
 		if refresher == nil || strings.TrimSpace(cred.RefreshToken) == "" {
-			return fmt.Errorf("missing refresh_token for %s", email)
+			return "", fmt.Errorf("missing refresh_token for %s", email)
 		}
 		refreshed, err := refresher(ctx, cred.RefreshToken)
 		if err != nil {
-			return err
+			return "", err
 		}
 		didRefresh = true
 		accessToken = strings.TrimSpace(refreshed.AccessToken)
-		return nil
+		return accessToken, nil
 	}
 
 	if (accessToken == "" || cred.Expiry.IsZero() || time.Until(cred.Expiry) < 5*time.Minute) && refresher != nil && cred.RefreshToken != "" {
-		if err := tryRefresh(); err != nil {
+		if _, err := tryRefresh(); err != nil {
 			return AccountQuota{}, err
 		}
 	}
@@ -472,13 +495,66 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	if projectID != "" {
 		caReq["cloudaicompanionProject"] = projectID
 	}
-	caStatus, caBody, caErr := qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", accessToken, caReq)
-	if caErr == nil && caStatus == http.StatusUnauthorized && !didRefresh {
-		if rErr := tryRefresh(); rErr != nil {
-			return AccountQuota{}, rErr
+
+	var (
+		caStatus   int
+		caBody     []byte
+		caErr      error
+		statusCode int
+		body       []byte
+		err        error
+	)
+
+	initialProject := projectID
+	if initialProject != "" {
+		// Fast path: fire loadCodeAssist and retrieveUserQuotaSummary concurrently over warm HTTP/2!
+		tokSnap := accessToken
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			caStatus, caBody, caErr = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", tokSnap, caReq)
+		}()
+		go func() {
+			defer wg.Done()
+			statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", tokSnap, map[string]any{"project": initialProject})
+		}()
+		wg.Wait()
+
+		if (caErr == nil && caStatus == http.StatusUnauthorized) || (err == nil && statusCode == http.StatusUnauthorized) {
+			newTok, rErr := tryRefresh()
+			if rErr != nil {
+				return AccountQuota{}, rErr
+			}
+			var wgRetry sync.WaitGroup
+			if caErr == nil && caStatus == http.StatusUnauthorized {
+				wgRetry.Add(1)
+				go func() {
+					defer wgRetry.Done()
+					caStatus, caBody, caErr = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", newTok, caReq)
+				}()
+			}
+			if err == nil && statusCode == http.StatusUnauthorized {
+				wgRetry.Add(1)
+				go func() {
+					defer wgRetry.Done()
+					statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", newTok, map[string]any{"project": initialProject})
+				}()
+			}
+			wgRetry.Wait()
 		}
+	} else {
+		// Discovery path when projectID was initially unknown
 		caStatus, caBody, caErr = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", accessToken, caReq)
+		if caErr == nil && caStatus == http.StatusUnauthorized && !didRefresh {
+			newTok, rErr := tryRefresh()
+			if rErr != nil {
+				return AccountQuota{}, rErr
+			}
+			caStatus, caBody, caErr = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", newTok, caReq)
+		}
 	}
+
 	if caErr == nil && caStatus == http.StatusOK {
 		_ = json.Unmarshal(caBody, &caResp)
 		switch v := caResp.CloudProject.(type) {
@@ -533,14 +609,21 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 		tier = "PRO"
 	}
 
-	// 2. Fetch canonical quota groups & buckets via retrieveUserQuotaSummary
-	qReq := map[string]any{"project": projectID}
-	statusCode, body, err := qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", accessToken, qReq)
-	if err == nil && statusCode == http.StatusUnauthorized && !didRefresh {
-		if rErr := tryRefresh(); rErr != nil {
-			return AccountQuota{}, rErr
+	// 2. Fetch canonical quota groups & buckets via retrieveUserQuotaSummary if not already fetched on initialProject
+	if initialProject == "" || !strings.EqualFold(initialProject, projectID) {
+		qReq := map[string]any{"project": projectID}
+		refreshMu.Lock()
+		tokNow := accessToken
+		alreadyRefreshed := didRefresh
+		refreshMu.Unlock()
+		statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", tokNow, qReq)
+		if err == nil && statusCode == http.StatusUnauthorized && !alreadyRefreshed {
+			newTok, rErr := tryRefresh()
+			if rErr != nil {
+				return AccountQuota{}, rErr
+			}
+			statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", newTok, qReq)
 		}
-		statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", accessToken, qReq)
 	}
 	if err != nil {
 		return AccountQuota{}, err
@@ -679,7 +762,6 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 		LastUpdated:            time.Now().UTC(),
 	}
 	qs.Set(out)
-	_ = qs.SaveToDisk()
 	return out, nil
 }
 

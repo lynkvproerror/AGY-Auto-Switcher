@@ -116,19 +116,40 @@ func randomHex(byteLen int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+var (
+	sharedTransportsMu sync.Mutex
+	sharedTransports   = map[string]*http.Transport{}
+)
+
 func buildHTTPClient(proxyRaw string, timeout time.Duration) (*http.Client, error) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
 	proxyTrim := strings.TrimSpace(proxyRaw)
+	if proxyTrim != "" && !strings.Contains(proxyTrim, "://") {
+		proxyTrim = "http://" + proxyTrim
+	}
+	var parsedProxy *url.URL
 	if proxyTrim != "" {
-		if !strings.Contains(proxyTrim, "://") {
-			proxyTrim = "http://" + proxyTrim
-		}
-		pu, err := url.Parse(proxyTrim)
+		var err error
+		parsedProxy, err = url.Parse(proxyTrim)
 		if err != nil {
 			return nil, fmt.Errorf("địa chỉ Proxy không hợp lệ (%s): %w", proxyRaw, err)
 		}
-		tr.Proxy = http.ProxyURL(pu)
 	}
+
+	sharedTransportsMu.Lock()
+	tr, ok := sharedTransports[proxyTrim]
+	if !ok {
+		tr = http.DefaultTransport.(*http.Transport).Clone()
+		tr.ForceAttemptHTTP2 = true
+		tr.MaxIdleConns = 32
+		tr.MaxIdleConnsPerHost = 16
+		tr.IdleConnTimeout = 90 * time.Second
+		if parsedProxy != nil {
+			tr.Proxy = http.ProxyURL(parsedProxy)
+		}
+		sharedTransports[proxyTrim] = tr
+	}
+	sharedTransportsMu.Unlock()
+
 	return &http.Client{
 		Transport: tr,
 		Timeout:   timeout,

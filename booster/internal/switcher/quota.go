@@ -296,10 +296,10 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			AICreditsMinUse:        item.AICreditsMinUse,
 			Status:                 item.Status,
 			ProjectID:              item.ProjectID,
-			WeeklyReset:            item.Gemini.WeeklyReset,
-			FiveHourReset:          item.Gemini.FiveHourReset,
-			ClaudeWeeklyReset:      item.Claude.WeeklyReset,
-			ClaudeFiveHourReset:    item.Claude.FiveHourReset,
+			WeeklyReset:            NormalizeActiveResetTime(item.Gemini.WeeklyReset, wk, "weekly", item.LastUpdated, false),
+			FiveHourReset:          NormalizeActiveResetTime(item.Gemini.FiveHourReset, fh, "5h", item.LastUpdated, false),
+			ClaudeWeeklyReset:      NormalizeActiveResetTime(item.Claude.WeeklyReset, cwk, "weekly", item.LastUpdated, false),
+			ClaudeFiveHourReset:    NormalizeActiveResetTime(item.Claude.FiveHourReset, cfh, "5h", item.LastUpdated, false),
 			IsForbidden:            item.IsForbidden,
 			TosBlocked:             item.TosBlocked,
 			ErrorMessage:           item.ErrorMessage,
@@ -689,6 +689,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 	cfh := 1.0
 	var wkReset, fhReset, cwkReset, cfhReset string
 	hasWk, hasFh, hasCwk, hasCfh := false, false, false, false
+	fetchedNow := time.Now().UTC()
 
 	for _, b := range allBuckets {
 		id := strings.ToLower(firstNonEmpty(b.BucketID, b.BucketIDSnake, b.ModelID, b.ModelIDSnake, b.BucketName, b.BucketNameSnake))
@@ -696,6 +697,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			continue
 		}
 		rst := firstNonEmpty(b.ResetTime, b.ResetTimeSnake)
+		hasUsedSignal := b.IsExhausted || strings.TrimSpace(b.Description) != ""
 
 		var frac float64
 		switch {
@@ -713,19 +715,19 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		switch {
 		case id == "gemini-weekly" || (strings.Contains(id, "weekly") && !strings.Contains(id, "3p") && !strings.Contains(id, "claude")):
 			wk = frac
-			wkReset = rst
+			wkReset = NormalizeActiveResetTime(rst, frac, "weekly", fetchedNow, hasUsedSignal)
 			hasWk = true
 		case id == "gemini-5h" || (strings.Contains(id, "5h") && !strings.Contains(id, "3p") && !strings.Contains(id, "claude")):
 			fh = frac
-			fhReset = rst
+			fhReset = NormalizeActiveResetTime(rst, frac, "5h", fetchedNow, hasUsedSignal)
 			hasFh = true
 		case id == "3p-weekly" || (strings.Contains(id, "weekly") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
 			cwk = frac
-			cwkReset = rst
+			cwkReset = NormalizeActiveResetTime(rst, frac, "weekly", fetchedNow, hasUsedSignal)
 			hasCwk = true
 		case id == "3p-5h" || (strings.Contains(id, "5h") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
 			cfh = frac
-			cfhReset = rst
+			cfhReset = NormalizeActiveResetTime(rst, frac, "5h", fetchedNow, hasUsedSignal)
 			hasCfh = true
 		}
 	}
@@ -759,10 +761,54 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		FiveHourReset:          fhReset,
 		ClaudeWeeklyReset:      cwkReset,
 		ClaudeFiveHourReset:    cfhReset,
-		LastUpdated:            time.Now().UTC(),
+		LastUpdated:            fetchedNow,
 	}
 	qs.Set(out)
 	return out, nil
+}
+
+// ParseResetTimestamp parses Google RFC3339 / RFC3339Nano quota reset timestamps into UTC.
+func ParseResetTimestamp(rst string) (time.Time, bool) {
+	s := strings.TrimSpace(rst)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+// NormalizeActiveResetTime preserves genuine active countdown timestamps while stripping synthetic rolling
+// placeholders (now+5h / now+7d) attached by CloudCode to untouched 100% quota windows.
+func NormalizeActiveResetTime(rst string, frac float64, window string, refTime time.Time, hasUsedSignal bool) string {
+	t, ok := ParseResetTimestamp(rst)
+	if !ok {
+		return ""
+	}
+	if frac < 0.9995 || hasUsedSignal {
+		return t.Format(time.RFC3339)
+	}
+	if !refTime.IsZero() {
+		if !t.After(refTime) {
+			return ""
+		}
+		rem := t.Sub(refTime)
+		switch strings.ToLower(strings.TrimSpace(window)) {
+		case "5h":
+			if rem >= 4*time.Hour+55*time.Minute {
+				return ""
+			}
+		case "weekly":
+			if rem >= 7*24*time.Hour-5*time.Minute {
+				return ""
+			}
+		}
+	}
+	return t.Format(time.RFC3339)
 }
 
 func firstNonEmpty(vals ...string) string {

@@ -28,7 +28,7 @@
       min-height: 100vh;
       padding: 22px 18px 44px;
     }
-    .wrap { max-width: 1160px; margin: 0 auto; }
+    .wrap { max-width: 1260px; margin: 0 auto; }
     header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 14px; margin-bottom: 18px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
@@ -96,9 +96,13 @@
     table.acc-table td { padding: 9px 12px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
     table.acc-table tr:last-child td { border-bottom: none; }
     table.acc-table tr.active-row { background: rgba(14, 165, 233, 0.10); }
-    .qbar-wrap { width: 112px; }
-    .qbar-top { display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 700; margin-bottom: 3px; }
-    .qbar-bg { height: 6px; background: #1e293b; border-radius: 99px; overflow: hidden; }
+    .qbar-wrap { width: 168px; min-width: 158px; }
+    .qbar-row + .qbar-row { margin-top: 6px; }
+    .qbar-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.5px; font-weight: 700; margin-bottom: 3px; white-space: nowrap; }
+    .q-rst { font-size: 10.8px; font-weight: 600; color: #94a3b8; font-variant-numeric: tabular-nums; }
+    .q-rst.soon { color: #38bdf8; }
+    .q-rst.idle { color: #475569; font-weight: 500; }
+    .qbar-bg { height: 5.5px; background: #1e293b; border-radius: 99px; overflow: hidden; }
     .qbar-fill { height: 100%; border-radius: 99px; transition: width 0.25s; }
     .toast {
       padding: 11px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; line-height: 1.45; display: none;
@@ -251,6 +255,8 @@
     let manualRefreshStartedAt = 0;
     let manualRefreshSawActive = false;
     let fastPollTimer = null;
+    let lastTbodySignature = '';
+    const autoResetCooldownMap = {};
 
     function ensureFastPoll() {
       if (!fastPollTimer) {
@@ -283,16 +289,103 @@
       return '#ef4444';
     }
 
-    function renderDualQuotaBar(wkFrac, fhFrac) {
-      const wkPct = Math.max(0, Math.min(100, Math.round((wkFrac ?? 0) * 100)));
-      const fhPct = Math.max(0, Math.min(100, Math.round((fhFrac ?? 0) * 100)));
-      const wkCol = barColor(wkPct);
-      const fhCol = barColor(fhPct);
-      return '<div class="qbar-wrap" style="width:146px;">' +
-        '<div class="qbar-top"><span>Tuần: <b style="color:' + wkCol + ';">' + wkPct + '%</b></span><span>5h: <b style="color:' + fhCol + ';">' + fhPct + '%</b></span></div>' +
-        '<div class="qbar-bg" style="margin-bottom:3px;"><div class="qbar-fill" style="width:' + wkPct + '%;background:' + wkCol + ';"></div></div>' +
-        '<div class="qbar-bg"><div class="qbar-fill" style="width:' + fhPct + '%;background:' + fhCol + ';"></div></div>' +
+    function formatResetCountdown(isoStr) {
+      if (!isoStr) return null;
+      const ts = Date.parse(isoStr);
+      if (isNaN(ts)) return null;
+      const diffSec = Math.floor((ts - Date.now()) / 1000);
+      if (diffSec <= 0) {
+        return { text: '↻ Đang hồi...', soon: true, expiredSec: -diffSec };
+      }
+      if (diffSec >= 86400) {
+        const d = Math.floor(diffSec / 86400);
+        const h = Math.floor((diffSec % 86400) / 3600);
+        return { text: '↻ ' + d + 'd ' + String(h).padStart(2, '0') + 'h', soon: false, expiredSec: 0 };
+      }
+      if (diffSec >= 3600) {
+        const h = Math.floor(diffSec / 3600);
+        const m = Math.floor((diffSec % 3600) / 60);
+        return { text: '↻ ' + h + 'h ' + String(m).padStart(2, '0') + 'm', soon: false, expiredSec: 0 };
+      }
+      const m = Math.floor(diffSec / 60);
+      const s = diffSec % 60;
+      return { text: '↻ ' + String(m).padStart(2, '0') + 'm ' + String(s).padStart(2, '0') + 's', soon: true, expiredSec: 0 };
+    }
+
+    function formatLocalResetTooltip(label, pct, isoStr) {
+      if (isoStr) {
+        const ts = Date.parse(isoStr);
+        if (!isNaN(ts)) {
+          const d = new Date(ts);
+          const pad = n => String(n).padStart(2, '0');
+          const localStr = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + ' ' +
+            pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear();
+          return label + ': ' + pct + '% · Reset lúc ' + localStr;
+        }
+      }
+      if (pct >= 100) {
+        return label + ': 100% · Sẵn sàng (chưa mở chu kỳ đếm ngược)';
+      }
+      return label + ': ' + pct + '%';
+    }
+
+    function renderSingleQuotaWindow(label, frac, resetIso, safeEmail, accStatus) {
+      const pct = Math.max(0, Math.min(100, Math.round((frac ?? 0) * 100)));
+      const col = barColor(pct);
+      const cd = formatResetCountdown(resetIso);
+      const tip = formatLocalResetTooltip(label, pct, resetIso).replace(/"/g, '&quot;');
+      const safeIso = (resetIso || '').replace(/"/g, '&quot;');
+      const rstHtml = cd
+        ? '<span class="q-rst' + (cd.soon ? ' soon' : '') + '" data-reset-iso="' + safeIso + '" data-email="' + (safeEmail || '') + '" data-acc-status="' + (accStatus || 'on') + '">' + cd.text + '</span>'
+        : '<span class="q-rst idle" title="Sẵn sàng">—</span>';
+      return '<div class="qbar-row" title="' + tip + '">' +
+        '<div class="qbar-top"><span>' + label + ': <b style="color:' + col + ';">' + pct + '%</b></span>' + rstHtml + '</div>' +
+        '<div class="qbar-bg"><div class="qbar-fill" style="width:' + pct + '%;background:' + col + ';"></div></div>' +
       '</div>';
+    }
+
+    function renderDualQuotaBar(wkFrac, fhFrac, wkReset, fhReset, safeEmail, accStatus) {
+      return '<div class="qbar-wrap">' +
+        renderSingleQuotaWindow('Tuần', wkFrac, wkReset, safeEmail, accStatus) +
+        renderSingleQuotaWindow('5h', fhFrac, fhReset, safeEmail, accStatus) +
+      '</div>';
+    }
+
+    async function triggerAutoExpiredRefresh(email) {
+      if (!email) return;
+      const key = email.toLowerCase();
+      const now = Date.now();
+      if (autoResetCooldownMap[key] && (now - autoResetCooldownMap[key]) < 45000) {
+        return;
+      }
+      autoResetCooldownMap[key] = now;
+      try {
+        const res = await fetch('/api/switcher/refresh-quota', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ email })
+        });
+        if (res.ok) {
+          showToast('✨ Quota của ' + email + ' vừa chạm mốc reset và đã được làm mới!', false);
+          refreshStatus();
+        }
+      } catch (e) {}
+    }
+
+    function tickQuotaCountdowns() {
+      const nodes = document.querySelectorAll('.q-rst[data-reset-iso]');
+      nodes.forEach(el => {
+        const iso = el.getAttribute('data-reset-iso');
+        const cd = formatResetCountdown(iso);
+        if (!cd) return;
+        if (el.textContent !== cd.text) {
+          el.textContent = cd.text;
+        }
+        el.classList.toggle('soon', !!cd.soon);
+        if (cd.expiredSec >= 2 && el.getAttribute('data-acc-status') !== 'off') {
+          triggerAutoExpiredRefresh(el.getAttribute('data-email'));
+        }
+      });
     }
 
     async function refreshStatus() {
@@ -372,55 +465,74 @@
         document.getElementById('btnCleanup').disabled = drafts.length === 0;
 
         const tbody = document.getElementById('accountsTbody');
-        if (list.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="8" style="color:#64748b;text-align:center;padding:18px;">Chưa có tài khoản nào trong kho.</td></tr>';
-        } else {
-          tbody.innerHTML = list.map((a, idx) => {
-            const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
-            const th = healthMap[(a.email || '').toLowerCase()] || {};
-            let stBadgeHtml = '';
-            if (a.is_active) {
-              stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
-            } else if (th.status === 'revoked') {
-              stBadgeHtml = '<span class="badge badge-danger">⚠️ Cần Re-OAuth</span>';
-            } else if (a.status === 'off') {
-              stBadgeHtml = '<span class="badge badge-muted">⏸️ Đang tắt</span>';
-            } else if (a.eligible) {
-              stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
-            } else {
-              stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
-            }
+        const sig = JSON.stringify({
+          busy: switchingBusy,
+          pool: effPool,
+          rows: list.map(a => [
+            a.email, a.tier, a.status, a.is_active, a.eligible,
+            Math.round((a.weekly_fraction ?? 0) * 100),
+            Math.round((a.five_hour_fraction ?? 0) * 100),
+            Math.round((a.claude_weekly_fraction ?? 1) * 100),
+            Math.round((a.claude_five_hour_fraction ?? 1) * 100),
+            a.weekly_reset || '', a.five_hour_reset || '',
+            a.claude_weekly_reset || '', a.claude_five_hour_reset || '',
+            a.ai_credits_amount || 0, a.ai_credits_min_use || 50,
+            (healthMap[(a.email || '').toLowerCase()] || {}).status || ''
+          ])
+        });
+        if (sig !== lastTbodySignature) {
+          lastTbodySignature = sig;
+          if (list.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="8" style="color:#64748b;text-align:center;padding:18px;">Chưa có tài khoản nào trong kho.</td></tr>';
+          } else {
+            tbody.innerHTML = list.map((a, idx) => {
+              const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
+              const th = healthMap[(a.email || '').toLowerCase()] || {};
+              let stBadgeHtml = '';
+              if (a.is_active) {
+                stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
+              } else if (th.status === 'revoked') {
+                stBadgeHtml = '<span class="badge badge-danger">⚠️ Cần Re-OAuth</span>';
+              } else if (a.status === 'off') {
+                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đang tắt</span>';
+              } else if (a.eligible) {
+                stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
+              } else {
+                stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
+              }
 
-            const aiCr = a.ai_credits_amount || 0;
-            const minUse = a.ai_credits_min_use || 50;
-            const aiCrHtml = aiCr > 0
-              ? '<span class="badge badge-ok" title="Tối thiểu ' + minUse + ' credits để chạy vượt gói">' + aiCr.toLocaleString() + '</span>'
-              : '<span style="color:#64748b;font-size:12px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 · Theo gói</span>';
+              const aiCr = a.ai_credits_amount || 0;
+              const minUse = a.ai_credits_min_use || 50;
+              const aiCrHtml = aiCr > 0
+                ? '<span class="badge badge-ok" title="Tối thiểu ' + minUse + ' credits để chạy vượt gói">' + aiCr.toLocaleString() + '</span>'
+                : '<span style="color:#64748b;font-size:12px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 · Theo gói</span>';
 
-            const nextStatus = a.status === 'off' ? 'on' : 'off';
-            const toggleLabel = a.status === 'off' ? 'Bật' : 'Tắt';
-            const swBtn = a.is_active
-              ? '<button class="btn-success" disabled style="padding:5px 10px;font-size:12px;">Đang dùng</button>'
-              : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\')">⚡ Chuyển</button>';
+              const nextStatus = a.status === 'off' ? 'on' : 'off';
+              const toggleLabel = a.status === 'off' ? 'Bật' : 'Tắt';
+              const swBtn = a.is_active
+                ? '<button class="btn-success" disabled style="padding:5px 10px;font-size:12px;">Đang dùng</button>'
+                : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\')">⚡ Chuyển</button>';
 
-            return '<tr class="' + (a.is_active ? 'active-row' : '') + '">' +
-              '<td style="color:#64748b;font-weight:700;white-space:nowrap;">' + (idx + 1) + '</td>' +
-              '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
-              '<td style="white-space:nowrap;"><b>' + (a.tier || 'PRO') + '</b></td>' +
-              '<td>' + renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction) + '</td>' +
-              '<td>' + renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1) + '</td>' +
-              '<td style="white-space:nowrap;">' + aiCrHtml + '</td>' +
-              '<td style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
-              '<td style="text-align:right;white-space:nowrap;">' +
-                '<div style="display:inline-flex;gap:5px;align-items:center;">' +
-                  swBtn +
-                  '<button class="btn-secondary" style="padding:5px 8px;font-size:11.5px;" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\')">' + toggleLabel + '</button>' +
-                  '<button class="btn-secondary" style="padding:5px 8px;font-size:11.5px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota">🔄</button>' +
-                  '<button class="btn-danger" style="padding:5px 8px;font-size:11.5px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá">🗑️</button>' +
-                '</div>' +
-              '</td></tr>';
-          }).join('');
+              return '<tr class="' + (a.is_active ? 'active-row' : '') + '">' +
+                '<td style="color:#64748b;font-weight:700;white-space:nowrap;">' + (idx + 1) + '</td>' +
+                '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
+                '<td style="white-space:nowrap;"><b>' + (a.tier || 'PRO') + '</b></td>' +
+                '<td>' + renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status) + '</td>' +
+                '<td>' + renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status) + '</td>' +
+                '<td style="white-space:nowrap;">' + aiCrHtml + '</td>' +
+                '<td style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
+                '<td style="text-align:right;white-space:nowrap;">' +
+                  '<div style="display:inline-flex;gap:5px;align-items:center;">' +
+                    swBtn +
+                    '<button class="btn-secondary" style="padding:5px 8px;font-size:11.5px;" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\')">' + toggleLabel + '</button>' +
+                    '<button class="btn-secondary" style="padding:5px 8px;font-size:11.5px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota">🔄</button>' +
+                    '<button class="btn-danger" style="padding:5px 8px;font-size:11.5px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá">🗑️</button>' +
+                  '</div>' +
+                '</td></tr>';
+            }).join('');
+          }
         }
+        tickQuotaCountdowns();
 
         const pBox = document.getElementById('pendingBox');
         if (data.pending_session && data.pending_session.auth_url) {
@@ -624,6 +736,7 @@
 
     refreshStatus();
     setInterval(refreshStatus, 2000);
+    setInterval(tickQuotaCountdowns, 1000);
   </script>
 </body>
 </html>

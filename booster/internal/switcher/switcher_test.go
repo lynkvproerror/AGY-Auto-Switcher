@@ -1333,3 +1333,128 @@ func TestRefreshQuotas_ParallelPoolAndSingleflight(t *testing.T) {
 		t.Fatalf("expected %d accounts persisted to disk once at batch completion, got %d", totalAccs, n)
 	}
 }
+
+func TestNormalizeActiveResetTime_AndFetchFiltering(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	// 1. Consumed 5h bucket (< 100%) keeps exact resetTime
+	got := switcher.NormalizeActiveResetTime("2026-12-01T04:01:52Z", 0.82, "5h", now, true)
+	if got != "2026-12-01T04:01:52Z" {
+		t.Fatalf("expected consumed 5h resetTime to be preserved, got %q", got)
+	}
+
+	// 2. Untouched 100% 5h bucket with synthetic now+5h placeholder is cleared to ""
+	got = switcher.NormalizeActiveResetTime("2026-12-01T05:00:00Z", 1.0, "5h", now, false)
+	if got != "" {
+		t.Fatalf("expected untouched 100%% 5h synthetic now+5h resetTime to be cleared, got %q", got)
+	}
+
+	// 3. Untouched 100% weekly bucket with synthetic now+7d placeholder is cleared to ""
+	got = switcher.NormalizeActiveResetTime("2026-12-08T00:00:00Z", 1.0, "weekly", now, false)
+	if got != "" {
+		t.Fatalf("expected untouched 100%% weekly synthetic now+7d resetTime to be cleared, got %q", got)
+	}
+
+	// 4. Open weekly cycle anchored to an earlier start (1d 12h left) at rounded 100% is preserved!
+	got = switcher.NormalizeActiveResetTime("2026-12-02T12:00:00Z", 1.0, "weekly", now, false)
+	if got != "2026-12-02T12:00:00Z" {
+		t.Fatalf("expected anchored open weekly resetTime (1d12h left) to be preserved, got %q", got)
+	}
+}
+
+func TestRefreshExpiredResetBuckets_AutoRollover(t *testing.T) {
+	var mu sync.Mutex
+	quotaFetches := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1internal:loadCodeAssist":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
+			})
+		case "/v1internal:retrieveUserQuotaSummary":
+			mu.Lock()
+			quotaFetches++
+			mu.Unlock()
+			nowUTC := time.Now().UTC()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []any{
+					map[string]any{
+						"displayName": "Gemini Models",
+						"buckets": []any{
+							map[string]any{
+								"bucketId":          "gemini-weekly",
+								"window":            "weekly",
+								"remainingFraction": 0.75,
+								"resetTime":         nowUTC.Add(48 * time.Hour).Format(time.RFC3339),
+								"description":       "You have used some of your weekly limit.",
+							},
+							map[string]any{
+								"bucketId":          "gemini-5h",
+								"window":            "5h",
+								"remainingFraction": 1.0,
+								"resetTime":         nowUTC.Add(5 * time.Hour).Format(time.RFC3339),
+							},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	em := "rollover@example.com"
+	if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        em,
+		AccessToken:  "ya29.valid",
+		RefreshToken: "1//rt-valid",
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO",
+		ProjectID:    "aicode-consumers",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), srv.URL)
+	// Seed an account whose 5h bucket was at 18% and whose resetTime passed 5 seconds ago
+	qs.Set(switcher.AccountQuota{
+		Email:            em,
+		Tier:             "PRO",
+		WeeklyFraction:   0.75,
+		WeeklyReset:      time.Now().UTC().Add(48 * time.Hour).Format(time.RFC3339),
+		FiveHourFraction: 0.18,
+		FiveHourReset:    time.Now().UTC().Add(-5 * time.Second).Format(time.RFC3339),
+		MinModelFraction: 0.18,
+		LastUpdated:      time.Now().UTC().Add(-10 * time.Minute),
+	})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:             qs,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+
+	refreshed := eng.RefreshExpiredResetBuckets(context.Background())
+	if refreshed != 1 {
+		t.Fatalf("expected 1 expired-bucket account auto-refreshed, got %d", refreshed)
+	}
+	updatedQ, ok := qs.Get(em)
+	if !ok || updatedQ.FiveHourFraction < 0.999 {
+		t.Fatalf("expected 5h fraction restored to 1.0 after auto-rollover, got %+v", updatedQ)
+	}
+	if updatedQ.FiveHourReset != "" {
+		t.Fatalf("expected restored 100%% 5h synthetic resetTime to be cleared to empty, got %q", updatedQ.FiveHourReset)
+	}
+
+	// Immediate second check within 45s cooldown should be a no-op (0 calls)
+	if again := eng.RefreshExpiredResetBuckets(context.Background()); again != 0 {
+		t.Fatalf("expected 0 refreshes within cooldown window & after reset cleared, got %d", again)
+	}
+}

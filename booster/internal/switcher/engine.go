@@ -99,10 +99,12 @@ type refreshBatchFlight struct {
 type Engine struct {
 	deps EngineDeps
 
-	switchMu       sync.Mutex
-	autoMu         sync.Mutex
-	batchRefreshMu sync.Mutex
-	batchFlight    *refreshBatchFlight
+	switchMu         sync.Mutex
+	autoMu           sync.Mutex
+	batchRefreshMu   sync.Mutex
+	batchFlight      *refreshBatchFlight
+	resetRefreshMu   sync.Mutex
+	lastResetRefresh map[string]time.Time
 
 	stateMu        sync.RWMutex
 	state          string
@@ -157,9 +159,10 @@ func NewEngine(deps EngineDeps) *Engine {
 		deps.QueryActiveModels = idlegate.QueryDefaultActiveConversationModels
 	}
 	return &Engine{
-		deps:      deps,
-		state:     StateIdle,
-		statusMsg: "Sẵn sàng chuyển đổi tài khoản Pure-Go",
+		deps:             deps,
+		state:            StateIdle,
+		statusMsg:        "Sẵn sàng chuyển đổi tài khoản Pure-Go",
+		lastResetRefresh: make(map[string]time.Time),
 	}
 }
 
@@ -878,6 +881,71 @@ func (e *Engine) executeParallelRefreshBatch(
 	return updated, nil
 }
 
+// RefreshExpiredResetBuckets detects enabled accounts whose active Weekly or 5h resetTime has passed (reached 00:00)
+// and refreshes those specific accounts in the background (with a 45s per-account cooldown) so restored 100% quotas
+// and candidate rankings take effect immediately.
+func (e *Engine) RefreshExpiredResetBuckets(ctx context.Context) int {
+	if e.deps.Store == nil || e.deps.Quotas == nil {
+		return 0
+	}
+	snap := e.deps.Quotas.Snapshot()
+	if len(snap) == 0 {
+		return 0
+	}
+	now := time.Now().UTC()
+	var dueEmails []string
+
+	e.resetRefreshMu.Lock()
+	if e.lastResetRefresh == nil {
+		e.lastResetRefresh = make(map[string]time.Time)
+	}
+	for email, q := range snap {
+		if q.IsForbidden || q.TosBlocked {
+			continue
+		}
+		if last, ok := e.lastResetRefresh[email]; ok && now.Sub(last) < 45*time.Second {
+			continue
+		}
+		expired := false
+		for _, rst := range []string{q.WeeklyReset, q.FiveHourReset, q.ClaudeWeeklyReset, q.ClaudeFiveHourReset} {
+			if t, ok := ParseResetTimestamp(rst); ok && !now.Before(t.Add(1500*time.Millisecond)) {
+				expired = true
+				break
+			}
+		}
+		if expired {
+			dueEmails = append(dueEmails, email)
+		}
+	}
+	e.resetRefreshMu.Unlock()
+
+	if len(dueEmails) == 0 {
+		return 0
+	}
+
+	refreshed := 0
+	for _, email := range dueEmails {
+		if ctx.Err() != nil {
+			break
+		}
+		cred, err := e.deps.Store.GetAccountCredential(email)
+		if err != nil || strings.EqualFold(cred.Status, "off") {
+			continue
+		}
+		e.resetRefreshMu.Lock()
+		e.lastResetRefresh[email] = time.Now().UTC()
+		e.resetRefreshMu.Unlock()
+
+		qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		n, rErr := e.RefreshQuotas(qCtx, email)
+		cancel()
+		if rErr == nil && n > 0 {
+			refreshed += n
+		}
+	}
+	return refreshed
+}
+
 // EvaluateAutoSwitchTrigger determines the effective model pool ("gemini" | "claude" | "both") and whether automatic switching should fire.
 func EvaluateAutoSwitchTrigger(
 	sum *idlegate.UserQuotaCreditsSummary,
@@ -1101,12 +1169,20 @@ func (e *Engine) Run(ctx context.Context) {
 
 	var lastActiveQuotaPoll time.Time
 	var lastActivePollEmail string
+	var lastExpiredBucketCheck time.Time
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if time.Since(lastExpiredBucketCheck) >= 5*time.Second {
+				lastExpiredBucketCheck = time.Now()
+				go func() {
+					_ = e.RefreshExpiredResetBuckets(ctx)
+				}()
+			}
+
 			cfg := e.deps.Config.Get()
 			if !cfg.AutoSwitchEnabled {
 				continue

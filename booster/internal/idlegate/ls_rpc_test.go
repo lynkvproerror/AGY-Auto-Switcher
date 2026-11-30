@@ -501,3 +501,65 @@ func TestQueryActiveAgentCountsRPC_ProtectsRunningSubagentsWhenParentIdle(t *tes
 		t.Fatalf("expected Detector Busy=true with 0 root + 2 subagents, got %+v", st)
 	}
 }
+
+func TestQueryModelCatalog_AliasesAndSkipsDisabled(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetUserStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"userStatus": map[string]any{
+					"cascadeModelConfigData": map[string]any{
+						"defaultOverrideModelConfig": map[string]any{
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M525"},
+						},
+						"clientModelConfigs": []any{
+							map[string]any{
+								"label":        "Gemini 4 Hydrogen (High)",
+								"modelId":      "gemini-4-hydrogen-high",
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M525"},
+							},
+							map[string]any{
+								"label":        "Gemini 4 Hydrogen (Medium)",
+								"modelId":      "gemini-4-hydrogen-medium",
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M526"},
+							},
+							map[string]any{
+								"label":        "Gemini 4 Carbon",
+								"modelId":      "gemini-4-carbon-disabled",
+								"disabled":     true,
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M670"},
+							},
+						},
+					},
+				},
+			})
+		case "/exa.language_server_pb.LanguageServerService/HasAuthToken":
+			_ = json.NewEncoder(w).Encode(map[string]any{"hasToken": true})
+		case "/exa.language_server_pb.LanguageServerService/GetAuthStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{"authResult": map[string]any{"hasValidAuth": true}})
+		}
+	}))
+	defer srv.Close()
+
+	okTok, err := HasAuthTokenRPC(context.Background(), srv.URL, "csrf")
+	if err != nil || !okTok {
+		t.Fatalf("HasAuthTokenRPC failed: ok=%v err=%v", okTok, err)
+	}
+	if err := GetAuthStatusRPC(context.Background(), srv.URL, "csrf"); err != nil {
+		t.Fatalf("GetAuthStatusRPC failed: %v", err)
+	}
+
+	cat, err := QueryModelCatalogRPC(context.Background(), srv.URL, "csrf")
+	if err != nil {
+		t.Fatalf("QueryModelCatalogRPC failed: %v", err)
+	}
+	if cat.SupportedModels["MODEL_PLACEHOLDER_M670"] {
+		t.Fatalf("disabled model M670 must NOT be in SupportedModels")
+	}
+	if got := cat.SlugToModel["gemini-4-carbon-high"]; got != "MODEL_PLACEHOLDER_M525" {
+		t.Fatalf("expected gemini-4-carbon-high aliased to MODEL_PLACEHOLDER_M525, got %q", got)
+	}
+	if got := cat.SlugToModel["gemini-4-carbon-medium"]; got != "MODEL_PLACEHOLDER_M526" {
+		t.Fatalf("expected gemini-4-carbon-medium aliased to MODEL_PLACEHOLDER_M526 (preserve effort tier), got %q", got)
+	}
+}

@@ -215,6 +215,9 @@ func main() {
 		OnSwitched: func(targetEmail string) {
 			go continuityCoord.HandleSwitchTransition(watchCtx, targetEmail)
 		},
+		OnHotSwitched: func(targetEmail string) {
+			go continuityCoord.HandleHotSwapTransition(watchCtx, targetEmail)
+		},
 	})
 	go swEngine.Run(watchCtx)
 

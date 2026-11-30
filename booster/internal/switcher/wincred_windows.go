@@ -182,7 +182,7 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 		}
 	}
 
-	// Best-effort sync to CLI / standalone token files if their directories exist on disk
+	// Best-effort sync to standalone / CLI token files so compositeTokenStorage fallback matches WinCred
 	if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
 		fallbackPayload := map[string]any{
 			"access_token":   accessTok,
@@ -193,7 +193,12 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 			"id_token_email": email,
 			"email":          email,
 			"project_id":     strings.TrimSpace(cred.ProjectID),
+			"writer_id":      p.WriterID,
 			"token":          p.Token,
+		}
+		geminiRoot := filepath.Join(home, ".gemini")
+		if st, sErr := os.Stat(geminiRoot); sErr == nil && st.IsDir() {
+			_ = writeJSONAtomicFile(filepath.Join(geminiRoot, "jetski-standalone-oauth-token"), fallbackPayload)
 		}
 		for _, dir := range []string{
 			filepath.Join(home, ".gemini", "antigravity-cli"),
@@ -233,6 +238,46 @@ func readWinCredBlob(target string) ([]byte, error) {
 	out := make([]byte, len(raw))
 	copy(out, raw)
 	return out, nil
+}
+
+// DefaultTryHotSwapLanguageServer attempts in-memory OAuth token synchronization via HasAuthToken + GetAuthStatus
+// on running language_server hubs after credentials are written to WinCred, preserving all active agents,
+// subagents, background commands, and schedules without killing language_server. Returns swapped=false when
+// the running process keeps its previous session email in RAM so the engine can cleanly fall back to recycle.
+func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (string, bool, error) {
+	daemonDir := idlegate.DefaultDaemonDir()
+	hubs := idlegate.ParseLiveDaemonHubs(daemonDir, idlegate.IsProcessAlive)
+	if len(hubs) == 0 {
+		return "", false, nil
+	}
+
+	deadline := time.Now().Add(3500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		allMatched := true
+		matchedEmail := ""
+		for _, hub := range hubs {
+			baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+			cCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+			_, _ = idlegate.HasAuthTokenRPC(cCtx, baseURL, hub.CSRFToken)
+			_ = idlegate.GetAuthStatusRPC(cCtx, baseURL, hub.CSRFToken)
+			em, err := idlegate.QueryUserStatusRPC(cCtx, baseURL, hub.CSRFToken)
+			cancel()
+			if err != nil || !strings.EqualFold(strings.TrimSpace(em), strings.TrimSpace(targetEmail)) {
+				allMatched = false
+				continue
+			}
+			matchedEmail = strings.TrimSpace(em)
+		}
+		if allMatched && matchedEmail != "" {
+			return matchedEmail, true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return "", false, nil
 }
 
 // DefaultRecycleLanguageServer terminates running language_server.exe instances cleanly and verifies targetEmail in RAM.

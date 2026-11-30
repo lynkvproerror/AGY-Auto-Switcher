@@ -32,6 +32,7 @@ type SwitchResult struct {
 	Reason             string        `json:"reason,omitempty"`
 	DurationMs         int64         `json:"duration_ms"`
 	SnapshottedThreads int           `json:"snapshotted_threads"`
+	HotSwapped         bool          `json:"hot_swapped,omitempty"`
 	SwitchedAt         time.Time     `json:"switched_at"`
 	Duration           time.Duration `json:"-"`
 }
@@ -73,11 +74,13 @@ type EngineDeps struct {
 	MaxAutoWaitIdle       time.Duration
 	Refresher             TokenRefresher
 	WriteCredentials      func(cred vault.StoredCredential) error
+	HotSwapLS             func(ctx context.Context, targetEmail string) (verifiedEmail string, swapped bool, err error)
 	RecycleLS             func(ctx context.Context, targetEmail string) (string, error)
 	RecycleLSWithReassert func(ctx context.Context, targetEmail string, reassert func() error) (string, error)
 	QueryActiveSummary    func() *idlegate.UserQuotaCreditsSummary
 	CapturePreSwitch      func(ctx context.Context) int
 	OnSwitched            func(targetEmail string)
+	OnHotSwitched         func(targetEmail string)
 }
 
 // Engine coordinates manual switches, threshold-driven auto-switches, and staggered background quota refreshes.
@@ -113,6 +116,9 @@ func NewEngine(deps EngineDeps) *Engine {
 				return legacyRecycle(ctx, targetEmail)
 			}
 		} else {
+			if deps.HotSwapLS == nil {
+				deps.HotSwapLS = DefaultTryHotSwapLanguageServer
+			}
 			deps.RecycleLSWithReassert = DefaultRecycleLanguageServerWithReassert
 			deps.RecycleLS = DefaultRecycleLanguageServer
 		}
@@ -480,38 +486,55 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 
 	e.waitOptimalSwitchBoundary(ctx, mode)
 
-	// 1. Snapshot active / mid-turn / error-stalled agent conversations BEFORE recycling language_server!
-	snapCount := 0
-	if e.deps.CapturePreSwitch != nil {
-		snapCount = e.deps.CapturePreSwitch(ctx)
-	}
-	e.logTimeline(start, time.Since(start), "SNAPSHOT_DONE", fmt.Sprintf("Đã snapshot desktop=%d thread(s)", snapCount))
-
-	// 2. Write target credential to WinCred + CLI fallbacks
+	// 1. Write target credential to WinCred + standalone/CLI fallbacks BEFORE attempting in-RAM hot-swap
 	if err := e.deps.WriteCredentials(cred); err != nil {
 		e.failSwitch(start, fromEmail, targetEmail, mode, err)
 		return SwitchResult{}, err
 	}
 	e.logTimeline(start, time.Since(start), "WINCRED_WRITE", fmt.Sprintf("Đã ghi token mới của %s vào WinCred", targetEmail))
 
-	// 3. Recycle language_server WITHOUT AuthLogoutRPC, re-asserting WinCred after old PIDs exit
-	verifiedEmail, err := e.deps.RecycleLSWithReassert(ctx, targetEmail, func() error {
-		return e.deps.WriteCredentials(cred)
-	})
-	if err != nil {
-		e.failSwitch(start, fromEmail, targetEmail, mode, err)
-		return SwitchResult{}, err
+	// 2. Try zero-restart RAM Hot-Swap first (HasAuthToken + GetAuthStatus sync) so running agents,
+	// subagents, background commands, and schedules continue uninterrupted without injecting any prompts.
+	hotSwapped := false
+	snapCount := 0
+	var verifiedEmail string
+	if e.deps.HotSwapLS != nil {
+		if em, ok, _ := e.deps.HotSwapLS(ctx, targetEmail); ok && strings.TrimSpace(em) != "" {
+			hotSwapped = true
+			verifiedEmail = em
+			e.logTimeline(start, time.Since(start), "HOT_SWAP_RAM", fmt.Sprintf("Đổi nóng trực tiếp trên RAM không tắt Language Server: %s", verifiedEmail))
+		}
 	}
-	e.logTimeline(start, time.Since(start), "KILL_LS", "Language Server đã được khởi động lại sạch")
+
+	// 3. Fallback to clean Language Server recycle if RAM session refused live external sync
+	if !hotSwapped {
+		if e.deps.CapturePreSwitch != nil {
+			snapCount = e.deps.CapturePreSwitch(ctx)
+		}
+		e.logTimeline(start, time.Since(start), "SNAPSHOT_DONE", fmt.Sprintf("Đã snapshot desktop=%d thread(s)", snapCount))
+
+		var err error
+		verifiedEmail, err = e.deps.RecycleLSWithReassert(ctx, targetEmail, func() error {
+			return e.deps.WriteCredentials(cred)
+		})
+		if err != nil {
+			e.failSwitch(start, fromEmail, targetEmail, mode, err)
+			return SwitchResult{}, err
+		}
+		e.logTimeline(start, time.Since(start), "KILL_LS", "Language Server đã được khởi động lại sạch")
+	}
 	e.logTimeline(start, time.Since(start), "RAM_CHECK_DONE", fmt.Sprintf("Xác thực RAM thành công: %s", verifiedEmail))
 
 	dur := time.Since(start)
 	e.logTimeline(start, dur, "SWITCH_SUCCESS", fmt.Sprintf("Chuyển sang %s thành công hoàn tất", targetEmail))
 
 	var msg string
-	if snapCount > 0 && e.deps.Config.Get().AutoResumeStalled {
+	switch {
+	case hotSwapped:
+		msg = fmt.Sprintf("✅ Đã đổi nóng trên RAM sang %s (%dms) · 0 ngắt quãng", targetEmail, dur.Milliseconds())
+	case snapCount > 0 && e.deps.Config.Get().AutoResumeStalled:
 		msg = fmt.Sprintf("✅ Đã chuyển sang %s (%dms) · tiếp tục %d phiên agent", targetEmail, dur.Milliseconds(), snapCount)
-	} else {
+	default:
 		msg = fmt.Sprintf("✅ Đã chuyển sang %s (%dms)", targetEmail, dur.Milliseconds())
 	}
 	e.setState(StateIdle, msg, "")
@@ -525,8 +548,14 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		DurationMs: dur.Milliseconds(),
 	})
 
-	if e.deps.Config.Get().AutoResumeStalled && e.deps.OnSwitched != nil {
-		e.deps.OnSwitched(targetEmail)
+	if e.deps.Config.Get().AutoResumeStalled {
+		if hotSwapped {
+			if e.deps.OnHotSwitched != nil {
+				e.deps.OnHotSwitched(targetEmail)
+			}
+		} else if e.deps.OnSwitched != nil {
+			e.deps.OnSwitched(targetEmail)
+		}
 	}
 
 	return SwitchResult{
@@ -536,6 +565,7 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		Reason:             reason,
 		DurationMs:         dur.Milliseconds(),
 		SnapshottedThreads: snapCount,
+		HotSwapped:         hotSwapped,
 		SwitchedAt:         time.Now(),
 		Duration:           dur,
 	}, nil

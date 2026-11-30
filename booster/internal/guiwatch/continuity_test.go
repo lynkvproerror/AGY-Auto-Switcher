@@ -440,8 +440,13 @@ func TestSmartSwitchContinuity_ZombieRunningSubagentPerThreadModelAndWakeupRetry
 		if body.CascadeConfig != nil {
 			sentModels[body.CascadeID] = body.CascadeConfig.PlannerConfig.PlanModel
 		}
-		// Simulate first HTTP 200 on conv-main being dropped silently while LS executor initializes;
-		// only the 2nd send advances stepCount!
+		// Simulate first SendUserCascadeMessage returning transient 503 while LS executor hydrates;
+		// only the 2nd send succeeds and advances stepCount!
+		if body.CascadeID == "conv-main" && cnt == 1 {
+			mu.Unlock()
+			http.Error(w, `{"code":"unavailable","message":"executor initializing"}`, http.StatusServiceUnavailable)
+			return
+		}
 		if body.CascadeID == "conv-main" && cnt >= 2 {
 			mainStepCount = 43
 		}
@@ -583,6 +588,186 @@ func TestVerifyAndResumePostSwitch_NoDuplicateWhenFirstSendErrorsAfterAdvancingS
 	defer mu.Unlock()
 	if sendAttempts != 1 {
 		t.Fatalf("expected exactly 1 SendUserCascadeMessage when stepCount already advanced despite transient 500, got %d", sendAttempts)
+	}
+}
+
+func TestVerifyAndResumePostSwitch_SingleSendAfterHTTP200EvenWhenHydrationLags(t *testing.T) {
+	daemonDir := t.TempDir()
+	brainDir := t.TempDir()
+	historyDir := t.TempDir()
+
+	var mu sync.Mutex
+	sendCount := 0
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "next@example.com",
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M525"}},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, r *http.Request) {
+		// Simulate >186k-step large trajectory whose stepCount stays at 186207 past WakeupVerifyWindow!
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"conv-huge": map[string]any{
+					"status":           "CASCADE_RUN_STATUS_IDLE",
+					"stepCount":        186207,
+					"lastModifiedTime": "2026-11-30T07:33:00Z",
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sendCount++
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":999,"httpPort":%s,"csrfToken":"csrf-999"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:          daemonDir,
+		BrainDir:           brainDir,
+		IsProcessAlive:     func(pid uint32) bool { return pid == 999 },
+		HistoryDirs:        []string{historyDir},
+		VerifyTimeout:      2 * time.Second,
+		PollInterval:       15 * time.Millisecond,
+		SettleDelay:        15 * time.Millisecond,
+		WakeupVerifyWindow: 60 * time.Millisecond,
+	})
+
+	coord.HandleSwitchTransitionWithThreads(context.Background(), "next@example.com", []guiwatch.ActiveThreadRecord{{
+		ThreadID:     "conv-huge",
+		Reason:       "running",
+		PreStepCount: 186207,
+		CapturedAt:   time.Now().Add(-2 * time.Second),
+	}})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sendCount != 1 {
+		t.Fatalf("expected at most 1 SendUserCascadeMessage after HTTP 200 even if 186k-step hydration lags, got %d", sendCount)
+	}
+}
+
+func TestVerifyAndResumePostSwitch_RescuesPostSwitchUnknownModelError(t *testing.T) {
+	daemonDir := t.TempDir()
+	brainDir := t.TempDir()
+	historyDir := t.TempDir()
+
+	// Pre-populate transcript slug from old account cohort (gemini-4-carbon-high -> M427)
+	logDir := filepath.Join(brainDir, "conv-cron-crashed", ".system_generated", "logs")
+	_ = os.MkdirAll(logDir, 0o755)
+	_ = os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(`{"step_index":4083,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high"}`+"\n"), 0o644)
+
+	var mu sync.Mutex
+	sentModels := map[string]string{}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "bef2@example.com",
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M525"}},
+					"clientModelConfigs": []any{
+						map[string]any{
+							"label":        "Gemini 4 Hydrogen (High)",
+							"modelId":      "gemini-4-hydrogen-high",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M525"},
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, r *http.Request) {
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"conv-cron-crashed": map[string]any{
+					"status":           "CASCADE_RUN_STATUS_IDLE",
+					"stepCount":        4085,
+					"lastModifiedTime": nowStr,
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"steps": []any{
+				map[string]any{
+					"type":   "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": map[string]any{
+						"createdAt": time.Now().UTC().Format(time.RFC3339Nano),
+					},
+					"errorMessage": map[string]any{
+						"error": map[string]any{
+							"userErrorMessage":  "Agent execution terminated due to error.",
+							"modelErrorMessage": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M427: model not found",
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeID     string `json:"cascadeId"`
+			CascadeConfig struct {
+				PlannerConfig struct {
+					PlanModel string `json:"planModel"`
+				} `json:"plannerConfig"`
+			} `json:"cascadeConfig"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		sentModels[body.CascadeID] = body.CascadeConfig.PlannerConfig.PlanModel
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":999,"httpPort":%s,"csrfToken":"csrf-999"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:          daemonDir,
+		BrainDir:           brainDir,
+		IsProcessAlive:     func(pid uint32) bool { return pid == 999 },
+		HistoryDirs:        []string{historyDir},
+		VerifyTimeout:      2 * time.Second,
+		PollInterval:       15 * time.Millisecond,
+		SettleDelay:        15 * time.Millisecond,
+		WakeupVerifyWindow: 60 * time.Millisecond,
+	})
+
+	// Pre-switch snapshot had 0 threads (conv-cron-crashed was sleeping on a cron when switch ran!)
+	coord.HandleSwitchTransitionWithThreads(context.Background(), "bef2@example.com", nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got := sentModels["conv-cron-crashed"]; got != "MODEL_PLACEHOLDER_M525" {
+		t.Fatalf("expected post-switch unknown model error to auto-recover with MODEL_PLACEHOLDER_M525, got %q (%+v)", got, sentModels)
 	}
 }
 

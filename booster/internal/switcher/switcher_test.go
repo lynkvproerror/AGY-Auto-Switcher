@@ -958,3 +958,68 @@ func TestAdaptiveMultiAgentSwitch_HeadroomAndSubagentCompletionPriority(t *testi
 		t.Fatalf("expected switcher to wait until ActiveSubagentCount==0 before recycling LS, got subagents=%d", subagentsAtRecycle)
 	}
 }
+
+func TestEngine_HotSwapInRAMSkipsRecycleAndPromptInjection(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{tmp})
+	for _, em := range []string{"cur@example.com", "next@example.com"} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29.ok-" + em,
+			RefreshToken: "1//ok-" + em,
+			Expiry:       time.Now().Add(50 * time.Minute),
+			Tier:         "PRO",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recycleCalls := 0
+	promptSnapCalls := 0
+	normalResumeCalls := 0
+	hotSwapMonitorCalls := 0
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:           switcher.NewQuotaStore(tmp, ""),
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			return target, true, nil
+		},
+		RecycleLSWithReassert: func(_ context.Context, target string, _ func() error) (string, error) {
+			recycleCalls++
+			return target, nil
+		},
+		CapturePreSwitch: func(context.Context) int {
+			promptSnapCalls++
+			return 2
+		},
+		OnSwitched: func(string) {
+			normalResumeCalls++
+		},
+		OnHotSwitched: func(string) {
+			hotSwapMonitorCalls++
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "cur@example.com"}
+		},
+	})
+
+	res, err := eng.SwitchManual(context.Background(), "next@example.com")
+	if err != nil {
+		t.Fatalf("SwitchManual via HotSwap failed: %v", err)
+	}
+	if !res.HotSwapped || res.ToEmail != "next@example.com" {
+		t.Fatalf("expected HotSwapped=true to next@example.com, got %+v", res)
+	}
+	if recycleCalls != 0 {
+		t.Fatalf("expected 0 KILL_LS recycleCalls when RAM HotSwap succeeded, got %d", recycleCalls)
+	}
+	if promptSnapCalls != 0 || normalResumeCalls != 0 {
+		t.Fatalf("expected 0 pre-switch snapshots / prompt injections on clean RAM HotSwap, got snap=%d resume=%d", promptSnapCalls, normalResumeCalls)
+	}
+	if hotSwapMonitorCalls != 1 {
+		t.Fatalf("expected 1 OnHotSwitched monitor call, got %d", hotSwapMonitorCalls)
+	}
+}

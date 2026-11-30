@@ -289,6 +289,54 @@ func pruneSnapshotDir(dir string, keep int) {
 	}
 }
 
+// HandleHotSwapTransition verifies targetEmail in the live non-restarted Language Server and only rescues
+// trajectories that actually emit an error (e.g. model cohort mismatch or 429) without injecting any prompts
+// into healthy running or sleeping conversations.
+func (c *ContinuityCoordinator) HandleHotSwapTransition(ctx context.Context, targetEmail string) {
+	if c == nil || strings.TrimSpace(targetEmail) == "" {
+		return
+	}
+	now := time.Now()
+	verifyCtx, cancelVerify := context.WithTimeout(ctx, c.cfg.VerifyTimeout)
+	hub, verifiedEmail, verifyErr := idlegate.WaitForAccountEmailAcrossHubs(
+		verifyCtx,
+		c.cfg.DaemonDir,
+		c.cfg.IsProcessAlive,
+		targetEmail,
+		c.cfg.PollInterval,
+	)
+	cancelVerify()
+	if verifyErr != nil {
+		c.recordOutcome("HOT_SWAP_VERIFY_FAILED", targetEmail, "", verifyErr.Error())
+		return
+	}
+
+	timer := time.NewTimer(c.cfg.SettleDelay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return
+	case <-timer.C:
+	}
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+	rpcCtx, cancelRPC := context.WithTimeout(ctx, 5*time.Second)
+	trajs, trajErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(rpcCtx, baseURL, hub.CSRFToken)
+	catalog, _ := idlegate.QueryModelCatalogRPC(rpcCtx, baseURL, hub.CSRFToken)
+	cancelRPC()
+	if trajErr != nil {
+		trajs = map[string]idlegate.TrajectoryInfo{}
+	}
+
+	rescued := c.rescueRecentPostSwitchErrors(ctx, baseURL, hub.CSRFToken, targetEmail, trajs, catalog, nil, now)
+	c.recordOutcome(
+		fmt.Sprintf("HOT_SWAP_OK (rescued=%d)", rescued),
+		targetEmail,
+		verifiedEmail,
+		fmt.Sprintf("Đổi nóng trên RAM sang %s hoàn tất không chèn prompt (rescued=%d)", verifiedEmail, rescued),
+	)
+}
+
 // HandleSwitchTransition verifies targetEmail in the restarted Language Server and resumes any
 // snapshotted conversations once Antigravity Hub finishes native recovery.
 func (c *ContinuityCoordinator) HandleSwitchTransition(ctx context.Context, targetEmail string) {
@@ -349,10 +397,6 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 	}
 
 	threads := mergeThreadLists(explicitThreads, loadLatestActiveThreads(c.cfg.HistoryDirs, time.Now().Add(-c.cfg.SnapshotMaxAge)))
-	if len(threads) == 0 {
-		c.recordOutcome("NO_ACTIVE_THREADS", targetEmail, verifiedEmail, "Không có phiên cần đánh thức sau khi chuyển")
-		return
-	}
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
 	rpcCtx, cancelRPC := context.WithTimeout(ctx, 5*time.Second)
@@ -363,10 +407,12 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 		trajs = map[string]idlegate.TrajectoryInfo{}
 	}
 
+	handled := make(map[string]bool, len(threads))
 	resumedCount := 0
 	skippedCount := 0
 	var mainPaneThreadID string
 	for _, th := range threads {
+		handled[th.ThreadID] = true
 		if !isResumableThreadReason(th.Reason) {
 			continue
 		}
@@ -398,6 +444,16 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 		c.recordEvent("AUTO_RESUME_SENT", targetEmail, fmt.Sprintf("Đã đánh thức & xác thực thread %s (model=%s)", th.ThreadID, th.Model))
 	}
 
+	// Scan recently active non-running root trajectories for post-switch error steps (e.g. "unknown model key ...: model not found"
+	// triggered when Antigravity's native restart recovery resumes background tasks/crons with an old cohort model ID).
+	rescuedCount := c.rescueRecentPostSwitchErrors(ctx, baseURL, hub.CSRFToken, targetEmail, trajs, catalog, handled, now)
+	resumedCount += rescuedCount
+
+	if len(threads) == 0 && rescuedCount == 0 {
+		c.recordOutcome("NO_ACTIVE_THREADS", targetEmail, verifiedEmail, "Không có phiên cần đánh thức sau khi chuyển")
+		return
+	}
+
 	// Re-assert UI focus on the primary viewed root conversation when multiple panes were resumed
 	if mainPaneThreadID != "" && resumedCount > 1 {
 		fCtx, cancelF := context.WithTimeout(ctx, 2*time.Second)
@@ -411,6 +467,76 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 		verifiedEmail,
 		fmt.Sprintf("Hoàn tất hậu kiểm chuyển sang %s: resumed=%d, already_running=%d", verifiedEmail, resumedCount, skippedCount),
 	)
+}
+
+func (c *ContinuityCoordinator) rescueRecentPostSwitchErrors(
+	ctx context.Context,
+	baseURL string,
+	csrfToken string,
+	targetEmail string,
+	trajs map[string]idlegate.TrajectoryInfo,
+	catalog idlegate.ModelCatalog,
+	alreadyHandled map[string]bool,
+	switchStartedAt time.Time,
+) int {
+	if len(trajs) == 0 {
+		return 0
+	}
+	cutoff := switchStartedAt.Add(-15 * time.Minute)
+	var ids []string
+	for id, info := range trajs {
+		if alreadyHandled[id] || idlegate.IsSubagentTrajectory(id, info) {
+			continue
+		}
+		if idlegate.IsActiveRunningCascadeStatus(info.Status) {
+			continue
+		}
+		if mod, ok := idlegate.ParseTrajectoryTimestamp(info.LastModifiedTime); ok && mod.Before(cutoff) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if len(ids) > 12 {
+		ids = ids[:12]
+	}
+
+	rescued := 0
+	newestViewID := ""
+	var newestViewTime time.Time
+	for _, id := range ids {
+		if vt, ok := idlegate.ParseTrajectoryTimestamp(trajs[id].LastUserViewTime); ok {
+			if newestViewID == "" || vt.After(newestViewTime) {
+				newestViewID = id
+				newestViewTime = vt
+			}
+		}
+	}
+	for _, id := range ids {
+		dCtx, cancelD := context.WithTimeout(ctx, 2*time.Second)
+		errReason, isErr, err := idlegate.DetectRecentTrajectoryErrorRPC(dCtx, baseURL, csrfToken, id)
+		cancelD()
+		if err != nil || !isErr {
+			continue
+		}
+		info := trajs[id]
+		th := ActiveThreadRecord{
+			ThreadID:     id,
+			IsMainPane:   newestViewID != "" && id == newestViewID,
+			ModelSlug:    idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, id),
+			Reason:       errReason,
+			PreStepCount: info.StepCount,
+			CapturedAt:   switchStartedAt,
+		}
+		th.Model = resolveThreadModelOnNewAccount(th, catalog)
+		if err := resumeAndVerifyThreadWakeup(ctx, baseURL, csrfToken, th, th.PreStepCount, c.cfg.ResumePrompt, c.cfg.WakeupVerifyWindow, c.cfg.PollInterval); err != nil {
+			c.recordEvent("AUTO_RESCUE_FAILED", targetEmail, fmt.Sprintf("Thread %s (%s) lỗi tự cứu: %v", id, errReason, err))
+			continue
+		}
+		rescued++
+		c.recordEvent("AUTO_RESCUE_SENT", targetEmail, fmt.Sprintf("Đã tự động khôi phục thread %s (%s -> model=%s)", id, errReason, th.Model))
+	}
+	return rescued
 }
 
 func resolveSnapshotModel(slug string, cat idlegate.ModelCatalog) string {
@@ -510,22 +636,9 @@ func resumeAndVerifyThreadWakeup(
 			return err
 		}
 
-		// When preSendSteps > 0, verify stepCount or lastModifiedTime actually advances on the restarted LS;
-		// if the first HTTP 200 was dropped while the Cascade executor was still initializing, retry once!
-		if preSendSteps <= 0 || attempt > 0 || verifyWindow <= 0 {
-			return nil
-		}
-		deadline := time.Now().Add(verifyWindow)
-		for time.Now().Before(deadline) {
-			if hasThreadAdvancedSinceSend(ctx, baseURL, csrfToken, th.ThreadID, preSendSteps, sendTime) {
-				return nil
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(pollInterval):
-			}
-		}
+		// Once SendUserCascadeMessage returns HTTP 200, language_server has already persisted/queued the prompt.
+		// Never resend a duplicate continuation message merely because a >180k-step SQLite trajectory hydrates slowly.
+		return nil
 	}
 	return nil
 }

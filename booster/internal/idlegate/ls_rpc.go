@@ -491,6 +491,83 @@ func AuthLogoutRPC(ctx context.Context, baseURL string, csrfToken string) error 
 	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/AuthLogout", csrfToken, struct{}{}, nil)
 }
 
+// HasAuthTokenRPC triggers AuthClient.syncWithStoredToken inside a running language_server without restarting it.
+func HasAuthTokenRPC(ctx context.Context, baseURL string, csrfToken string) (bool, error) {
+	var parsed struct {
+		HasToken bool `json:"hasToken"`
+	}
+	if err := postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/HasAuthToken", csrfToken, struct{}{}, &parsed); err != nil {
+		return false, err
+	}
+	return parsed.HasToken, nil
+}
+
+// GetAuthStatusRPC validates/refreshes auth status cache inside a running language_server.
+func GetAuthStatusRPC(ctx context.Context, baseURL string, csrfToken string) error {
+	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/GetAuthStatus", csrfToken, struct{}{}, nil)
+}
+
+// DetectRecentTrajectoryErrorRPC inspects the tail steps of cascadeID on a live language_server for post-switch
+// termination errors such as "unknown model key ...: model not found" or quota exhaustion.
+func DetectRecentTrajectoryErrorRPC(ctx context.Context, baseURL string, csrfToken string, cascadeID string) (string, bool, error) {
+	var parsed struct {
+		Steps []struct {
+			Type         string `json:"type"`
+			Status       string `json:"status"`
+			ErrorMessage *struct {
+				Error *struct {
+					UserErrorMessage  string `json:"userErrorMessage"`
+					ModelErrorMessage string `json:"modelErrorMessage"`
+					ShortError        string `json:"shortError"`
+				} `json:"error"`
+			} `json:"errorMessage"`
+		} `json:"steps"`
+	}
+	payload := struct {
+		CascadeID string `json:"cascadeId"`
+	}{CascadeID: strings.TrimSpace(cascadeID)}
+	if err := postConnectRPCWithClient(ctx, sharedLongRPCHTTPClient, baseURL, "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", csrfToken, payload, &parsed); err != nil {
+		return "", false, err
+	}
+	if len(parsed.Steps) == 0 {
+		return "", false, nil
+	}
+	start := len(parsed.Steps) - 3
+	if start < 0 {
+		start = 0
+	}
+	// Only inspect trailing error step if execution has NOT subsequently recovered with a newer non-error step.
+	last := parsed.Steps[len(parsed.Steps)-1]
+	lastIsErr := strings.Contains(strings.ToUpper(last.Type), "ERROR") ||
+		strings.Contains(strings.ToUpper(last.Status), "ERROR") ||
+		last.ErrorMessage != nil
+	if !lastIsErr {
+		return "", false, nil
+	}
+	for i := len(parsed.Steps) - 1; i >= start; i-- {
+		st := parsed.Steps[i]
+		if st.ErrorMessage != nil && st.ErrorMessage.Error != nil {
+			combined := strings.ToLower(strings.Join([]string{
+				st.ErrorMessage.Error.UserErrorMessage,
+				st.ErrorMessage.Error.ModelErrorMessage,
+				st.ErrorMessage.Error.ShortError,
+			}, " "))
+			switch {
+			case strings.Contains(combined, "unknown model key") || strings.Contains(combined, "model not found"):
+				return "model_mismatch", true, nil
+			case strings.Contains(combined, "quota") || strings.Contains(combined, "exhausted") || strings.Contains(combined, "429"):
+				return "quota_error", true, nil
+			case strings.TrimSpace(combined) != "":
+				return "api_error", true, nil
+			}
+		}
+		if strings.Contains(strings.ToUpper(st.Type), "ERROR_MESSAGE") {
+			return "api_error", true, nil
+		}
+	}
+	return "", false, nil
+}
+
 // SmartFocusConversationRPC focuses a conversation in Antigravity IDE prior to loading and resuming it.
 func SmartFocusConversationRPC(ctx context.Context, baseURL string, csrfToken string, cascadeID string) error {
 	payload := struct {
@@ -520,6 +597,7 @@ func QueryModelCatalogRPC(ctx context.Context, baseURL string, csrfToken string)
 				ClientModelConfigs []struct {
 					Label        string `json:"label"`
 					ModelID      string `json:"modelId"`
+					Disabled     bool   `json:"disabled"`
 					ModelOrAlias struct {
 						Model string `json:"model"`
 					} `json:"modelOrAlias"`
@@ -538,15 +616,37 @@ func QueryModelCatalogRPC(ctx context.Context, baseURL string, csrfToken string)
 	}
 	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
 		m := strings.TrimSpace(cfg.ModelOrAlias.Model)
-		if m == "" {
+		slug := strings.ToLower(strings.TrimSpace(cfg.ModelID))
+		if m == "" || cfg.Disabled || strings.HasSuffix(slug, "-disabled") {
 			continue
 		}
 		cat.SupportedModels[m] = true
 		if lbl := strings.TrimSpace(cfg.Label); lbl != "" {
 			cat.ModelToLabel[m] = lbl
 		}
-		if slug := strings.ToLower(strings.TrimSpace(cfg.ModelID)); slug != "" {
+		if slug != "" {
 			cat.SlugToModel[slug] = m
+		}
+	}
+	// Register tier-matched Gemini 4 codename aliases (carbon <-> hydrogen <-> neon <-> argon) without overriding exact entries.
+	geminiFamilies := []string{"gemini-4-hydrogen-", "gemini-4-carbon-", "gemini-4-neon-", "gemini-4-argon-"}
+	geminiTiers := []string{"low", "medium", "high", "xhigh", "thinking"}
+	for _, tier := range geminiTiers {
+		resolved := ""
+		for _, fam := range geminiFamilies {
+			if m := cat.SlugToModel[fam+tier]; m != "" {
+				resolved = m
+				break
+			}
+		}
+		if resolved == "" {
+			continue
+		}
+		for _, fam := range geminiFamilies {
+			alias := fam + tier
+			if cat.SlugToModel[alias] == "" {
+				cat.SlugToModel[alias] = resolved
+			}
 		}
 	}
 	return cat, nil

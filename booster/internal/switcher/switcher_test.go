@@ -133,14 +133,29 @@ func TestQuotaStore_HydratesQuotaLogAndFetchesCloudCode(t *testing.T) {
 	mux.HandleFunc("/v1internal:loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"cloudaicompanionProject": "aicode-consumers",
-			"currentTier":             map[string]any{"id": "g1-pro-tier", "name": "PRO"},
+			"currentTier":             map[string]any{"id": "free-tier", "name": "Antigravity"},
+			"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
 		})
 	})
 	mux.HandleFunc("/v1internal:retrieveUserQuotaSummary", func(w http.ResponseWriter, r *http.Request) {
+		// Exact production Google Cloud Code schema: nested groups[].buckets[] with bucketId,
+		// plus proto3 omitted remainingFraction (= 0.0 exhausted!) when resetTime is present.
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"buckets": []map[string]any{
-				{"modelId": "gemini-weekly", "remainingFraction": 0.91, "tokenType": "gemini"},
-				{"modelId": "gemini-5h", "remainingFraction": 0.97, "tokenType": "gemini"},
+			"groups": []map[string]any{
+				{
+					"displayName": "Gemini Models",
+					"buckets": []map[string]any{
+						{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.214, "resetTime": "2026-12-04T04:00:00Z"},
+						{"bucketId": "gemini-5h", "window": "5h", "resetTime": "2026-11-30T04:43:44Z", "description": "You have exhausted your 5-hour limit."},
+					},
+				},
+				{
+					"displayName": "Claude and GPT models",
+					"buckets": []map[string]any{
+						{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.50},
+						{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+					},
+				},
 			},
 		})
 	})
@@ -165,8 +180,11 @@ func TestQuotaStore_HydratesQuotaLogAndFetchesCloudCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchAccountQuota failed: %v", err)
 	}
-	if fetched.WeeklyFraction != 0.91 || fetched.FiveHourFraction != 0.97 || fetched.Tier != "PRO" {
-		t.Fatalf("unexpected fetched quota: %+v", fetched)
+	if fetched.WeeklyFraction != 0.214 || fetched.FiveHourFraction != 0.0 || fetched.Tier != "PRO" {
+		t.Fatalf("expected Weekly=0.214, FiveHour=0.0 (proto3 zero), Tier=PRO, got %+v", fetched)
+	}
+	if fetched.ClaudeWeeklyFraction != 0.50 || fetched.ClaudeFiveHourFraction != 1.0 {
+		t.Fatalf("expected ClaudeWeekly=0.50, ClaudeFiveHour=1.0, got %+v", fetched)
 	}
 }
 

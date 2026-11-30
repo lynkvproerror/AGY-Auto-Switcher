@@ -56,9 +56,6 @@ func (qs *QuotaStore) Set(q AccountQuota) {
 		return
 	}
 	q.Email = email
-	if q.MinModelFraction <= 0 {
-		q.MinModelFraction = math.Min(q.WeeklyFraction, q.FiveHourFraction)
-	}
 	qs.mu.Lock()
 	qs.byEmail[email] = q
 	qs.mu.Unlock()
@@ -83,7 +80,8 @@ func (qs *QuotaStore) Snapshot() map[string]AccountQuota {
 	return out
 }
 
-// UpdateFromLiveSummary updates the active account's minimum fraction from localhost Connect-RPC GetUserStatus.
+// UpdateFromLiveSummary updates the active account's live MinModelFraction from localhost Connect-RPC GetUserStatus
+// without overwriting canonical Weekly/5h bucket fractions fetched from Cloud Code.
 func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummary) {
 	if sum == nil || strings.TrimSpace(sum.Email) == "" {
 		return
@@ -93,21 +91,19 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 	cur, exists := qs.byEmail[email]
 	if !exists {
 		cur = AccountQuota{
-			Email:            email,
-			Tier:             "PRO",
-			WeeklyFraction:   sum.MinModelFraction,
-			FiveHourFraction: sum.MinModelFraction,
+			Email:                  email,
+			Tier:                   "PRO",
+			WeeklyFraction:         sum.MinModelFraction,
+			FiveHourFraction:       sum.MinModelFraction,
+			ClaudeWeeklyFraction:   1.0,
+			ClaudeFiveHourFraction: 1.0,
+			MinModelFraction:       sum.MinModelFraction,
+			Status:                 classifyQuotaStatus(sum.MinModelFraction),
+			LastUpdated:            time.Now().UTC(),
 		}
+	} else {
+		cur.MinModelFraction = sum.MinModelFraction
 	}
-	cur.MinModelFraction = sum.MinModelFraction
-	if sum.MinModelFraction < cur.FiveHourFraction || cur.FiveHourFraction <= 0 {
-		cur.FiveHourFraction = sum.MinModelFraction
-	}
-	if cur.WeeklyFraction <= 0 {
-		cur.WeeklyFraction = sum.MinModelFraction
-	}
-	cur.Status = classifyQuotaStatus(math.Min(cur.WeeklyFraction, cur.FiveHourFraction))
-	cur.LastUpdated = time.Now().UTC()
 	qs.byEmail[email] = cur
 	qs.mu.Unlock()
 }
@@ -150,22 +146,24 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 		return 0
 	}
 
+	type diskBucket struct {
+		WeeklyFraction   float64 `json:"weekly_fraction"`
+		FiveHourFraction float64 `json:"five_hour_fraction"`
+		WeeklyReset      string  `json:"weekly_reset"`
+		FiveHourReset    string  `json:"five_hour_reset"`
+	}
 	var doc struct {
 		Matrix map[string]struct {
-			Email  string `json:"email"`
-			Tier   string `json:"tier"`
-			Gemini struct {
-				WeeklyFraction   float64 `json:"weekly_fraction"`
-				FiveHourFraction float64 `json:"five_hour_fraction"`
-				WeeklyReset      string  `json:"weekly_reset"`
-				FiveHourReset    string  `json:"five_hour_reset"`
-			} `json:"gemini"`
-			ProjectID    string    `json:"project_id"`
-			Status       string    `json:"status"`
-			IsForbidden  bool      `json:"is_forbidden"`
-			TosBlocked   bool      `json:"tos_blocked"`
-			ErrorMessage string    `json:"error_message"`
-			LastUpdated  time.Time `json:"last_updated"`
+			Email        string     `json:"email"`
+			Tier         string     `json:"tier"`
+			Gemini       diskBucket `json:"gemini"`
+			Claude       diskBucket `json:"claude"`
+			ProjectID    string     `json:"project_id"`
+			Status       string     `json:"status"`
+			IsForbidden  bool       `json:"is_forbidden"`
+			TosBlocked   bool       `json:"tos_blocked"`
+			ErrorMessage string     `json:"error_message"`
+			LastUpdated  time.Time  `json:"last_updated"`
 		} `json:"matrix"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
@@ -184,20 +182,28 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 		}
 		wk := clampFraction(item.Gemini.WeeklyFraction)
 		fh := clampFraction(item.Gemini.FiveHourFraction)
+		cwk := clampFraction(item.Claude.WeeklyFraction)
+		cfh := clampFraction(item.Claude.FiveHourFraction)
+		if item.Claude.WeeklyFraction == 0 && item.Claude.FiveHourFraction == 0 {
+			cwk = 1.0
+			cfh = 1.0
+		}
 		qs.byEmail[email] = AccountQuota{
-			Email:            email,
-			Tier:             strings.ToUpper(strings.TrimSpace(item.Tier)),
-			WeeklyFraction:   wk,
-			FiveHourFraction: fh,
-			MinModelFraction: math.Min(wk, fh),
-			Status:           item.Status,
-			ProjectID:        item.ProjectID,
-			WeeklyReset:      item.Gemini.WeeklyReset,
-			FiveHourReset:    item.Gemini.FiveHourReset,
-			IsForbidden:      item.IsForbidden,
-			TosBlocked:       item.TosBlocked,
-			ErrorMessage:     item.ErrorMessage,
-			LastUpdated:      item.LastUpdated,
+			Email:                  email,
+			Tier:                   strings.ToUpper(strings.TrimSpace(item.Tier)),
+			WeeklyFraction:         wk,
+			FiveHourFraction:       fh,
+			ClaudeWeeklyFraction:   cwk,
+			ClaudeFiveHourFraction: cfh,
+			MinModelFraction:       math.Min(wk, fh),
+			Status:                 item.Status,
+			ProjectID:              item.ProjectID,
+			WeeklyReset:            item.Gemini.WeeklyReset,
+			FiveHourReset:          item.Gemini.FiveHourReset,
+			IsForbidden:            item.IsForbidden,
+			TosBlocked:             item.TosBlocked,
+			ErrorMessage:           item.ErrorMessage,
+			LastUpdated:            item.LastUpdated,
 		}
 		loaded++
 	}
@@ -233,6 +239,7 @@ func (qs *QuotaStore) SaveToDisk() error {
 		Email        string    `json:"email"`
 		Tier         string    `json:"tier,omitempty"`
 		Gemini       logBucket `json:"gemini"`
+		Claude       logBucket `json:"claude"`
 		ProjectID    string    `json:"project_id,omitempty"`
 		Status       string    `json:"status"`
 		IsForbidden  bool      `json:"is_forbidden,omitempty"`
@@ -253,6 +260,12 @@ func (qs *QuotaStore) SaveToDisk() error {
 				FiveHourReset:     q.FiveHourReset,
 				WeeklyReset:       q.WeeklyReset,
 			},
+			Claude: logBucket{
+				ModelID:           "3p-weekly",
+				RemainingFraction: q.ClaudeWeeklyFraction,
+				FiveHourFraction:  q.ClaudeFiveHourFraction,
+				WeeklyFraction:    q.ClaudeWeeklyFraction,
+			},
 			ProjectID:    q.ProjectID,
 			Status:       q.Status,
 			IsForbidden:  q.IsForbidden,
@@ -270,7 +283,8 @@ func (qs *QuotaStore) SaveToDisk() error {
 	return writeJSONAtomicFile(filepath.Join(qs.logDir, fname), doc)
 }
 
-// FetchAccountQuota queries Cloud Code loadCodeAssist + retrieveUserQuotaSummary for a single account.
+// FetchAccountQuota queries Cloud Code loadCodeAssist + retrieveUserQuotaSummary for a single account,
+// decoding nested groups[].buckets[].bucketId as well as proto3 omitted zero fractions.
 func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCredential, refresher TokenRefresher) (AccountQuota, error) {
 	email := strings.ToLower(strings.TrimSpace(cred.Email))
 	accessToken := strings.TrimSpace(cred.AccessToken)
@@ -288,7 +302,7 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	projectID := strings.TrimSpace(cred.ProjectID)
 	tier := strings.ToUpper(strings.TrimSpace(cred.Tier))
 
-	// 1. Resolve Cloud Code project & subscription tier via loadCodeAssist
+	// 1. Resolve Cloud Code project & paid subscription tier via loadCodeAssist
 	var caResp struct {
 		CloudProject any `json:"cloudaicompanionProject"`
 		CurrentTier  *struct {
@@ -327,9 +341,9 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 				projectID = strings.TrimSpace(id)
 			}
 		}
-		if caResp.PaidTier != nil && caResp.PaidTier.Name != "" {
+		if caResp.PaidTier != nil && (caResp.PaidTier.Name != "" || caResp.PaidTier.ID != "") {
 			tier = normalizeTierName(caResp.PaidTier.Name, caResp.PaidTier.ID)
-		} else if caResp.CurrentTier != nil && caResp.CurrentTier.Name != "" {
+		} else if caResp.CurrentTier != nil && (caResp.CurrentTier.Name != "" || caResp.CurrentTier.ID != "") {
 			tier = normalizeTierName(caResp.CurrentTier.Name, caResp.CurrentTier.ID)
 		}
 	}
@@ -340,7 +354,7 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 		tier = "PRO"
 	}
 
-	// 2. Fetch quota buckets via retrieveUserQuotaSummary
+	// 2. Fetch canonical quota groups & buckets via retrieveUserQuotaSummary
 	qReq := map[string]any{"project": projectID}
 	statusCode, body, err := qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", accessToken, qReq)
 	if err != nil {
@@ -364,10 +378,15 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	}
 
 	type rawBucket struct {
+		BucketID               string   `json:"bucketId"`
+		BucketIDSnake          string   `json:"bucket_id"`
 		ModelID                string   `json:"modelId"`
 		ModelIDSnake           string   `json:"model_id"`
 		BucketName             string   `json:"bucketName"`
 		BucketNameSnake        string   `json:"bucket_name"`
+		Window                 string   `json:"window"`
+		Description            string   `json:"description"`
+		IsExhausted            bool     `json:"isExhausted"`
 		TokenType              string   `json:"tokenType"`
 		TokenTypeSnake         string   `json:"token_type"`
 		RemainingFraction      *float64 `json:"remainingFraction"`
@@ -376,6 +395,10 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 		ResetTimeSnake         string   `json:"reset_time"`
 	}
 	var qResp struct {
+		Groups []struct {
+			DisplayName string      `json:"displayName"`
+			Buckets     []rawBucket `json:"buckets"`
+		} `json:"groups"`
 		Buckets      []rawBucket `json:"buckets"`
 		QuotaBuckets []rawBucket `json:"quota_buckets"`
 		QuotaCamel   []rawBucket `json:"quotaBuckets"`
@@ -383,33 +406,53 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 	if err := json.Unmarshal(body, &qResp); err != nil {
 		return AccountQuota{}, fmt.Errorf("parse retrieveUserQuotaSummary: %w", err)
 	}
-	allBuckets := append(append(qResp.Buckets, qResp.QuotaBuckets...), qResp.QuotaCamel...)
+
+	var allBuckets []rawBucket
+	for _, g := range qResp.Groups {
+		allBuckets = append(allBuckets, g.Buckets...)
+	}
+	allBuckets = append(append(append(allBuckets, qResp.Buckets...), qResp.QuotaBuckets...), qResp.QuotaCamel...)
 
 	wk := 1.0
 	fh := 1.0
+	cwk := 1.0
+	cfh := 1.0
 	var wkReset, fhReset string
 	hasWk, hasFh := false, false
 
 	for _, b := range allBuckets {
-		id := strings.ToLower(firstNonEmpty(b.ModelID, b.ModelIDSnake, b.BucketName, b.BucketNameSnake))
-		frac := 1.0
-		if b.RemainingFraction != nil {
-			frac = clampFraction(*b.RemainingFraction)
-		} else if b.RemainingFractionSnake != nil {
-			frac = clampFraction(*b.RemainingFractionSnake)
-		} else {
+		id := strings.ToLower(firstNonEmpty(b.BucketID, b.BucketIDSnake, b.ModelID, b.ModelIDSnake, b.BucketName, b.BucketNameSnake))
+		if id == "" {
 			continue
 		}
 		rst := firstNonEmpty(b.ResetTime, b.ResetTimeSnake)
+
+		var frac float64
 		switch {
-		case strings.Contains(id, "gemini-weekly") || (strings.Contains(id, "weekly") && !strings.Contains(id, "3p")):
+		case b.RemainingFraction != nil:
+			frac = clampFraction(*b.RemainingFraction)
+		case b.RemainingFractionSnake != nil:
+			frac = clampFraction(*b.RemainingFractionSnake)
+		case b.IsExhausted || strings.Contains(strings.ToLower(b.Description), "exhausted") || rst != "":
+			// Proto3 JSON omits remainingFraction when its float64 value is 0.0!
+			frac = 0.0
+		default:
+			continue
+		}
+
+		switch {
+		case id == "gemini-weekly" || (strings.Contains(id, "weekly") && !strings.Contains(id, "3p") && !strings.Contains(id, "claude")):
 			wk = frac
 			wkReset = rst
 			hasWk = true
-		case strings.Contains(id, "gemini-5h") || (strings.Contains(id, "5h") && !strings.Contains(id, "3p")):
+		case id == "gemini-5h" || (strings.Contains(id, "5h") && !strings.Contains(id, "3p") && !strings.Contains(id, "claude")):
 			fh = frac
 			fhReset = rst
 			hasFh = true
+		case id == "3p-weekly" || (strings.Contains(id, "weekly") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
+			cwk = frac
+		case id == "3p-5h" || (strings.Contains(id, "5h") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
+			cfh = frac
 		}
 	}
 	if !hasWk && hasFh {
@@ -418,17 +461,20 @@ func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCr
 		fh = wk
 	}
 
+	minGem := math.Min(wk, fh)
 	out := AccountQuota{
-		Email:            email,
-		Tier:             tier,
-		WeeklyFraction:   wk,
-		FiveHourFraction: fh,
-		MinModelFraction: math.Min(wk, fh),
-		Status:           classifyQuotaStatus(math.Min(wk, fh)),
-		ProjectID:        projectID,
-		WeeklyReset:      wkReset,
-		FiveHourReset:    fhReset,
-		LastUpdated:      time.Now().UTC(),
+		Email:                  email,
+		Tier:                   tier,
+		WeeklyFraction:         wk,
+		FiveHourFraction:       fh,
+		ClaudeWeeklyFraction:   cwk,
+		ClaudeFiveHourFraction: cfh,
+		MinModelFraction:       minGem,
+		Status:                 classifyQuotaStatus(minGem),
+		ProjectID:              projectID,
+		WeeklyReset:            wkReset,
+		FiveHourReset:          fhReset,
+		LastUpdated:            time.Now().UTC(),
 	}
 	qs.Set(out)
 	_ = qs.SaveToDisk()

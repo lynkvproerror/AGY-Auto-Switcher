@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"as-oauth-booster/internal/idlegate"
+	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/vault"
 )
 
@@ -380,13 +381,37 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 	if e.deps.Store == nil {
 		return 0, errors.New("chưa cấu hình kho tài khoản")
 	}
+	wrapRefresher := func(cred vault.StoredCredential) TokenRefresher {
+		if e.deps.Refresher == nil {
+			return nil
+		}
+		return func(rCtx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+			acc, err := e.deps.Refresher(rCtx, rt)
+			if err == nil && strings.TrimSpace(acc.AccessToken) != "" {
+				_ = e.deps.Store.SaveAuthenticatedAccount(vault.AccountInput{
+					Email:        cred.Email,
+					AccessToken:  acc.AccessToken,
+					RefreshToken: firstNonEmpty(acc.RefreshToken, cred.RefreshToken),
+					ExpiresIn:    acc.ExpiresIn,
+					Expiry:       acc.Expiry,
+					Tier:         cred.Tier,
+					ProjectID:    cred.ProjectID,
+				})
+				if strings.EqualFold(cred.Status, "off") {
+					_ = e.deps.Store.SetAccountStatus(cred.Email, "off")
+				}
+			}
+			return acc, err
+		}
+	}
+
 	target := strings.ToLower(strings.TrimSpace(email))
 	if target != "" {
 		cred, err := e.deps.Store.GetAccountCredential(target)
 		if err != nil {
 			return 0, err
 		}
-		_, err = e.deps.Quotas.FetchAccountQuota(ctx, cred, e.deps.Refresher)
+		_, err = e.deps.Quotas.FetchAccountQuota(ctx, cred, wrapRefresher(cred))
 		if err != nil {
 			return 0, err
 		}
@@ -407,13 +432,13 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 		if strings.EqualFold(c.Status, "off") {
 			continue
 		}
-		if _, fErr := e.deps.Quotas.FetchAccountQuota(ctx, c, e.deps.Refresher); fErr == nil {
+		if _, fErr := e.deps.Quotas.FetchAccountQuota(ctx, c, wrapRefresher(c)); fErr == nil {
 			updated++
 		}
 		if i < len(creds)-1 {
 			select {
 			case <-ctx.Done():
-			case <-time.After(450 * time.Millisecond):
+			case <-time.After(350 * time.Millisecond):
 			}
 		}
 	}
@@ -427,11 +452,10 @@ func (e *Engine) Run(ctx context.Context) {
 
 	// Staggered background quota refresh goroutine
 	go func() {
-		// Delay initial full refresh 8s after startup since HydrateFromDisk already populated cached quotas
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(8 * time.Second):
+		case <-time.After(500 * time.Millisecond):
 		}
 		for {
 			_, _ = e.RefreshQuotas(ctx, "")

@@ -207,8 +207,8 @@
               <th>#</th>
               <th>Tài khoản</th>
               <th>Gói</th>
-              <th>Quota Tuần</th>
-              <th>Quota 5h</th>
+              <th>Gemini (Tuần / 5h)</th>
+              <th>Claude·GPT (Tuần / 5h)</th>
               <th>Trạng thái</th>
               <th style="text-align:right;">Thao tác</th>
             </tr>
@@ -273,10 +273,16 @@
       return '#ef4444';
     }
 
-    function renderQuotaBar(frac) {
-      const pct = Math.max(0, Math.min(100, Math.round((frac || 0) * 100)));
-      const col = barColor(pct);
-      return '<div class="qbar-wrap"><div class="qbar-top"><span style="color:' + col + ';">' + pct + '%</span></div><div class="qbar-bg"><div class="qbar-fill" style="width:' + pct + '%;background:' + col + ';"></div></div></div>';
+    function renderDualQuotaBar(wkFrac, fhFrac) {
+      const wkPct = Math.max(0, Math.min(100, Math.round((wkFrac ?? 0) * 100)));
+      const fhPct = Math.max(0, Math.min(100, Math.round((fhFrac ?? 0) * 100)));
+      const wkCol = barColor(wkPct);
+      const fhCol = barColor(fhPct);
+      return '<div class="qbar-wrap" style="width:146px;">' +
+        '<div class="qbar-top"><span>Tuần: <b style="color:' + wkCol + ';">' + wkPct + '%</b></span><span>5h: <b style="color:' + fhCol + ';">' + fhPct + '%</b></span></div>' +
+        '<div class="qbar-bg" style="margin-bottom:3px;"><div class="qbar-fill" style="width:' + wkPct + '%;background:' + wkCol + ';"></div></div>' +
+        '<div class="qbar-bg"><div class="qbar-fill" style="width:' + fhPct + '%;background:' + fhCol + ';"></div></div>' +
+      '</div>';
     }
 
     async function refreshStatus() {
@@ -355,8 +361,8 @@
               '<td style="color:#64748b;font-weight:700;">' + (idx + 1) + '</td>' +
               '<td style="font-weight:600;">' + safeEmail + '</td>' +
               '<td><b>' + (a.tier || 'PRO') + '</b></td>' +
-              '<td>' + renderQuotaBar(a.weekly_fraction) + '</td>' +
-              '<td>' + renderQuotaBar(a.five_hour_fraction) + '</td>' +
+              '<td>' + renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction) + '</td>' +
+              '<td>' + renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1) + '</td>' +
               '<td>' + stBadgeHtml + '</td>' +
               '<td style="text-align:right;white-space:nowrap;">' +
                 '<div style="display:inline-flex;gap:5px;align-items:center;">' +

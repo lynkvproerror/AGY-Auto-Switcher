@@ -507,7 +507,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 
 	initialProject := projectID
 	if initialProject != "" {
-		// Fast path: fire loadCodeAssist and retrieveUserQuotaSummary concurrently over warm HTTP/2!
+		// Fast path: fire loadCodeAssist (nodejs UA) and retrieveUserQuotaSummary (aidev_client cl=1003475615 UA) concurrently over warm HTTP/2!
 		tokSnap := accessToken
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -544,7 +544,6 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			wgRetry.Wait()
 		}
 	} else {
-		// Discovery path when projectID was initially unknown
 		caStatus, caBody, caErr = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", accessToken, caReq)
 		if caErr == nil && caStatus == http.StatusUnauthorized && !didRefresh {
 			newTok, rErr := tryRefresh()
@@ -664,74 +663,116 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		ResetTime              string   `json:"resetTime"`
 		ResetTimeSnake         string   `json:"reset_time"`
 	}
-	var qResp struct {
-		Groups []struct {
-			DisplayName string      `json:"displayName"`
-			Buckets     []rawBucket `json:"buckets"`
-		} `json:"groups"`
-		Buckets      []rawBucket `json:"buckets"`
-		QuotaBuckets []rawBucket `json:"quota_buckets"`
-		QuotaCamel   []rawBucket `json:"quotaBuckets"`
-	}
-	if err := json.Unmarshal(body, &qResp); err != nil {
-		return AccountQuota{}, fmt.Errorf("parse retrieveUserQuotaSummary: %w", err)
+	parseBuckets := func(rawBody []byte, nowUTC time.Time) (
+		wk, fh, cwk, cfh float64,
+		wkReset, fhReset, cwkReset, cfhReset string,
+		hasWk, hasFh, hasCwk, hasCfh bool,
+		pErr error,
+	) {
+		var qResp struct {
+			Groups []struct {
+				DisplayName string      `json:"displayName"`
+				Buckets     []rawBucket `json:"buckets"`
+			} `json:"groups"`
+			Buckets      []rawBucket `json:"buckets"`
+			QuotaBuckets []rawBucket `json:"quota_buckets"`
+			QuotaCamel   []rawBucket `json:"quotaBuckets"`
+		}
+		if uErr := json.Unmarshal(rawBody, &qResp); uErr != nil {
+			return 0, 0, 0, 0, "", "", "", "", false, false, false, false, fmt.Errorf("parse retrieveUserQuotaSummary: %w", uErr)
+		}
+
+		var allBuckets []rawBucket
+		for _, g := range qResp.Groups {
+			allBuckets = append(allBuckets, g.Buckets...)
+		}
+		allBuckets = append(append(append(allBuckets, qResp.Buckets...), qResp.QuotaBuckets...), qResp.QuotaCamel...)
+
+		wk, fh, cwk, cfh = 1.0, 1.0, 1.0, 1.0
+		for _, b := range allBuckets {
+			id := strings.ToLower(firstNonEmpty(b.BucketID, b.BucketIDSnake, b.ModelID, b.ModelIDSnake, b.BucketName, b.BucketNameSnake))
+			if id == "" {
+				continue
+			}
+			rst := firstNonEmpty(b.ResetTime, b.ResetTimeSnake)
+			hasUsedSignal := b.IsExhausted || strings.TrimSpace(b.Description) != ""
+
+			var frac float64
+			switch {
+			case b.RemainingFraction != nil:
+				frac = clampFraction(*b.RemainingFraction)
+			case b.RemainingFractionSnake != nil:
+				frac = clampFraction(*b.RemainingFractionSnake)
+			case b.IsExhausted || strings.Contains(strings.ToLower(b.Description), "exhausted") || rst != "":
+				// Proto3 JSON omits remainingFraction when its float64 value is 0.0!
+				frac = 0.0
+			default:
+				continue
+			}
+
+			switch {
+			case id == "gemini-weekly" || (strings.Contains(id, "weekly") && !strings.Contains(id, "3p") && !strings.Contains(id, "claude")):
+				wk = frac
+				wkReset = NormalizeActiveResetTime(rst, frac, "weekly", nowUTC, hasUsedSignal)
+				hasWk = true
+			case id == "gemini-5h" || (strings.Contains(id, "5h") && !strings.Contains(id, "3p") && !strings.Contains(id, "claude")):
+				fh = frac
+				fhReset = NormalizeActiveResetTime(rst, frac, "5h", nowUTC, hasUsedSignal)
+				hasFh = true
+			case id == "3p-weekly" || (strings.Contains(id, "weekly") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
+				cwk = frac
+				cwkReset = NormalizeActiveResetTime(rst, frac, "weekly", nowUTC, hasUsedSignal)
+				hasCwk = true
+			case id == "3p-5h" || (strings.Contains(id, "5h") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
+				cfh = frac
+				cfhReset = NormalizeActiveResetTime(rst, frac, "5h", nowUTC, hasUsedSignal)
+				hasCfh = true
+			}
+		}
+		return wk, fh, cwk, cfh, wkReset, fhReset, cwkReset, cfhReset, hasWk, hasFh, hasCwk, hasCfh, nil
 	}
 
-	var allBuckets []rawBucket
-	for _, g := range qResp.Groups {
-		allBuckets = append(allBuckets, g.Buckets...)
-	}
-	allBuckets = append(append(append(allBuckets, qResp.Buckets...), qResp.QuotaBuckets...), qResp.QuotaCamel...)
-
-	wk := 1.0
-	fh := 1.0
-	cwk := 1.0
-	cfh := 1.0
-	var wkReset, fhReset, cwkReset, cfhReset string
-	hasWk, hasFh, hasCwk, hasCfh := false, false, false, false
 	fetchedNow := time.Now().UTC()
+	wk, fh, cwk, cfh, wkReset, fhReset, cwkReset, cfhReset, hasWk, hasFh, hasCwk, hasCfh, pErr := parseBuckets(body, fetchedNow)
+	if pErr != nil {
+		return AccountQuota{}, pErr
+	}
 
-	for _, b := range allBuckets {
-		id := strings.ToLower(firstNonEmpty(b.BucketID, b.BucketIDSnake, b.ModelID, b.ModelIDSnake, b.BucketName, b.BucketNameSnake))
-		if id == "" {
-			continue
+	// Under concurrent burst load, Google's retrieveUserQuotaSummary occasionally returns HTTP 200 with ONLY
+	// the "Claude and GPT models" group, omitting "Gemini Models" (!hasWk && !hasFh). Retry up to 2 times so
+	// partially-degraded responses never masquerade as 100% Gemini quota!
+	for attempt := 0; attempt < 3 && !hasWk && !hasFh; attempt++ {
+		backoff := time.Duration(150*(attempt+1)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return AccountQuota{}, ctx.Err()
+		case <-time.After(backoff):
 		}
-		rst := firstNonEmpty(b.ResetTime, b.ResetTimeSnake)
-		hasUsedSignal := b.IsExhausted || strings.TrimSpace(b.Description) != ""
-
-		var frac float64
-		switch {
-		case b.RemainingFraction != nil:
-			frac = clampFraction(*b.RemainingFraction)
-		case b.RemainingFractionSnake != nil:
-			frac = clampFraction(*b.RemainingFractionSnake)
-		case b.IsExhausted || strings.Contains(strings.ToLower(b.Description), "exhausted") || rst != "":
-			// Proto3 JSON omits remainingFraction when its float64 value is 0.0!
-			frac = 0.0
-		default:
-			continue
-		}
-
-		switch {
-		case id == "gemini-weekly" || (strings.Contains(id, "weekly") && !strings.Contains(id, "3p") && !strings.Contains(id, "claude")):
-			wk = frac
-			wkReset = NormalizeActiveResetTime(rst, frac, "weekly", fetchedNow, hasUsedSignal)
-			hasWk = true
-		case id == "gemini-5h" || (strings.Contains(id, "5h") && !strings.Contains(id, "3p") && !strings.Contains(id, "claude")):
-			fh = frac
-			fhReset = NormalizeActiveResetTime(rst, frac, "5h", fetchedNow, hasUsedSignal)
-			hasFh = true
-		case id == "3p-weekly" || (strings.Contains(id, "weekly") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
-			cwk = frac
-			cwkReset = NormalizeActiveResetTime(rst, frac, "weekly", fetchedNow, hasUsedSignal)
-			hasCwk = true
-		case id == "3p-5h" || (strings.Contains(id, "5h") && (strings.Contains(id, "3p") || strings.Contains(id, "claude"))):
-			cfh = frac
-			cfhReset = NormalizeActiveResetTime(rst, frac, "5h", fetchedNow, hasUsedSignal)
-			hasCfh = true
+		_, _, _ = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", accessToken, caReq)
+		rCode, rBody, rErr := qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", accessToken, map[string]any{"project": projectID})
+		if rErr == nil && rCode == http.StatusOK {
+			fetchedNow = time.Now().UTC()
+			if rWk, rFh, rCwk, rCfh, rWkRst, rFhRst, rCwkRst, rCfhRst, rHasWk, rHasFh, rHasCwk, rHasCfh, err2 := parseBuckets(rBody, fetchedNow); err2 == nil && (rHasWk || rHasFh) {
+				wk, fh, wkReset, fhReset, hasWk, hasFh = rWk, rFh, rWkRst, rFhRst, rHasWk, rHasFh
+				if rHasCwk || rHasCfh {
+					cwk, cfh, cwkReset, cfhReset, hasCwk, hasCfh = rCwk, rCfh, rCwkRst, rCfhRst, rHasCwk, rHasCfh
+				}
+				break
+			}
 		}
 	}
-	if !hasWk && hasFh {
+
+	if !hasWk && !hasFh {
+		// Fail-safe: preserve previously known real Gemini quota instead of overwriting with fake 100%
+		if prev, ok := qs.Get(email); ok && (prev.WeeklyReset != "" || prev.FiveHourReset != "" || prev.WeeklyFraction < 0.9999 || prev.FiveHourFraction < 0.9999) {
+			wk = prev.WeeklyFraction
+			fh = prev.FiveHourFraction
+			wkReset = prev.WeeklyReset
+			fhReset = prev.FiveHourReset
+			hasWk = true
+			hasFh = true
+		}
+	} else if !hasWk && hasFh {
 		wk = fh
 	} else if !hasFh && hasWk {
 		fh = wk
@@ -799,9 +840,8 @@ func NormalizeActiveResetTime(rst string, frac float64, window string, refTime t
 		rem := t.Sub(refTime)
 		switch strings.ToLower(strings.TrimSpace(window)) {
 		case "5h":
-			if rem >= 4*time.Hour+55*time.Minute {
-				return ""
-			}
+			// Any untouched 100% 5h bucket (with no usage description from Google) has no active countdown
+			return ""
 		case "weekly":
 			if rem >= 7*24*time.Hour-5*time.Minute {
 				return ""
@@ -839,19 +879,49 @@ func (qs *QuotaStore) postCloudCode(ctx context.Context, path string, accessToke
 	if err != nil {
 		return 0, nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, qs.baseURL+path, bytes.NewReader(raw))
-	if err != nil {
-		return 0, nil, err
+	ua := "antigravity/2.35.1 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)"
+	if strings.Contains(path, "loadCodeAssist") {
+		ua = "antigravity/2.35.1 windows/amd64 google-api-nodejs-client/10.3.0"
 	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "antigravity/2.35.1 windows/amd64 google-api-nodejs-client/10.3.0")
-	resp, err := qs.httpClient.Do(req)
-	if err != nil {
-		return 0, nil, err
+
+	var lastCode int
+	var lastBody []byte
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(250*attempt) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, qs.baseURL+path, bytes.NewReader(raw))
+		if rErr != nil {
+			return 0, nil, rErr
+		}
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", ua)
+
+		resp, doErr := qs.httpClient.Do(req)
+		if doErr != nil {
+			if attempt < 2 && ctx.Err() == nil {
+				continue
+			}
+			return 0, nil, doErr
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return resp.StatusCode, nil, readErr
+		}
+		lastCode, lastBody = resp.StatusCode, body
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusBadGateway ||
+			resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+			continue
+		}
+		return resp.StatusCode, body, nil
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, body, err
+	return lastCode, lastBody, nil
 }

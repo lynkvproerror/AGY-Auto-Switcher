@@ -21,4 +21,4 @@
 - **AC-4:** Given the Control Center UI when the operator clicks `"🔄 Cập nhật toàn bộ"`, When `switcher.state === "REFRESHING_QUOTA"`, Then the UI polls `/api/status` at fast `450ms` intervals, renders live `"⏳ Đang cập nhật (X/N)..."` progress on the button, and restores `"🔄 Cập nhật toàn bộ"` with a completion toast as soon as the batch finishes.
 
 ## Clarifications & Open Questions
-- Resolved: Operator approved immediate implementation (`"Triển khai"`) of all 4 acceleration layers.
+- **Resolved:** Operator approved immediate implementation (`"Triển khai"`) of all 4 acceleration layers; verified exact `aidev_client; os_type=windows; arch=amd64; cl=1003475615` `User-Agent` header on `retrieveUserQuotaSummary` so all Gemini 4 Mendel cohorts return 100% complete quota buckets.

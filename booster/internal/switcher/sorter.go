@@ -194,9 +194,11 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 		ultFloor = math.Min(baseThr, 0.06)
 	}
 
+	rawBurnPerDay := (wk * 100.0) / (hrsWk / 24.0)
+	roundedBurn := math.Round(rawBurnPerDay*10) / 10
+
 	usableWk := math.Max(0, wk-ultFloor)
-	burnPerDay := (usableWk * 100.0) / (hrsWk / 24.0)
-	roundedBurn := math.Round(burnPerDay*10) / 10
+	usableBurnPerDay := (usableWk * 100.0) / (hrsWk / 24.0)
 
 	bottleneck := math.Min(wk, fh)
 	isLastMileWk := cfg.LastMileDrain && hasOpenWk && hrsWk > 0 && hrsWk <= 6.0 && bottleneck >= 0.12
@@ -217,7 +219,7 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 	}
 
 	entryFloor := math.Min(0.50, math.Max(baseThr+0.12, 0.32))
-	score := burnPerDay * (0.85 + 0.15*fh)
+	score := usableBurnPerDay * (0.85 + 0.15*fh)
 	if !hasOpenWk && wk >= 0.999 {
 		// Gently conserve pristine 100% accounts whose 7-day timer hasn't started yet
 		score *= 0.92

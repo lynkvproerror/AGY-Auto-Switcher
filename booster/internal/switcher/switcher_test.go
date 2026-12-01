@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1220,6 +1221,10 @@ func TestRefreshQuotas_ParallelPoolAndSingleflight(t *testing.T) {
 				},
 			})
 		case "/v1internal:retrieveUserQuotaSummary":
+			if !strings.Contains(r.Header.Get("User-Agent"), "aidev_client") || !strings.Contains(r.Header.Get("User-Agent"), "cl=1003475615") {
+				http.Error(w, "missing aidev_client cl=1003475615 User-Agent", http.StatusBadRequest)
+				return
+			}
 			mu.Lock()
 			quotaCalls++
 			mu.Unlock()
@@ -1374,6 +1379,10 @@ func TestRefreshExpiredResetBuckets_AutoRollover(t *testing.T) {
 				"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
 			})
 		case "/v1internal:retrieveUserQuotaSummary":
+			if !strings.Contains(r.Header.Get("User-Agent"), "aidev_client") || !strings.Contains(r.Header.Get("User-Agent"), "cl=1003475615") {
+				http.Error(w, "missing aidev_client cl=1003475615 User-Agent", http.StatusBadRequest)
+				return
+			}
 			mu.Lock()
 			quotaFetches++
 			mu.Unlock()
@@ -1694,6 +1703,102 @@ func TestLastMileDrain_SubagentHeadroomAndProactiveRescue(t *testing.T) {
 	dyingQ, _ := qs.Get("dying-4h@example.com")
 	if _, ok2 := eng.FindProactiveLastMileRescueCandidate("dying-4h@example.com", switcher.PoolModeGemini, dyingQ, now); ok2 {
 		t.Fatalf("expected FindProactiveLastMileRescueCandidate to return false when active account is already in Last-Mile")
+	}
+}
+
+func TestFetchAccountQuota_RetriesWhenGeminiGroupOmittedAndDisplaysTrueBurnRate(t *testing.T) {
+	var mu sync.Mutex
+	summaryAttempts := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1internal:loadCodeAssist":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
+			})
+		case "/v1internal:retrieveUserQuotaSummary":
+			if !strings.Contains(r.Header.Get("User-Agent"), "aidev_client") || !strings.Contains(r.Header.Get("User-Agent"), "cl=1003475615") {
+				http.Error(w, "missing aidev_client cl=1003475615 User-Agent", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			summaryAttempts++
+			attempt := summaryAttempts
+			mu.Unlock()
+			// Simulate Google intermittently omitting the "Gemini Models" group on attempt #1 under burst load!
+			if attempt == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"groups": []any{
+						map[string]any{
+							"displayName": "Claude and GPT models",
+							"buckets": []any{
+								map[string]any{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+								map[string]any{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []any{
+					map[string]any{
+						"displayName": "Gemini Models",
+						"buckets": []any{
+							map[string]any{
+								"bucketId":          "gemini-weekly",
+								"window":            "weekly",
+								"remainingFraction": 0.66,
+								"resetTime":         time.Now().UTC().Add(72 * time.Hour).Format(time.RFC3339),
+								"description":       "You have used some of your weekly limit.",
+							},
+							map[string]any{
+								"bucketId":          "gemini-5h",
+								"window":            "5h",
+								"remainingFraction": 1.0,
+								// Simulate 5h reset boundary rolled over 20m ago (4h40m remaining, no description)
+								"resetTime": time.Now().UTC().Add(4*time.Hour + 40*time.Minute).Format(time.RFC3339),
+							},
+						},
+					},
+					map[string]any{
+						"displayName": "Claude and GPT models",
+						"buckets": []any{
+							map[string]any{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+							map[string]any{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	qs := switcher.NewQuotaStore(t.TempDir(), srv.URL)
+	got, err := qs.FetchAccountQuota(context.Background(), vault.StoredCredential{
+		Email:       "partial@example.com",
+		AccessToken: "ya29.valid",
+		Expiry:      time.Now().Add(time.Hour),
+		Tier:        "PRO",
+		ProjectID:   "aicode-consumers",
+	}, nil)
+	if err != nil {
+		t.Fatalf("FetchAccountQuota failed: %v", err)
+	}
+	if math.Abs(got.WeeklyFraction-0.66) > 1e-4 {
+		t.Fatalf("expected retry to recover real Gemini WeeklyFraction=0.66 instead of fake 1.0, got %.4f (attempts=%d)", got.WeeklyFraction, summaryAttempts)
+	}
+	if got.FiveHourReset != "" {
+		t.Fatalf("expected untouched 100%% 5h bucket (no usage description, 4h40m boundary) to clear FiveHourReset, got %q", got.FiveHourReset)
+	}
+
+	// Also verify displayed BurnRatePctPerDay equals true 66% / 3.0d = 22.0%/day (not 20.0% after subtracting 6% floor!)
+	views := switcher.BuildAccountViews([]vault.StoredCredential{{Email: "partial@example.com", Tier: "PRO", Status: "on"}}, qs.Snapshot(), nil, "", switcher.DefaultConfig())
+	if len(views) != 1 || math.Abs(views[0].BurnRatePctPerDay-22.0) > 0.3 {
+		t.Fatalf("expected displayed BurnRatePctPerDay ~22.0%%/day (66%%/3d), got %+v", views)
 	}
 }
 

@@ -21,4 +21,4 @@
 - **AC-4:** Cho trước giao diện trung tâm điều khiển, Khi người dùng đang mở menu chọn chiến lược ưu tiên hoặc chuyển sang chế độ Cổ điển, Thì vòng lặp làm mới `2s` không làm giật giá trị menu đang mở và nhãn tốc độ đốt chuyển sang màu xám tham khảo nhẹ nhàng.
 
 ## Clarifications & Open Questions
-- Resolved: Người dùng yêu cầu giải thích rõ cơ chế lỗi thực tế của cả 6 điểm và triển khai khắc phục toàn bộ.
+- **Resolved:** Người dùng yêu cầu giải thích rõ cơ chế lỗi thực tế của cả 6 điểm và kiểm chứng thêm độ chính xác của lượng quota (ngày/tuần) hiển thị: đã bổ sung cơ chế retry tự động + bảo toàn dữ liệu khi Google trả thiếu nhóm Gemini dưới tải cao và giữ `BurnRatePctPerDay` hiển thị đúng `Quota Tuần ÷ số ngày còn lại`.

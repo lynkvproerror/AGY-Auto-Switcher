@@ -32,4 +32,4 @@
 ## 3. Chiến lược Kiểm chứng
 - TDD `RED -> GREEN` trong `switcher_test.go`.
 - `go test -count=1 ./...` pass 100%, `sdd_helper.py audit` đạt `6/6` cho `023`.
-- Triển khai live và push lên `origin/main`.
+- Triển khai live (`4` worker + `aidev_client` `cl=1003475615` UA + retry `429`/partial group) và push lên `origin/main`.

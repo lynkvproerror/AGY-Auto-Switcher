@@ -28,10 +28,12 @@ type Config struct {
 	LastMileDrain       bool    `json:"last_mile_drain"`
 	QuotaPoolMode       string  `json:"quota_pool_mode"`
 	AutoResumeStalled   bool    `json:"auto_resume_stalled"`
+	AutoPrimeTimers     bool    `json:"auto_prime_timers"`
+	PreWarm5hCount      int     `json:"pre_warm_5h_count"`
 	PollIntervalSec     int     `json:"poll_interval_sec"`
 }
 
-// DefaultConfig returns the standard Pure-Go switcher configuration (20% threshold, Smart Burn-Rate + Last-Mile Drain enabled, auto pool).
+// DefaultConfig returns the standard Pure-Go switcher configuration (20% threshold, Smart Burn-Rate + Last-Mile Drain + Auto Prime Timers enabled, auto pool).
 func DefaultConfig() Config {
 	return Config{
 		AutoSwitchEnabled:   true,
@@ -42,6 +44,8 @@ func DefaultConfig() Config {
 		LastMileDrain:       true,
 		QuotaPoolMode:       PoolModeAuto,
 		AutoResumeStalled:   true,
+		AutoPrimeTimers:     true,
+		PreWarm5hCount:      3,
 		PollIntervalSec:     180,
 	}
 }
@@ -71,6 +75,11 @@ func normalizeConfig(c Config) Config {
 		c.LowCreditsThreshold = 10000
 	}
 	c.QuotaPoolMode = normalizePoolMode(c.QuotaPoolMode)
+	if c.PreWarm5hCount < 0 {
+		c.PreWarm5hCount = 0
+	} else if c.PreWarm5hCount > 10 {
+		c.PreWarm5hCount = 10
+	}
 	if c.PollIntervalSec < 30 {
 		c.PollIntervalSec = 30
 	} else if c.PollIntervalSec > 3600 {

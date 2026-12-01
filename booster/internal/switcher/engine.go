@@ -90,6 +90,7 @@ type EngineDeps struct {
 	OnHotSwitched         func(targetEmail string)
 	AppStoragePath        string
 	DismissOnboarding     func(ctx context.Context) (int, error)
+	PrimeStepDelay        time.Duration
 }
 
 type refreshBatchFlight struct {
@@ -108,6 +109,9 @@ type Engine struct {
 	batchFlight      *refreshBatchFlight
 	resetRefreshMu   sync.Mutex
 	lastResetRefresh map[string]time.Time
+	primeMu          sync.Mutex
+	primeCooldownMu  sync.Mutex
+	lastPrimeAttempt map[string]time.Time
 
 	stateMu             sync.RWMutex
 	state               string
@@ -1030,6 +1034,13 @@ func (e *Engine) RefreshExpiredResetBuckets(ctx context.Context) int {
 			refreshed += n
 		}
 	}
+	if refreshed > 0 && e.deps.Config.Get().AutoPrimeTimers {
+		go func() {
+			pCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			_, _ = e.PrimeUntouchedTimers(pCtx, false)
+		}()
+	}
 	return refreshed
 }
 
@@ -1366,6 +1377,9 @@ func (e *Engine) Run(ctx context.Context) {
 		}
 		for {
 			_, _ = e.RefreshQuotas(ctx, "")
+			if e.deps.Config.Get().AutoPrimeTimers {
+				_, _ = e.PrimeUntouchedTimers(ctx, false)
+			}
 			interval := time.Duration(e.deps.Config.Get().PollIntervalSec) * time.Second
 			if interval < 30*time.Second {
 				interval = 180 * time.Second
@@ -1515,6 +1529,13 @@ func (e *Engine) VerifyAndHydrateImportedAccount(ctx context.Context, acc oauthf
 	if qErr == nil {
 		e.deps.Quotas.Set(q)
 		_ = e.deps.Quotas.SaveToDisk()
+		if e.deps.Config.Get().AutoPrimeTimers && isPaidEligibleForPrime(q) {
+			go func() {
+				pCtx, cancelP := context.WithTimeout(context.Background(), 90*time.Second)
+				defer cancelP()
+				_, _ = e.PrimeUntouchedTimers(pCtx, false)
+			}()
+		}
 		return true, q.Tier, nil
 	}
 	return true, acc.Tier, nil

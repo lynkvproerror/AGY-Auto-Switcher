@@ -154,6 +154,7 @@
           </div>
           <div class="row">
             <button class="btn-primary" id="btnSmartSwitch" onclick="switchAccount('')">⚡ Chuyển thông minh ngay</button>
+            <button class="btn-secondary" id="btnPrimeTimers" onclick="primeTimersNow()" title="Gửi ngầm 1 token siêu nhỏ (~0.0005%) kích hoạt đồng hồ đếm ngược Tuần (Gemini + Claude) cho mọi nick PRO/ULTRA đang Bật và mồi trước Top 3 bình 5h dự phòng — 0% rủi ro trừ AI Credits">⏱️ Mồi đồng hồ</button>
             <button class="btn-secondary" id="btnRefreshAllQuota" onclick="refreshQuota('')" title="Đồng bộ kho, kiểm tra/làm mới Token và cập nhật Quota (Gemini, Claude·GPT) &amp; AI Credits">🔄 Cập nhật toàn bộ</button>
           </div>
         </div>
@@ -178,6 +179,10 @@
           <label class="toggle-lbl">
             <input type="checkbox" id="cfgAutoResume" onchange="saveSwitcherConfig()">
             <span><b>Tự khôi phục phiên bị nghẽn quota</b></span>
+          </label>
+          <label class="toggle-lbl" title="Tự động gửi ngầm 1 token (~0.0005%) khóa mốc Reset Tuần 7 ngày cho toàn bộ nick PRO/ULTRA đang Bật (cả Gemini &amp; Claude) + mồi trước bình 5h cho Top 3 nick dự phòng kế tiếp (bỏ qua nick FREE/Tắt, 0% rủi ro trừ AI Credits)">
+            <input type="checkbox" id="cfgAutoPrime" onchange="saveSwitcherConfig()">
+            <span><b>Tự mồi đồng hồ Reset</b> (Tuần + Top 3 5h)</span>
           </label>
         </div>
         <div class="row" style="margin-top:12px;">
@@ -520,6 +525,8 @@
           document.getElementById('cfgAutoSwitch').checked = !!sw.config.auto_switch_enabled;
           document.getElementById('cfgLastMileDrain').checked = sw.config.last_mile_drain !== false;
           document.getElementById('cfgAutoResume').checked = !!sw.config.auto_resume_stalled;
+          const autoPrimeEl = document.getElementById('cfgAutoPrime');
+          if (autoPrimeEl) autoPrimeEl.checked = sw.config.auto_prime_timers !== false;
           document.getElementById('cfgThresholdPct').value = Math.round((sw.config.quota_threshold || 0.20) * 100);
           const stratEl = document.getElementById('cfgRankStrategy');
           if (stratEl) {
@@ -656,6 +663,7 @@
         prefer_high_weekly: strat !== 'fiveh_first',
         last_mile_drain: document.getElementById('cfgLastMileDrain').checked,
         auto_resume_stalled: document.getElementById('cfgAutoResume').checked,
+        auto_prime_timers: !!(document.getElementById('cfgAutoPrime') && document.getElementById('cfgAutoPrime').checked),
         quota_threshold: Math.max(0.02, Math.min(0.95, pct / 100.0)),
         quota_pool_mode: 'auto'
       };
@@ -670,8 +678,45 @@
         return;
       }
       const modeName = data.smart_burn_rate ? '🔥 Smart Burn-Rate (Tối ưu hạn Reset)' : (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao');
-      showToast('⚙️ Đã áp dụng: ' + modeName + ' · ngưỡng ' + Math.round(data.quota_threshold * 100) + '%' + (data.last_mile_drain ? ' · Vét cạn phút chót BẬT' : '') + '.', false);
+      showToast('⚙️ Đã áp dụng: ' + modeName + ' · ngưỡng ' + Math.round(data.quota_threshold * 100) + '%' + (data.last_mile_drain ? ' · Vét cạn BẬT' : '') + (data.auto_prime_timers ? ' · Tự mồi đồng hồ BẬT' : ' · Tự mồi đồng hồ TẮT') + '.', false);
       refreshStatus();
+    }
+
+    async function primeTimersNow() {
+      const btn = document.getElementById('btnPrimeTimers');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Đang mồi...';
+      }
+      showToast('⏱️ Đang kiểm tra và mồi đồng hồ Reset (Gemini & Claude) cho các tài khoản PRO/ULTRA đang Bật...', false);
+      try {
+        const res = await fetch('/api/switcher/prime-timers', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({})
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Mồi đồng hồ thất bại'), true);
+          return;
+        }
+        const gem = data.primed_gemini || 0;
+        const cl = data.primed_claude || 0;
+        const warm5h = data.pre_warmed_5h || 0;
+        if (gem === 0 && cl === 0) {
+          showToast('✅ Tất cả đồng hồ Tuần & nhóm Top dự phòng 5h của các nick PRO đang Bật đều đã mở sẵn!', false);
+        } else {
+          const extra5h = warm5h > 0 ? (' (gồm ' + warm5h + ' bình 5h dự phòng)') : '';
+          showToast('✅ Đã mở đồng hồ thành công: ' + gem + ' nhánh Gemini · ' + cl + ' nhánh Claude' + extra5h + ' (' + ((data.duration_ms || 0) / 1000).toFixed(1) + 's)!', false);
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '⏱️ Mồi đồng hồ';
+        }
+        lastTbodySignature = '';
+        refreshStatus();
+      }
     }
 
     async function switchAccount(email, btnEl) {

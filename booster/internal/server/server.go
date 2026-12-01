@@ -190,6 +190,8 @@ func (s *Server) Handler() http.Handler {
 			LastMileDrain       *bool    `json:"last_mile_drain"`
 			QuotaPoolMode       *string  `json:"quota_pool_mode"`
 			AutoResumeStalled   *bool    `json:"auto_resume_stalled"`
+			AutoPrimeTimers     *bool    `json:"auto_prime_timers"`
+			PreWarm5hCount      *int     `json:"pre_warm_5h_count"`
 			PollIntervalSec     *int     `json:"poll_interval_sec"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
@@ -219,6 +221,12 @@ func (s *Server) Handler() http.Handler {
 		}
 		if patch.AutoResumeStalled != nil {
 			cur.AutoResumeStalled = *patch.AutoResumeStalled
+		}
+		if patch.AutoPrimeTimers != nil {
+			cur.AutoPrimeTimers = *patch.AutoPrimeTimers
+		}
+		if patch.PreWarm5hCount != nil {
+			cur.PreWarm5hCount = *patch.PreWarm5hCount
 		}
 		if patch.PollIntervalSec != nil {
 			cur.PollIntervalSec = *patch.PollIntervalSec
@@ -312,6 +320,9 @@ func (s *Server) Handler() http.Handler {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 				defer cancel()
 				_, _ = s.switcherEngine.RefreshQuotas(ctx, "")
+				if s.switcherConfig != nil && s.switcherConfig.Get().AutoPrimeTimers {
+					_, _ = s.switcherEngine.PrimeUntouchedTimers(ctx, false)
+				}
 			}()
 			writeJSON(w, http.StatusOK, map[string]any{"started": true, "mode": "all_staggered"})
 			return
@@ -324,6 +335,25 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "email": email})
+	})
+
+	mux.HandleFunc("/api/switcher/prime-timers", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.switcherEngine == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Switcher Engine chưa được khởi tạo"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+		defer cancel()
+		rep, err := s.switcherEngine.PrimeUntouchedTimers(ctx, true)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, rep)
 	})
 
 	mux.HandleFunc("/api/idle-gate/wait-idle", func(w http.ResponseWriter, r *http.Request) {

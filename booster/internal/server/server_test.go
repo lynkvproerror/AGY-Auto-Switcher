@@ -459,3 +459,117 @@ func TestControlCenterUI_UnifiedRefreshButton(t *testing.T) {
 		t.Fatal("expected non-wrapping inline-flex badge & table header CSS rules")
 	}
 }
+
+func TestServer_PrimeTimersAndConfigPatchEndpoint(t *testing.T) {
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "proj-srv",
+				"paidTier":                map[string]any{"id": "PRO", "name": "PRO"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":generateContent"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{}})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			now := time.Now().UTC()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.999998, "resetTime": now.Add(7 * 24 * time.Hour).Format(time.RFC3339), "description": "used"},
+							{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.999998, "resetTime": now.Add(5 * time.Hour).Format(time.RFC3339), "description": "used"},
+						},
+					},
+					{
+						"displayName": "Claude and GPT models",
+						"buckets": []map[string]any{
+							{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.999994, "resetTime": now.Add(7 * 24 * time.Hour).Format(time.RFC3339), "description": "used"},
+							{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.999989, "resetTime": now.Add(5 * time.Hour).Format(time.RFC3339), "description": "used"},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer cloudSrv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "prime.srv@example.com",
+		AccessToken:  "tok-srv",
+		RefreshToken: "rt-srv",
+		Expiry:       time.Now().Add(1 * time.Hour),
+		Tier:         "PRO",
+		Status:       "on",
+	})
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), cloudSrv.URL)
+	qs.Set(switcher.AccountQuota{
+		Email:                  "prime.srv@example.com",
+		Tier:                   "PRO",
+		ProjectID:              "proj-srv",
+		WeeklyFraction:         1.0,
+		FiveHourFraction:       1.0,
+		ClaudeWeeklyFraction:   1.0,
+		ClaudeFiveHourFraction: 1.0,
+		HasClaudeQuota:         true,
+	})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		PrimeStepDelay:   1 * time.Millisecond,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return nil
+		},
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Patch auto_prime_timers and pre_warm_5h_count via POST /api/switcher/config
+	respCfg, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"auto_prime_timers":false,"pre_warm_5h_count":4}`))
+	if err != nil || respCfg.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/config failed: %v %v", respCfg, err)
+	}
+	var gotCfg switcher.Config
+	_ = json.NewDecoder(respCfg.Body).Decode(&gotCfg)
+	_ = respCfg.Body.Close()
+	if gotCfg.AutoPrimeTimers || gotCfg.PreWarm5hCount != 4 {
+		t.Fatalf("expected AutoPrimeTimers=false, PreWarm5hCount=4, got %+v", gotCfg)
+	}
+
+	// 2. Manual POST /api/switcher/prime-timers still runs even when auto_prime_timers=false
+	respPrime, err := http.Post(ts.URL+"/api/switcher/prime-timers", "application/json", strings.NewReader(`{}`))
+	if err != nil || respPrime.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/prime-timers failed: %v %v", respPrime, err)
+	}
+	var rep switcher.PrimeReport
+	_ = json.NewDecoder(respPrime.Body).Decode(&rep)
+	_ = respPrime.Body.Close()
+	if rep.PrimedGemini != 1 || rep.PrimedClaude != 1 {
+		t.Fatalf("expected 1 Gemini + 1 Claude primed via HTTP endpoint, got %+v", rep)
+	}
+
+	// 3. UI HTML exposes #cfgAutoPrime and #btnPrimeTimers
+	respUI, err := http.Get(ts.URL + "/")
+	if err != nil || respUI.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(respUI.Body)
+	_ = respUI.Body.Close()
+	uiHTML := buf.String()
+	if !strings.Contains(uiHTML, `id="cfgAutoPrime"`) || !strings.Contains(uiHTML, `id="btnPrimeTimers"`) {
+		t.Fatalf("expected #cfgAutoPrime and #btnPrimeTimers in Control Center UI HTML")
+	}
+}

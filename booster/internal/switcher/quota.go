@@ -238,6 +238,8 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 		FiveHourFraction float64 `json:"five_hour_fraction"`
 		WeeklyReset      string  `json:"weekly_reset"`
 		FiveHourReset    string  `json:"five_hour_reset"`
+		WeeklyAnchored   bool    `json:"weekly_anchored"`
+		FiveHourAnchored bool    `json:"five_hour_anchored"`
 	}
 	var doc struct {
 		Matrix map[string]struct {
@@ -283,6 +285,21 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			cwk = 1.0
 			cfh = 1.0
 		}
+		nowUTC := time.Now().UTC()
+		refGem := item.LastUpdated
+		if refGem.IsZero() || nowUTC.After(refGem) {
+			refGem = nowUTC
+		}
+		clearExpired := func(rst string) string {
+			if t, ok := ParseResetTimestamp(rst); ok && !t.After(nowUTC) {
+				return ""
+			}
+			return rst
+		}
+		gemWkUsed := item.Gemini.WeeklyAnchored || (wk < 1.0 && wk > 0)
+		gem5hUsed := item.Gemini.FiveHourAnchored || (fh < 1.0 && fh > 0)
+		clWkUsed := item.Claude.WeeklyAnchored || (cwk < 1.0 && cwk > 0)
+		cl5hUsed := item.Claude.FiveHourAnchored || (cfh < 1.0 && cfh > 0)
 		qs.byEmail[email] = AccountQuota{
 			Email:                  email,
 			Tier:                   strings.ToUpper(strings.TrimSpace(item.Tier)),
@@ -296,10 +313,10 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			AICreditsMinUse:        item.AICreditsMinUse,
 			Status:                 item.Status,
 			ProjectID:              item.ProjectID,
-			WeeklyReset:            NormalizeActiveResetTime(item.Gemini.WeeklyReset, wk, "weekly", item.LastUpdated, false),
-			FiveHourReset:          NormalizeActiveResetTime(item.Gemini.FiveHourReset, fh, "5h", item.LastUpdated, false),
-			ClaudeWeeklyReset:      NormalizeActiveResetTime(item.Claude.WeeklyReset, cwk, "weekly", item.LastUpdated, false),
-			ClaudeFiveHourReset:    NormalizeActiveResetTime(item.Claude.FiveHourReset, cfh, "5h", item.LastUpdated, false),
+			WeeklyReset:            NormalizeActiveResetTime(clearExpired(item.Gemini.WeeklyReset), wk, "weekly", refGem, gemWkUsed),
+			FiveHourReset:          NormalizeActiveResetTime(clearExpired(item.Gemini.FiveHourReset), fh, "5h", refGem, gem5hUsed),
+			ClaudeWeeklyReset:      NormalizeActiveResetTime(clearExpired(item.Claude.WeeklyReset), cwk, "weekly", refGem, clWkUsed),
+			ClaudeFiveHourReset:    NormalizeActiveResetTime(clearExpired(item.Claude.FiveHourReset), cfh, "5h", refGem, cl5hUsed),
 			IsForbidden:            item.IsForbidden,
 			TosBlocked:             item.TosBlocked,
 			ErrorMessage:           item.ErrorMessage,
@@ -336,6 +353,8 @@ func (qs *QuotaStore) SaveToDisk() error {
 		WeeklyFraction    float64 `json:"weekly_fraction"`
 		FiveHourReset     string  `json:"five_hour_reset,omitempty"`
 		WeeklyReset       string  `json:"weekly_reset,omitempty"`
+		FiveHourAnchored  bool    `json:"five_hour_anchored,omitempty"`
+		WeeklyAnchored    bool    `json:"weekly_anchored,omitempty"`
 	}
 	type logEntry struct {
 		Email             string    `json:"email"`
@@ -365,6 +384,8 @@ func (qs *QuotaStore) SaveToDisk() error {
 				WeeklyFraction:    q.WeeklyFraction,
 				FiveHourReset:     q.FiveHourReset,
 				WeeklyReset:       q.WeeklyReset,
+				FiveHourAnchored:  strings.TrimSpace(q.FiveHourReset) != "",
+				WeeklyAnchored:    strings.TrimSpace(q.WeeklyReset) != "",
 			},
 			Claude: logBucket{
 				ModelID:           "3p-weekly",
@@ -373,6 +394,8 @@ func (qs *QuotaStore) SaveToDisk() error {
 				WeeklyFraction:    q.ClaudeWeeklyFraction,
 				FiveHourReset:     q.ClaudeFiveHourReset,
 				WeeklyReset:       q.ClaudeWeeklyReset,
+				FiveHourAnchored:  strings.TrimSpace(q.ClaudeFiveHourReset) != "",
+				WeeklyAnchored:    strings.TrimSpace(q.ClaudeWeeklyReset) != "",
 			},
 			AICreditsAmount:   q.AICreditsAmount,
 			AICreditsMinUse:   q.AICreditsMinUse,

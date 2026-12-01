@@ -1802,6 +1802,56 @@ func TestFetchAccountQuota_RetriesWhenGeminiGroupOmittedAndDisplaysTrueBurnRate(
 	}
 }
 
+func TestSwitcher_DisableActiveAccountEvacuatesAndBlocksManualSwitchIntoOff(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"active-now@example.com", "backup-on@example.com"} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29.tok-" + em,
+			RefreshToken: "1//rt-" + em,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         "PRO",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var mu sync.Mutex
+	currentRAM := "active-now@example.com"
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:           switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1"),
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			currentRAM = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			defer mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: currentRAM}
+		},
+	})
+
+	// Turn active-now@example.com OFF and trigger EvacuateIfActiveDisabled
+	if err := vStore.SetAccountStatus("active-now@example.com", "off"); err != nil {
+		t.Fatal(err)
+	}
+	evacuated, toEmail, err := eng.EvacuateIfActiveDisabled(context.Background(), "active-now@example.com")
+	if err != nil || !evacuated || toEmail != "backup-on@example.com" {
+		t.Fatalf("expected disabling active account to evacuate onto backup-on@example.com, got evacuated=%v to=%q err=%v", evacuated, toEmail, err)
+	}
+
+	// Manual switch directly into a disabled ("off") account MUST be rejected cleanly!
+	if _, err := eng.SwitchManual(context.Background(), "active-now@example.com"); err == nil {
+		t.Fatalf("expected SwitchManual into status=off account to be rejected, but succeeded!")
+	}
+}
+
 func TestLastMileDrain_LowersThresholdBeforeWeeklyOr5hReset(t *testing.T) {
 	now := time.Now().UTC()
 	cfg := switcher.DefaultConfig() // QuotaThreshold = 0.20, LastMileDrain = true

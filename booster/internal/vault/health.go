@@ -251,6 +251,7 @@ func (h *HealthMonitor) CheckAll(ctx context.Context, force bool) map[string]Tok
 				Expiry:       refreshed.Expiry,
 				Tier:         c.Tier,
 				ProjectID:    c.ProjectID,
+				Status:       c.Status,
 			})
 			nextStates[c.Email] = TokenHealth{
 				Email:     c.Email,

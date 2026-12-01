@@ -258,7 +258,25 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"email": req.Email, "status": req.Status})
+		evacuating := false
+		if strings.EqualFold(strings.TrimSpace(req.Status), "off") && s.switcherEngine != nil {
+			if s.switcherEngine.IsActiveEmail(req.Email) {
+				evacuating = true
+				targetOff := req.Email
+				go func() {
+					evCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+					defer cancel()
+					_, _, _ = s.switcherEngine.EvacuateIfActiveDisabled(evCtx, targetOff)
+				}()
+			} else {
+				_, _, _ = s.switcherEngine.EvacuateIfActiveDisabled(r.Context(), req.Email)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"email":             req.Email,
+			"status":            req.Status,
+			"evacuating_active": evacuating,
+		})
 	})
 
 	mux.HandleFunc("/api/switcher/refresh-quota", func(w http.ResponseWriter, r *http.Request) {

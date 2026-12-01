@@ -164,3 +164,66 @@ func TestHealthMonitor_SchedulesTransientRetryWhenAllAccountsHitNetworkError(t *
 	}
 	t.Fatalf("expected wake-up transient retry to recover wakeup@example.com cleanly before 10s interval; snapshot=%+v attempts=%d", mon.Snapshot(), attempt)
 }
+
+func TestHealthMonitor_CheckAllPreservesOffStatusAndStoreSyncsOffAcrossMirrors(t *testing.T) {
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "store_a")
+	storeB := filepath.Join(tmp, "store_b")
+
+	// Seed storeB with an older SavedAt ("on") but a slightly later Expiry (+55m)
+	onlyB := vault.NewMultiStore([]string{storeB})
+	if err := onlyB.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "disabled@example.com",
+		AccessToken:  "ya29.old_b",
+		RefreshToken: "1//rt_disabled",
+		Expiry:       time.Now().Add(55 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	// Seed storeA with an expired token (+0m) and turn it OFF ONLY in storeA first
+	onlyA := vault.NewMultiStore([]string{storeA})
+	if err := onlyA.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "disabled@example.com",
+		AccessToken:  "ya29.expired_a",
+		RefreshToken: "1//rt_disabled",
+		Expiry:       time.Now().Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := onlyA.SetAccountStatus("disabled@example.com", "off"); err != nil {
+		t.Fatal(err)
+	}
+
+	ms := vault.NewMultiStore([]string{storeA, storeB})
+	// 1. Newer SavedAt ("off" in storeA) MUST win over older SavedAt ("on" in storeB) despite storeB's later Expiry!
+	credBeforeSync, err := ms.GetAccountCredential("disabled@example.com")
+	if err != nil || credBeforeSync.Status != "off" {
+		t.Fatalf("expected newer SavedAt status=off to win over older storeB on-record, got %+v err=%v", credBeforeSync, err)
+	}
+
+	// 2. SyncExistingAccountsAcrossStores MUST propagate newer status=off into storeB!
+	_, _ = ms.SyncExistingAccountsAcrossStores()
+	credInB, err := onlyB.GetAccountCredential("disabled@example.com")
+	if err != nil || credInB.Status != "off" {
+		t.Fatalf("expected SyncExistingAccountsAcrossStores to propagate status=off to storeB, got %+v err=%v", credInB, err)
+	}
+
+	// 3. HealthMonitor.CheckAll refreshing an expired token MUST NOT flip status="off" back to "on"!
+	mon := vault.NewHealthMonitor(ms, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+		return oauthflow.AuthorizedAccount{
+			Email:        "disabled@example.com",
+			AccessToken:  "ya29.refreshed_still_off",
+			RefreshToken: rt,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+		}, nil
+	})
+	_ = mon.CheckAll(context.Background(), true)
+
+	credAfterCheckAll, err := ms.GetAccountCredential("disabled@example.com")
+	if err != nil || credAfterCheckAll.Status != "off" {
+		t.Fatalf("expected status=off to survive HealthMonitor.CheckAll token refresh, got %+v err=%v", credAfterCheckAll, err)
+	}
+}

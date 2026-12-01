@@ -237,6 +237,15 @@ func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchRe
 	activeEmail, activePool := e.currentActiveContext()
 	target := strings.ToLower(strings.TrimSpace(targetEmail))
 
+	// Guard against manually switching onto a disabled ("off") account!
+	if target != "" && e.deps.Store != nil {
+		if existingCred, gErr := e.deps.Store.GetAccountCredential(target); gErr == nil && strings.EqualFold(existingCred.Status, "off") {
+			err := fmt.Errorf("tài khoản %s đang ở trạng thái TẮT (hãy bấm Bật trước khi chuyển)", target)
+			e.setState(StateIdle, err.Error(), err.Error())
+			return SwitchResult{}, err
+		}
+	}
+
 	// Safe fast no-op if clicking "Chuyển" on the account already running in RAM
 	if target != "" && activeEmail != "" && strings.EqualFold(target, activeEmail) {
 		msg := fmt.Sprintf("✅ Tài khoản %s hiện đang hoạt động", target)
@@ -265,6 +274,63 @@ func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchRe
 		return SwitchResult{}, err
 	}
 	return e.executePreparedSwitchLocked(ctx, activeEmail, cred, "manual", "manual_click")
+}
+
+// IsActiveEmail reports whether email matches the currently running Antigravity IDE account.
+func (e *Engine) IsActiveEmail(email string) bool {
+	target := strings.ToLower(strings.TrimSpace(email))
+	if target == "" {
+		return false
+	}
+	activeEmail, _ := e.currentActiveContext()
+	return activeEmail != "" && strings.EqualFold(activeEmail, target)
+}
+
+// EvacuateIfActiveDisabled clears any pinned reference to disabledEmail and, if disabledEmail is currently
+// active in Antigravity, safely evacuates the session onto the #1 ranked enabled ("on") account.
+func (e *Engine) EvacuateIfActiveDisabled(ctx context.Context, disabledEmail string) (bool, string, error) {
+	target := strings.ToLower(strings.TrimSpace(disabledEmail))
+	if target == "" {
+		return false, "", nil
+	}
+	e.stateMu.Lock()
+	if strings.EqualFold(e.pinnedEmail, target) {
+		e.pinnedEmail = ""
+	}
+	e.stateMu.Unlock()
+
+	activeEmail, _ := e.currentActiveContext()
+	if activeEmail == "" || !strings.EqualFold(activeEmail, target) {
+		return false, "", nil
+	}
+
+	if e.deps.IdleGate != nil {
+		gst := e.deps.IdleGate.Status()
+		if gst.Enabled && gst.GateLocked {
+			e.setState(StateWaitingIdle, fmt.Sprintf("⏸️ Đã tắt %s — đang chờ nhịp an toàn để sơ tán sang tài khoản dự phòng...", target), "")
+			waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _ = e.deps.IdleGate.WaitUntilIdle(waitCtx)
+			cancel()
+		}
+	}
+
+	e.switchMu.Lock()
+	defer e.switchMu.Unlock()
+
+	curActive, curPool := e.currentActiveContext()
+	if curActive != "" && !strings.EqualFold(curActive, target) {
+		return false, curActive, nil
+	}
+	cred, err := e.selectAndPrepareCandidate(ctx, target, curPool)
+	if err != nil {
+		e.setState(StateIdle, fmt.Sprintf("Đã tắt %s nhưng không tìm thấy tài khoản BẬT thay thế", target), err.Error())
+		return false, "", err
+	}
+	res, err := e.executePreparedSwitchLocked(ctx, target, cred, "auto", "disabled_evacuation")
+	if err != nil {
+		return false, "", err
+	}
+	return true, res.ToEmail, nil
 }
 
 // AdaptiveSwitchPlan captures concurrency-aware proactive threshold headroom and safe switch timing budgets.
@@ -1200,7 +1266,14 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	}
 
 	cred, err := e.deps.Store.GetAccountCredential(pinned)
-	if err != nil || strings.TrimSpace(cred.AccessToken) == "" {
+	if err != nil || strings.TrimSpace(cred.AccessToken) == "" || strings.EqualFold(cred.Status, "off") {
+		if err == nil && strings.EqualFold(cred.Status, "off") {
+			e.stateMu.Lock()
+			if strings.EqualFold(e.pinnedEmail, pinned) {
+				e.pinnedEmail = ""
+			}
+			e.stateMu.Unlock()
+		}
 		return false
 	}
 
@@ -1314,6 +1387,19 @@ func (e *Engine) Run(ctx context.Context) {
 				continue
 			}
 			e.deps.Quotas.UpdateFromLiveSummary(sum)
+
+			// If the currently running IDE account has been turned OFF ("status": "off"), evacuate immediately!
+			if e.deps.Store != nil {
+				if actCred, cErr := e.deps.Store.GetAccountCredential(sum.Email); cErr == nil && strings.EqualFold(actCred.Status, "off") {
+					offCopy := sum.Email
+					go func(em string) {
+						evCtx, cancelEv := context.WithTimeout(ctx, 25*time.Second)
+						defer cancelEv()
+						_, _, _ = e.EvacuateIfActiveDisabled(evCtx, em)
+					}(offCopy)
+					continue
+				}
+			}
 
 			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 25s so UI bars and trigger stay tightly synced
 			if !strings.EqualFold(lastActivePollEmail, sum.Email) || time.Since(lastActiveQuotaPoll) >= 25*time.Second {

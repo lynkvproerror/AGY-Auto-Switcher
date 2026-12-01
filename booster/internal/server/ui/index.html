@@ -96,6 +96,7 @@
     table.acc-table td { padding: 9px 12px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
     table.acc-table tr:last-child td { border-bottom: none; }
     table.acc-table tr.active-row { background: rgba(14, 165, 233, 0.10); }
+    table.acc-table tr.disabled-row { opacity: 0.56; }
     .qbar-wrap { width: 168px; min-width: 158px; }
     .qbar-row + .qbar-row { margin-top: 6px; }
     .qbar-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.5px; font-weight: 700; margin-bottom: 3px; white-space: nowrap; }
@@ -516,12 +517,14 @@
               const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
               const th = healthMap[(a.email || '').toLowerCase()] || {};
               let stBadgeHtml = '';
-              if (a.is_active) {
+              if (a.is_active && a.status === 'off') {
+                stBadgeHtml = '<span class="badge badge-warn">⏳ Đã tắt · Đang sơ tán...</span>';
+              } else if (a.is_active) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
               } else if (th.status === 'revoked') {
                 stBadgeHtml = '<span class="badge badge-danger">⚠️ Cần Re-OAuth</span>';
               } else if (a.status === 'off') {
-                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đang tắt</span>';
+                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>';
               } else if (a.eligible) {
                 stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
               } else {
@@ -544,12 +547,15 @@
                 : '<span style="color:#64748b;font-size:12px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 · Theo gói</span>';
 
               const nextStatus = a.status === 'off' ? 'on' : 'off';
-              const toggleLabel = a.status === 'off' ? 'Bật' : 'Tắt';
+              const toggleLabel = a.status === 'off' ? '▶️ Bật' : '⏸️ Tắt';
               const swBtn = a.is_active
-                ? '<button class="btn-success" disabled style="padding:5px 10px;font-size:12px;">Đang dùng</button>'
-                : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\')">⚡ Chuyển</button>';
+                ? '<button class="btn-success" disabled style="padding:5px 10px;font-size:12px;">' + (a.status === 'off' ? 'Đang sơ tán' : 'Đang dùng') + '</button>'
+                : (a.status === 'off'
+                    ? '<button class="btn-secondary" disabled style="padding:5px 10px;font-size:12px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
+                    : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\')">⚡ Chuyển</button>');
 
-              return '<tr class="' + (a.is_active ? 'active-row' : '') + '">' +
+              const rowClass = a.is_active ? 'active-row' : (a.status === 'off' ? 'disabled-row' : '');
+              return '<tr class="' + rowClass + '">' +
                 '<td style="color:#64748b;font-weight:700;white-space:nowrap;">' + (idx + 1) + '</td>' +
                 '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
                 '<td style="white-space:nowrap;"><b>' + (a.tier || 'PRO') + '</b></td>' +
@@ -644,6 +650,17 @@
       if (!res.ok) {
         showToast('❌ ' + (data.error || 'Không thể đổi trạng thái tài khoản'), true);
         return;
+      }
+      if (status === 'off') {
+        if (data.evacuating_active) {
+          showToast('⏸️ Đã tắt ' + email + ' và đang sơ tán phiên Antigravity sang tài khoản dự phòng...', false);
+          ensureFastPoll();
+          setTimeout(stopFastPoll, 6000);
+        } else {
+          showToast('⏸️ Đã tắt hoàn toàn tài khoản ' + email + ' (bảo lưu trạng thái trên mọi kho).', false);
+        }
+      } else {
+        showToast('▶️ Đã bật lại tài khoản ' + email + ' vào danh sách luân chuyển.', false);
       }
       refreshStatus();
     }

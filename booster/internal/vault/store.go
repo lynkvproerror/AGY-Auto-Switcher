@@ -25,6 +25,7 @@ type AccountInput struct {
 	Expiry       time.Time
 	Tier         string
 	ProjectID    string
+	Status       string
 }
 
 // StoredSummary represents an authenticated account present in the store.
@@ -275,11 +276,37 @@ func (m *MultiStore) SaveAuthenticatedAccount(in AccountInput) error {
 	}
 	nowUnix := float64(time.Now().UnixNano()) / 1e9
 
+	explicitStatus := strings.ToLower(strings.TrimSpace(in.Status))
+	initialStatus := "on"
+	if explicitStatus == "off" {
+		initialStatus = "off"
+	}
+
+	// Check across all stores first so if ANY store previously recorded this account as "off" (and caller didn't explicitly request "on"), we preserve "off"!
+	if explicitStatus == "" {
+		for _, dir := range m.storeDirs {
+			if prevBytes, readErr := os.ReadFile(filepath.Join(dir, fname)); readErr == nil {
+				var prev storedEnvelopeJSON
+				if json.Unmarshal(prevBytes, &prev) == nil {
+					if strings.EqualFold(strings.TrimSpace(prev.Status), "off") {
+						initialStatus = "off"
+					}
+					if strings.TrimSpace(in.Tier) == "" && prev.Tier != "" {
+						in.Tier = prev.Tier
+					}
+					if strings.TrimSpace(in.ProjectID) == "" && prev.ProjectID != "" {
+						in.ProjectID = prev.ProjectID
+					}
+				}
+			}
+		}
+	}
+
 	env := storedEnvelopeJSON{
 		Email:     email,
 		Tier:      strings.TrimSpace(in.Tier),
 		ProjectID: strings.TrimSpace(in.ProjectID),
-		Status:    "on",
+		Status:    initialStatus,
 		SavedAt:   nowUnix,
 		TokenData: &tokenDataJSON{
 			Token: &nestedTokenJSON{
@@ -302,19 +329,7 @@ func (m *MultiStore) SaveAuthenticatedAccount(in AccountInput) error {
 	}
 
 	for _, dir := range m.storeDirs {
-		// Preserve existing Tier/ProjectID if re-authenticating an existing card
 		accPath := filepath.Join(dir, fname)
-		if prevBytes, readErr := os.ReadFile(accPath); readErr == nil {
-			var prev storedEnvelopeJSON
-			if json.Unmarshal(prevBytes, &prev) == nil {
-				if env.Tier == "" && prev.Tier != "" {
-					env.Tier = prev.Tier
-				}
-				if env.ProjectID == "" && prev.ProjectID != "" {
-					env.ProjectID = prev.ProjectID
-				}
-			}
-		}
 		if err := writeJSONAtomic(accPath, env); err != nil {
 			return fmt.Errorf("lỗi ghi tệp tài khoản %s: %w", accPath, err)
 		}
@@ -410,7 +425,8 @@ func (m *MultiStore) ListAccountCredentials() ([]StoredCredential, error) {
 				continue
 			}
 			prev, exists := byEmail[cred.Email]
-			if !exists || cred.SavedAt > prev.SavedAt || cred.Expiry.After(prev.Expiry) {
+			// Strictly prefer newer SavedAt first so a fresh SetAccountStatus("off") is NEVER overwritten by an older mirror record with a slightly later Expiry!
+			if !exists || cred.SavedAt > prev.SavedAt || (cred.SavedAt == prev.SavedAt && cred.Expiry.After(prev.Expiry)) {
 				if cred.Tier == "" && exists {
 					cred.Tier = prev.Tier
 				}
@@ -461,6 +477,9 @@ func (m *MultiStore) Inspect() (StoreOverview, error) {
 					}
 					if savedAt > cur.SavedAt {
 						cur.SavedAt = savedAt
+						if status != "" {
+							cur.Status = status
+						}
 					}
 					cur.StoreDirs = append(cur.StoreDirs, dir)
 				}
@@ -613,6 +632,7 @@ func (m *MultiStore) SyncExistingAccountsAcrossStores() (int, error) {
 		fname   string
 		raw     []byte
 		email   string
+		status  string
 		savedAt float64
 	}
 	bestByEmail := map[string]bestRecord{}
@@ -630,7 +650,7 @@ func (m *MultiStore) SyncExistingAccountsAcrossStores() (int, error) {
 			if readErr != nil {
 				continue
 			}
-			email, _, _, savedAt, hasRefresh := extractRefreshTokenFromRaw(raw)
+			email, _, status, savedAt, hasRefresh := extractRefreshTokenFromRaw(raw)
 			if email != "" && hasRefresh {
 				prev, exists := bestByEmail[email]
 				if !exists || savedAt >= prev.savedAt {
@@ -638,6 +658,7 @@ func (m *MultiStore) SyncExistingAccountsAcrossStores() (int, error) {
 						fname:   ent.Name(),
 						raw:     raw,
 						email:   email,
+						status:  strings.ToLower(strings.TrimSpace(status)),
 						savedAt: savedAt,
 					}
 				}
@@ -652,8 +673,8 @@ func (m *MultiStore) SyncExistingAccountsAcrossStores() (int, error) {
 			dst := filepath.Join(dir, rec.fname)
 			needWrite := true
 			if existing, err := os.ReadFile(dst); err == nil {
-				_, _, _, _, hasRefresh := extractRefreshTokenFromRaw(existing)
-				if hasRefresh {
+				_, _, exStatus, exSavedAt, hasRefresh := extractRefreshTokenFromRaw(existing)
+				if hasRefresh && exSavedAt >= rec.savedAt && strings.EqualFold(strings.TrimSpace(exStatus), rec.status) {
 					needWrite = false
 				}
 			}
@@ -711,25 +732,54 @@ func (m *MultiStore) SetAccountStatus(email string, status string) error {
 	}
 	updatedAny := false
 	nowUnix := float64(time.Now().UnixNano()) / 1e9
+	var templateGeneric map[string]any
+	missingDirs := make([]string, 0)
+
 	for _, dir := range m.storeDirs {
-		accPath := filepath.Join(dir, fname)
-		raw, readErr := os.ReadFile(accPath)
-		if readErr != nil {
-			continue
+		matchedInDir := false
+		// Scan all JSON files in dir so even legacy/non-canonical filenames for this email get updated
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+					continue
+				}
+				p := filepath.Join(dir, ent.Name())
+				raw, readErr := os.ReadFile(p)
+				if readErr != nil {
+					continue
+				}
+				var generic map[string]any
+				if json.Unmarshal(raw, &generic) != nil {
+					continue
+				}
+				emField, _ := generic["email"].(string)
+				if !strings.EqualFold(strings.TrimSpace(emField), target) && !strings.EqualFold(ent.Name(), fname) {
+					continue
+				}
+				generic["status"] = st
+				generic["saved_at"] = nowUnix
+				if err := writeJSONAtomic(p, generic); err != nil {
+					return err
+				}
+				if templateGeneric == nil {
+					templateGeneric = generic
+				}
+				matchedInDir = true
+				updatedAny = true
+			}
 		}
-		var generic map[string]any
-		if json.Unmarshal(raw, &generic) != nil {
-			continue
+		if !matchedInDir {
+			missingDirs = append(missingDirs, dir)
 		}
-		generic["status"] = st
-		generic["saved_at"] = nowUnix
-		if err := writeJSONAtomic(accPath, generic); err != nil {
-			return err
-		}
-		updatedAny = true
 	}
 	if !updatedAny {
 		return fmt.Errorf("không tìm thấy tệp tài khoản %s để đổi trạng thái", target)
+	}
+	// Ensure mirrors that lacked the file also receive the updated status record immediately
+	if templateGeneric != nil {
+		for _, dir := range missingDirs {
+			_ = writeJSONAtomic(filepath.Join(dir, fname), templateGeneric)
+		}
 	}
 	return nil
 }

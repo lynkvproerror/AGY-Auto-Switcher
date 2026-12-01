@@ -220,3 +220,77 @@ func TestRefreshAccessToken_DistinguishesValidRevokedAndNetworkError(t *testing.
 		t.Fatalf("expected non-revoked network error when server closed, got err=%v", err)
 	}
 }
+
+func TestStartIndependentProbeSession_ConcurrentWithoutCancelingEachOther(t *testing.T) {
+	mockSrv := newMockGoogleServer(t)
+	defer mockSrv.Close()
+
+	globalCalled := false
+	mgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "mock-client-id.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-mock_secret_28_chars_12345678",
+		AuthURL:      mockSrv.URL + "/auth",
+		TokenURL:     mockSrv.URL + "/token",
+		UserInfoURL:  mockSrv.URL + "/userinfo",
+		OnAuthorized: func(acc oauthflow.AuthorizedAccount) error {
+			globalCalled = true
+			return nil
+		},
+	})
+
+	sess1, close1, err := mgr.StartIndependentProbeSession("", "cand1@gmail.com", func(ctx context.Context, acc oauthflow.AuthorizedAccount) (oauthflow.ProbeCallbackResult, error) {
+		return oauthflow.ProbeCallbackResult{
+			Saved:   true,
+			Tier:    "PRO",
+			Title:   "Đã nạp gói PRO",
+			Message: "Đã thêm " + acc.Email,
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("StartIndependentProbeSession 1: %v", err)
+	}
+	defer close1()
+
+	sess2, close2, err := mgr.StartIndependentProbeSession("", "cand2@gmail.com", func(ctx context.Context, acc oauthflow.AuthorizedAccount) (oauthflow.ProbeCallbackResult, error) {
+		return oauthflow.ProbeCallbackResult{
+			Saved:   false,
+			Tier:    "FREE",
+			Title:   "Đã bỏ qua gói FREE",
+			Message: "Bỏ qua " + acc.Email,
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("StartIndependentProbeSession 2: %v", err)
+	}
+	defer close2()
+
+	if sess1.RedirectURI == sess2.RedirectURI {
+		t.Fatalf("expected distinct ports for concurrent probe sessions, got %s", sess1.RedirectURI)
+	}
+
+	// Complete sess1 even AFTER sess2 was started (proving sess2 did not cancel sess1!)
+	cb1 := sess1.RedirectURI + "?code=valid_auth_code&state=" + url.QueryEscape(sess1.State)
+	r1, err := http.Get(cb1)
+	if err != nil {
+		t.Fatalf("GET cb1: %v", err)
+	}
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for cb1, got %d", r1.StatusCode)
+	}
+
+	cb2 := sess2.RedirectURI + "?code=valid_auth_code&state=" + url.QueryEscape(sess2.State)
+	r2, err := http.Get(cb2)
+	if err != nil {
+		t.Fatalf("GET cb2: %v", err)
+	}
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for cb2, got %d", r2.StatusCode)
+	}
+
+	if globalCalled {
+		t.Fatal("expected global OnAuthorized NOT to be called during independent probe sessions")
+	}
+}
+

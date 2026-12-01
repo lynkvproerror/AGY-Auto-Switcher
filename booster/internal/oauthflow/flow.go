@@ -79,6 +79,14 @@ type BatchImportReport struct {
 	Failed   []FailedImport      `json:"failed"`
 }
 
+// ProbeCallbackResult describes the outcome of a custom tier-gated OAuth probe session.
+type ProbeCallbackResult struct {
+	Saved   bool   `json:"saved"`
+	Tier    string `json:"tier,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
 type pendingState struct {
 	session  PendingSession
 	listener net.Listener
@@ -288,6 +296,138 @@ func (m *Manager) StartBrowserSessionWithHint(proxyURL string, loginHint string)
 	return sess, nil
 }
 
+// StartIndependentProbeSession spins up an isolated loopback callback listener on 127.0.0.1:0/oauth-callback
+// that does NOT cancel m.pending or interfere with concurrent browser profile probes.
+func (m *Manager) StartIndependentProbeSession(
+	proxyURL string,
+	loginHint string,
+	onVerified func(ctx context.Context, acc AuthorizedAccount) (ProbeCallbackResult, error),
+) (PendingSession, func(), error) {
+	if _, err := buildHTTPClient(proxyURL, 15*time.Second); err != nil {
+		return PendingSession{}, nil, err
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return PendingSession{}, nil, fmt.Errorf("không thể mở cổng callback cục bộ: %w", err)
+	}
+
+	state, err := randomHex(16)
+	if err != nil {
+		_ = ln.Close()
+		return PendingSession{}, nil, err
+	}
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/oauth-callback", port)
+
+	u, err := url.Parse(m.cfg.AuthURL)
+	if err != nil {
+		_ = ln.Close()
+		return PendingSession{}, nil, err
+	}
+	hintTrim := strings.TrimSpace(loginHint)
+	q := u.Query()
+	q.Set("client_id", m.cfg.ClientID)
+	q.Set("redirect_uri", redirectURI)
+	q.Set("response_type", "code")
+	q.Set("scope", strings.Join(defaultScopes, " "))
+	q.Set("access_type", "offline")
+	q.Set("prompt", "consent")
+	q.Set("include_granted_scopes", "true")
+	q.Set("state", state)
+	if hintTrim != "" && strings.Contains(hintTrim, "@") {
+		q.Set("login_hint", hintTrim)
+	}
+	u.RawQuery = q.Encode()
+
+	sess := PendingSession{
+		AuthURL:     u.String(),
+		RedirectURI: redirectURI,
+		State:       state,
+		LoginHint:   hintTrim,
+		ProxyURL:    strings.TrimSpace(proxyURL),
+	}
+
+	var closeOnce sync.Once
+	mux := http.NewServeMux()
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	closeFn := func() {
+		closeOnce.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		})
+	}
+
+	mux.HandleFunc("/oauth-callback", func(w http.ResponseWriter, r *http.Request) {
+		acc, cbErr := m.exchangeCodeToAccount(r.Context(), r.URL.Query(), sess)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if cbErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Lỗi Kiểm Tra</title></head>
+<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;text-align:center;padding:56px;">
+<h2 style="color:#f87171;">❌ Kiểm tra tài khoản không thành công</h2>
+<p style="max-width:560px;margin:16px auto;line-height:1.6;color:#cbd5e1;">%s</p>
+</body></html>`, html.EscapeString(cbErr.Error()))
+			go closeFn()
+			return
+		}
+
+		var res ProbeCallbackResult
+		if onVerified != nil {
+			var vErr error
+			res, vErr = onVerified(r.Context(), acc)
+			if vErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Lỗi Xác Thực Gói</title></head>
+<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;text-align:center;padding:56px;">
+<h2 style="color:#f87171;">❌ Không thể xác minh gói thuê bao</h2>
+<p style="max-width:560px;margin:16px auto;line-height:1.6;color:#cbd5e1;">%s</p>
+</body></html>`, html.EscapeString(vErr.Error()))
+				go closeFn()
+				return
+			}
+		}
+
+		headingColor := "#fbbf24"
+		title := res.Title
+		if title == "" {
+			if res.Saved {
+				title = "✅ Đã phát hiện gói PRO & tự động nạp!"
+			} else {
+				title = "ℹ️ Không phải gói PRO — Đã tự động bỏ qua"
+			}
+		}
+		if res.Saved {
+			headingColor = "#4ade80"
+		}
+		msg := res.Message
+		if msg == "" {
+			msg = acc.Email
+		}
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>%s</title></head>
+<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;text-align:center;padding:56px;">
+<h2 style="color:%s;">%s</h2>
+<p style="color:#e2e8f0;font-size:17px;max-width:600px;margin:14px auto;line-height:1.5;">%s</p>
+<p style="color:#94a3b8;font-size:13px;">Cửa sổ này sẽ tự đóng sau giây lát...</p>
+<script>setTimeout(function(){ window.close(); }, 2200);</script>
+</body></html>`, html.EscapeString(title), headingColor, html.EscapeString(title), html.EscapeString(msg))
+
+		go closeFn()
+	})
+
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	time.AfterFunc(10*time.Minute, closeFn)
+
+	return sess, closeFn, nil
+}
+
 // CompleteManualCallback parses a pasted callback URL (from Incognito / another browser) and completes token exchange.
 func (m *Manager) CompleteManualCallback(rawCallback string, proxyOverride string) (AuthorizedAccount, error) {
 	m.mu.Lock()
@@ -335,7 +475,7 @@ func (m *Manager) CompleteManualCallback(rawCallback string, proxyOverride strin
 	return acc, nil
 }
 
-func (m *Manager) processCallbackQuery(ctx context.Context, q url.Values, sess PendingSession) (AuthorizedAccount, error) {
+func (m *Manager) exchangeCodeToAccount(ctx context.Context, q url.Values, sess PendingSession) (AuthorizedAccount, error) {
 	if oauthErr := strings.TrimSpace(q.Get("error")); oauthErr != "" {
 		return AuthorizedAccount{}, fmt.Errorf("Google từ chối ủy quyền: %s", oauthErr)
 	}
@@ -377,7 +517,7 @@ func (m *Manager) processCallbackQuery(ctx context.Context, q url.Values, sess P
 	if expSecs <= 0 {
 		expSecs = 3599
 	}
-	acc := AuthorizedAccount{
+	return AuthorizedAccount{
 		Email:        strings.ToLower(strings.TrimSpace(uinfo.Email)),
 		DisplayName:  strings.TrimSpace(uinfo.Name),
 		AccessToken:  tokResp.AccessToken,
@@ -385,6 +525,13 @@ func (m *Manager) processCallbackQuery(ctx context.Context, q url.Values, sess P
 		IDToken:      tokResp.IDToken,
 		ExpiresIn:    expSecs,
 		Expiry:       time.Now().Add(time.Duration(expSecs) * time.Second),
+	}, nil
+}
+
+func (m *Manager) processCallbackQuery(ctx context.Context, q url.Values, sess PendingSession) (AuthorizedAccount, error) {
+	acc, err := m.exchangeCodeToAccount(ctx, q, sess)
+	if err != nil {
+		return AuthorizedAccount{}, err
 	}
 
 	if m.cfg.OnAuthorized != nil {

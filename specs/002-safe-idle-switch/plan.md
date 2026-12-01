@@ -36,8 +36,8 @@
 - `POST /api/idle-gate` — Request `{ "enabled": bool }` | Response `200 OK` updated gate status | Errors `400`, `405`, `503`
 
 ## Commands & Verification Strategy
-- **Build:** `cd <repo-root>\booster && go build -o ..\AS-OAuth-Booster.exe .\cmd\as-oauth-booster`
-- **Test:** `cd <repo-root>\booster && go test -v -count=1 ./...`
+- **Build:** `cd booster && go build -o ..\AS-OAuth-Booster.exe .\cmd\as-oauth-booster`
+- **Test:** `cd booster && go test -v -count=1 ./...`
 - **Prepare Pro Binary:** `..\AS-OAuth-Booster.exe --production --prepare-pro`
 - **Verifier Checks:** `AS_Auto_Switcher_Pro.exe --version`, PowerShell AST check on `AS-Auto-Switcher.bat`, joint sandbox E2E, `sdd_helper.py audit`.
 

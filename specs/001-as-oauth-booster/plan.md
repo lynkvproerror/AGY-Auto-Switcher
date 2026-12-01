@@ -31,9 +31,9 @@
 - `POST /api/store/cleanup-drafts` — Request `{}` | Response `{ "removed_count": N, "removed_files": [...] }`.
 
 ## Commands & Verification Strategy
-- **Build / Typecheck:** `go -C "<repo-root>\booster" build -o "..\AS-OAuth-Booster.exe" ./cmd/as-oauth-booster`
-- **Test:** `go -C "<repo-root>\booster" test -v -count=1 ./...`
-- **Lint:** `go -C "<repo-root>\booster" vet ./...`
+- **Build / Typecheck:** `go -C "booster" build -o "..\AS-OAuth-Booster.exe" ./cmd/as-oauth-booster`
+- **Test:** `go -C "booster" test -v -count=1 ./...`
+- **Lint:** `go -C "booster" vet ./...`
 
 ## Risks & Mitigations
 - **Google không trả `refresh_token` nếu tài khoản đã từng cấp quyền trước đó mà thiếu `prompt=consent`:** Luôn bắt buộc đính kèm `access_type=offline` và `prompt=consent`; nếu vẫn thiếu `refresh_token`, trả hướng dẫn rõ ràng cách gỡ quyền cũ tại `myaccount.google.com/permissions` (`AC-2`).

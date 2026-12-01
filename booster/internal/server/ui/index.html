@@ -225,6 +225,39 @@
       </div>
     </div>
 
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+        <div>
+          <h2 style="margin:0;">🔍 Quét Tài khoản Pro trong Trình duyệt (<span id="scanCandidateCount">0</span> ứng viên)</h2>
+          <p class="desc" style="margin:4px 0 0;" id="scanSummaryDesc">Tự động quét mọi Profile Chrome / Edge / Cốc Cốc, mở đúng Profile gốc và <b>chỉ tự động lưu tài khoản có gói PRO/ULTRA</b> (tự bỏ qua gói FREE).</p>
+        </div>
+        <div class="row" style="gap:8px;">
+          <label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="chkHideSkippedFree" checked onchange="lastScanSignature=''; refreshStatus();">
+            <span>Ẩn nick đã xác nhận FREE/403 (<span id="skippedFreeCount">0</span>)</span>
+          </label>
+          <button class="btn-secondary" id="btnScanBrowsers" onclick="scanBrowserProfiles()">🔍 Quét lại Trình duyệt</button>
+          <button class="btn-primary" id="btnProbeCandidates" onclick="probeBrowserProfiles([])">🚀 Kiểm tra &amp; Nạp tự động nhóm nghi vấn Pro</button>
+        </div>
+      </div>
+      <div class="acc-table-wrap">
+        <table class="acc-table">
+          <thead>
+            <tr>
+              <th>Trình duyệt · Profile</th>
+              <th>Tài khoản chưa kết nối</th>
+              <th>Tín hiệu gói Pro</th>
+              <th>Trạng thái / Kết quả lọc</th>
+              <th style="text-align:right;">Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="browserScanTbody">
+            <tr><td colspan="5" style="color:#64748b;text-align:center;padding:14px;">Đang quét danh sách Profile trình duyệt...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <h2>🚀 Thêm Tài khoản OAuth 1-Click</h2>
@@ -264,6 +297,7 @@
     let manualRefreshSawActive = false;
     let fastPollTimer = null;
     let lastTbodySignature = '';
+    let lastScanSignature = '';
     const autoResetCooldownMap = {};
 
     function ensureFastPoll() {
@@ -575,6 +609,7 @@
           }
         }
         tickQuotaCountdowns();
+        renderBrowserScanSection(data.browser_scan);
 
         const pBox = document.getElementById('pendingBox');
         if (data.pending_session && data.pending_session.auth_url) {
@@ -780,6 +815,136 @@
         showToast('🗑️ Đã xoá tài khoản ' + email, false);
         refreshStatus();
       }
+    }
+
+    function renderBrowserScanSection(bs) {
+      const tbody = document.getElementById('browserScanTbody');
+      if (!tbody || !bs) return;
+      const allCands = bs.candidates || [];
+      const hideFree = !!(document.getElementById('chkHideSkippedFree') && document.getElementById('chkHideSkippedFree').checked);
+      const skippedCnt = allCands.filter(c => c.verdict === 'skipped_free' || c.verdict === 'skipped_forbidden').length;
+      const actionableProCnt = allCands.filter(c =>
+        (c.signal_level === 'high' || c.signal_level === 'medium') &&
+        c.verdict !== 'added_pro' && c.verdict !== 'auto_imported_pro' &&
+        c.verdict !== 'skipped_free' && c.verdict !== 'skipped_forbidden'
+      ).length;
+
+      document.getElementById('skippedFreeCount').textContent = skippedCnt;
+      document.getElementById('scanCandidateCount').textContent = actionableProCnt;
+      const probeBtn = document.getElementById('btnProbeCandidates');
+      if (probeBtn) {
+        probeBtn.disabled = actionableProCnt === 0;
+        probeBtn.textContent = actionableProCnt > 0
+          ? ('🚀 Mở kiểm tra nhóm nghi vấn Pro (' + actionableProCnt + ')')
+          : '✅ Đã kiểm tra hết nhóm nghi vấn Pro';
+      }
+
+      if (bs.profiles_scanned > 0) {
+        document.getElementById('scanSummaryDesc').innerHTML =
+          'Đã quét <b>' + bs.profiles_scanned + '</b> Profile trên <b>' + bs.browsers_found + '</b> trình duyệt · ' +
+          'Phát hiện <b>' + bs.total_emails_found + '</b> tài khoản (<b>' + bs.already_connected + '</b> đã kết nối, <b>' + allCands.length + '</b> chưa kết nối · ' +
+          '<b style="color:#f59e0b;">' + actionableProCnt + ' ứng viên nghi vấn Pro</b>).';
+      }
+
+      const visible = hideFree
+        ? allCands.filter(c => c.verdict !== 'skipped_free' && c.verdict !== 'skipped_forbidden')
+        : allCands;
+
+      const sig = JSON.stringify({ scanning: !!bs.scanning, hideFree, visible });
+      if (sig === lastScanSignature) return;
+      lastScanSignature = sig;
+
+      if (bs.scanning && visible.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:#7dd3fc;text-align:center;padding:16px;">⏳ Đang quét toàn bộ Profile trình duyệt và kiểm tra ngầm khóa cục bộ...</td></tr>';
+        return;
+      }
+      if (visible.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:#94a3b8;text-align:center;padding:16px;">✨ Không còn Profile nghi vấn nào chưa kiểm tra (bỏ chọn "Ẩn nick đã xác nhận FREE/403" nếu muốn xem toàn bộ).</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = visible.map(c => {
+        const safeEm = (c.email || '').replace(/'/g, "\\'");
+        let sigBadge = '<span class="pill" style="background:rgba(100,116,139,0.2);color:#94a3b8;">💤 Chưa rõ</span>';
+        if (c.signal_level === 'high') {
+          sigBadge = '<span class="pill" style="background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.4);">🔥 Rất cao (AI Pro)</span>';
+        } else if (c.signal_level === 'medium') {
+          sigBadge = '<span class="pill" style="background:rgba(56,189,248,0.16);color:#7dd3fc;border:1px solid rgba(56,189,248,0.35);">⚠️ Có Google One</span>';
+        }
+
+        let statusHtml = '<span style="color:#94a3b8;font-size:12px;">Chưa kiểm tra OAuth</span>';
+        let btnLabel = '🔎 Mở đúng Profile kiểm tra';
+        if (c.verdict === 'probing') {
+          statusHtml = '<span style="color:#38bdf8;font-weight:600;font-size:12px;">⏳ Đang chờ bấm Continue trên ' + c.profile_dir + '...</span>';
+          btnLabel = '🔁 Mở lại';
+        } else if (c.verdict === 'added_pro' || c.verdict === 'auto_imported_pro') {
+          statusHtml = '<span style="color:#4ade80;font-weight:600;font-size:12px;">✅ ' + (c.note || ('Đã nạp gói ' + (c.detected_tier || 'PRO'))) + '</span>';
+          btnLabel = '✓ Đã nạp';
+        } else if (c.verdict === 'skipped_free') {
+          statusHtml = '<span style="color:#94a3b8;font-size:12px;">⚪ ' + (c.note || 'Gói FREE — Đã bỏ qua') + '</span>';
+          btnLabel = '🔄 Check lại';
+        } else if (c.verdict === 'skipped_forbidden') {
+          statusHtml = '<span style="color:#f87171;font-size:12px;">🚫 ' + (c.note || '403 Không hỗ trợ — Đã bỏ qua') + '</span>';
+          btnLabel = '🔄 Check lại';
+        }
+
+        const rowDim = (c.verdict === 'skipped_free' || c.verdict === 'skipped_forbidden') ? ' class="disabled-row"' : '';
+        const btnDisabled = (c.verdict === 'added_pro' || c.verdict === 'auto_imported_pro') ? ' disabled' : '';
+
+        return '<tr' + rowDim + '>' +
+          '<td><b>' + c.browser_name + '</b><div style="font-size:11.5px;color:#94a3b8;"><code>' + c.profile_dir + '</code> · ' + (c.profile_name || '') + '</div></td>' +
+          '<td><b>' + c.email + '</b></td>' +
+          '<td>' + sigBadge + '<div style="font-size:11px;color:#94a3b8;margin-top:3px;">' + (c.signal_reason || '') + '</div></td>' +
+          '<td>' + statusHtml + '</td>' +
+          '<td style="text-align:right;"><button class="btn-secondary" style="padding:5px 10px;font-size:11.5px;" onclick="probeBrowserProfiles([\'' + safeEm + '\'])"' + btnDisabled + '>' + btnLabel + '</button></td>' +
+        '</tr>';
+      }).join('');
+    }
+
+    async function scanBrowserProfiles() {
+      const btn = document.getElementById('btnScanBrowsers');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Đang quét...';
+      }
+      try {
+        const res = await fetch('/api/browser-profiles/scan', { method: 'POST', body: '{}' });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Quét trình duyệt thất bại'), true);
+          return;
+        }
+        lastScanSignature = '';
+        renderBrowserScanSection(data);
+        const msgExtra = data.auto_imported_count > 0 ? (' · Đã tự nạp ngay ' + data.auto_imported_count + ' nick PRO!') : '';
+        showToast('🔍 Đã quét ' + data.profiles_scanned + ' Profile trình duyệt' + msgExtra, false);
+        refreshStatus();
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '🔍 Quét lại Trình duyệt';
+        }
+      }
+    }
+
+    async function probeBrowserProfiles(emails) {
+      const proxy = (document.getElementById('proxyInput') || {}).value ? document.getElementById('proxyInput').value.trim() : '';
+      const res = await fetch('/api/browser-profiles/probe', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ emails: emails || [], mode: 'candidates', proxy_url: proxy })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('❌ ' + (data.error || 'Không thể mở kiểm tra Profile'), true);
+        return;
+      }
+      const cnt = (data.launched || []).length;
+      showToast('🚀 Đã mở đúng ' + cnt + ' Profile trình duyệt! Hãy bấm Continue — hệ thống sẽ tự nạp nick PRO và tự bỏ qua nick FREE.', false);
+      lastScanSignature = '';
+      if (data.status) renderBrowserScanSection(data.status);
+      ensureFastPoll();
+      setTimeout(stopFastPoll, 15000);
     }
 
     async function cleanupDrafts() {

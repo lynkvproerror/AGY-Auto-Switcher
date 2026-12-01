@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"as-oauth-booster/internal/browserscan"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
@@ -232,6 +233,21 @@ func main() {
 		}
 	}
 
+	browserScanner := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:     vStore,
+		Flow:      flowMgr,
+		Quotas:    quotaStore,
+		CachePath: filepath.Join(*repoRoot, "logs", "browser_scan_verdicts.json"),
+		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+			return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
+		},
+	})
+	go func() {
+		scanCtx, cancel := context.WithTimeout(watchCtx, 30*time.Second)
+		defer cancel()
+		_, _ = browserScanner.Scan(scanCtx)
+	}()
+
 	uiURL := fmt.Sprintf("http://%s", ln.Addr().String())
 	appSrv := server.New(vStore, flowMgr, openBrowserURL)
 	appSrv.SetIdleGate(idleGate)
@@ -239,6 +255,7 @@ func main() {
 	appSrv.SetContinuityCoordinator(continuityCoord)
 	appSrv.SetHealthMonitor(healthMon)
 	appSrv.SetSwitcherEngine(swEngine, cfgStore)
+	appSrv.SetBrowserScanner(browserScanner)
 	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 
 	httpSrv := &http.Server{

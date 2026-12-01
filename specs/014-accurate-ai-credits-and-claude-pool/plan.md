@@ -30,7 +30,7 @@
 ## Commands & Verification Strategy
 - **Build / Typecheck:** `cd booster && go build -o ..\AGY-OAuth-Booster.exe .\cmd\as-oauth-booster`
 - **Test:** `cd booster && go test -v -count=1 ./...`
-- **SDD Audit:** `python "<skills-dir>\spec-driven-development\scripts\sdd_helper.py" audit --dir "<repo-root>"`
+- **SDD Audit:** `python "%USERPROFILE%\.gemini\config\skills\spec-driven-development\scripts\sdd_helper.py" audit --dir "."`
 
 ## Risks & Mitigations
 - **Proto3 omitted `0` / `0.0` fields:** Both `creditAmount` (`"0"` omitted) and `remainingFraction` (`0.0` omitted when `resetTime` is non-empty) are explicitly handled and covered by unit tests.

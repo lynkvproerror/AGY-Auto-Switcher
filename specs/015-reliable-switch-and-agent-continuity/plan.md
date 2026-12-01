@@ -35,7 +35,7 @@
 ## Commands & Verification Strategy
 - **Build / Typecheck:** `cd booster && go build -o ..\AGY-OAuth-Booster.exe .\cmd\as-oauth-booster`
 - **Test:** `cd booster && go test -v -count=1 ./...`
-- **SDD Audit:** `python "<skills-dir>\spec-driven-development\scripts\sdd_helper.py" audit --dir "<repo-root>"`
+- **SDD Audit:** `python "%USERPROFILE%\.gemini\config\skills\spec-driven-development\scripts\sdd_helper.py" audit --dir "."`
 
 ## Risks & Mitigations
 - **Self-interruption during current agent session:** Automated tests exercise the full switch, self-healing hub retry, and continuation pipeline against isolated `httptest` Connect-RPC hubs without killing the live host's `language_server.exe` mid-turn.

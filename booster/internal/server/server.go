@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"as-oauth-booster/internal/browserscan"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
@@ -32,6 +33,7 @@ type Server struct {
 	continuity     *guiwatch.ContinuityCoordinator
 	switcherEngine *switcher.Engine
 	switcherConfig *switcher.ConfigStore
+	browserScanner *browserscan.Scanner
 	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
 	openBrowser    BrowserOpener
 }
@@ -74,6 +76,11 @@ func (s *Server) SetSwitcherEngine(eng *switcher.Engine, cfg *switcher.ConfigSto
 // SetCreditsQuerier attaches the live AI credits and minimum model quota summary reader for /api/status.
 func (s *Server) SetCreditsQuerier(fn func() *idlegate.UserQuotaCreditsSummary) {
 	s.creditsQuerier = fn
+}
+
+// SetBrowserScanner attaches the browser profile discovery and Pro-only onboarding scanner.
+func (s *Server) SetBrowserScanner(sc *browserscan.Scanner) {
+	s.browserScanner = sc
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -139,6 +146,11 @@ func (s *Server) Handler() http.Handler {
 			swSt := s.switcherEngine.Status()
 			switcherStatus = &swSt
 		}
+		var browserScanStatus *browserscan.ScanSummary
+		if s.browserScanner != nil {
+			bsSt := s.browserScanner.Status()
+			browserScanStatus = &bsSt
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -151,6 +163,7 @@ func (s *Server) Handler() http.Handler {
 			"continuity":      continuityStatus,
 			"credits_status":  creditsStatus,
 			"switcher":        switcherStatus,
+			"browser_scan":    browserScanStatus,
 		})
 	})
 
@@ -497,6 +510,60 @@ func (s *Server) Handler() http.Handler {
 		}
 		snap := s.healthMonitor.CheckAll(r.Context(), force)
 		writeJSON(w, http.StatusOK, map[string]any{"token_health": snap})
+	})
+
+	mux.HandleFunc("/api/browser-profiles/scan", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.browserScanner == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Bộ quét trình duyệt chưa được khởi tạo"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+		defer cancel()
+		snap, err := s.browserScanner.Scan(ctx)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+	})
+
+	mux.HandleFunc("/api/browser-profiles/probe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.browserScanner == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Bộ quét trình duyệt chưa được khởi tạo"})
+			return
+		}
+		var req struct {
+			Emails   []string `json:"emails"`
+			Mode     string   `json:"mode"`
+			ProxyURL string   `json:"proxy_url"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		targets := req.Emails
+		if len(targets) == 0 {
+			includeMedium := !strings.EqualFold(strings.TrimSpace(req.Mode), "high_only")
+			targets = s.browserScanner.CandidateEmailsBySignal(includeMedium)
+		}
+		if len(targets) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Không còn ứng viên nghi vấn Pro nào chưa kiểm tra"})
+			return
+		}
+		launched, err := s.browserScanner.ProbeEmails(targets, req.ProxyURL)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"launched": launched,
+			"status":   s.browserScanner.Status(),
+		})
 	})
 
 	return mux

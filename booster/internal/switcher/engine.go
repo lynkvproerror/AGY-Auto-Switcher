@@ -82,6 +82,7 @@ type EngineDeps struct {
 	RecycleLSWithReassert func(ctx context.Context, targetEmail string, reassert func() error) (string, error)
 	ReadStoredAccessToken func() string
 	ReadStoredEmail       func() string
+	ReadStoredWriterID    func() string
 	QueryActiveSummary    func() *idlegate.UserQuotaCreditsSummary
 	QueryActiveModels     func() []string
 	CapturePreSwitch      func(ctx context.Context) int
@@ -114,6 +115,7 @@ type Engine struct {
 	lastErr             string
 	lastSwitchedAt      time.Time
 	pinnedEmail         string
+	pinnedBySwitcher    bool
 	lastOnboardingEmail string
 	refreshDone         int
 	refreshTotal        int
@@ -137,6 +139,9 @@ func NewEngine(deps EngineDeps) *Engine {
 	}
 	if !hasMockedOS && deps.ReadStoredEmail == nil {
 		deps.ReadStoredEmail = DefaultReadWinCredEmail
+	}
+	if !hasMockedOS && deps.ReadStoredWriterID == nil {
+		deps.ReadStoredWriterID = DefaultReadWinCredWriterID
 	}
 	if !hasMockedOS && deps.PreSwapLogoutLS == nil {
 		deps.PreSwapLogoutLS = DefaultPreSwapLogoutLanguageServer
@@ -305,6 +310,7 @@ func (e *Engine) EvacuateIfActiveDisabled(ctx context.Context, disabledEmail str
 	e.stateMu.Lock()
 	if strings.EqualFold(e.pinnedEmail, target) {
 		e.pinnedEmail = ""
+		e.pinnedBySwitcher = false
 	}
 	e.stateMu.Unlock()
 
@@ -598,8 +604,6 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 	e.setState(StateSwitching, fmt.Sprintf("⚡ Đang chuyển sang %s...", targetEmail), "")
 	e.logTimeline(start, 0, "SWITCH_START", fmt.Sprintf("Bắt đầu chuyển tài khoản (%s) từ %s sang %s", mode, nonEmptyEmail(fromEmail), targetEmail))
 
-	e.waitOptimalSwitchBoundary(ctx, mode)
-
 	// 0. If attempting RAM Hot-Swap, invoke AuthLogoutRPC BEFORE writing WinCred so language_server cancels
 	// previous postAuthInit / RefreshingTokenSource goroutines (eliminating 55-minute onTokenRefreshed RAM hijacks).
 	if e.deps.HotSwapLS != nil && e.deps.PreSwapLogoutLS != nil {
@@ -617,11 +621,11 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 	}
 	e.stateMu.Lock()
 	e.pinnedEmail = targetEmail
+	e.pinnedBySwitcher = true
 	e.stateMu.Unlock()
 	e.logTimeline(start, time.Since(start), "WINCRED_WRITE", fmt.Sprintf("Đã ghi token mới của %s vào WinCred", targetEmail))
 
-	// 2. Try zero-restart RAM Hot-Swap first (HasAuthToken + GetAuthStatus + GetCascadeModelConfigData sync)
-	// so running agents, subagents, background commands, and schedules continue uninterrupted without injecting prompts.
+	// 2. Try zero-restart RAM Hot-Swap immediately (no need to wait on child commands since LS is NOT killed!)
 	hotSwapped := false
 	snapCount := 0
 	var verifiedEmail string
@@ -636,8 +640,9 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		}
 	}
 
-	// 3. Fallback to clean Language Server recycle if RAM session refused live external sync
+	// 3. Fallback to clean Language Server recycle ONLY if RAM session refused live external sync
 	if !hotSwapped {
+		e.waitOptimalSwitchBoundary(ctx, mode)
 		if e.deps.CapturePreSwitch != nil {
 			snapCount = e.deps.CapturePreSwitch(ctx)
 		}
@@ -1253,6 +1258,7 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	}
 	e.stateMu.RLock()
 	pinned := e.pinnedEmail
+	pinnedBySw := e.pinnedBySwitcher
 	curState := e.state
 	e.stateMu.RUnlock()
 	if curState == StateSwitching {
@@ -1299,11 +1305,20 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 			return false
 		}
 		if !strings.EqualFold(storedEmail, pinned) {
-			// WinCred email itself changed externally (operator signed in via Antigravity IDE), so follow the new account.
-			e.stateMu.Lock()
-			e.pinnedEmail = storedEmail
-			e.stateMu.Unlock()
-			return false
+			writerID := ""
+			if e.deps.ReadStoredWriterID != nil {
+				writerID = strings.TrimSpace(e.deps.ReadStoredWriterID())
+			}
+			// If pinnedEmail was explicitly set by AGY Auto Switcher ("agy-purego-*") and WinCred was overwritten by
+			// a foreign writer_id (e.g. language_server.exe's stale onTokenRefreshed callback), DO NOT surrender pinnedEmail!
+			isForeignHijack := pinnedBySw && writerID != "" && !strings.HasPrefix(writerID, "agy-purego-")
+			if !isForeignHijack {
+				e.stateMu.Lock()
+				e.pinnedEmail = storedEmail
+				e.pinnedBySwitcher = false
+				e.stateMu.Unlock()
+				return false
+			}
 		}
 	} else if e.deps.ReadStoredAccessToken != nil {
 		storedTok := strings.TrimSpace(e.deps.ReadStoredAccessToken())
@@ -1374,6 +1389,9 @@ func (e *Engine) Run(ctx context.Context) {
 	if initSum := e.deps.QueryActiveSummary(); initSum != nil && strings.TrimSpace(initSum.Email) != "" {
 		e.syncOnboardingState(initSum.Email, true)
 	}
+	if e.deps.DismissOnboarding != nil {
+		go RunOnboardingPopupWatcher(ctx)
+	}
 
 	for {
 		select {
@@ -1387,8 +1405,32 @@ func (e *Engine) Run(ctx context.Context) {
 				}()
 			}
 
+			// Always guard against stale onTokenRefreshed RAM/WinCred hijacks and keep onboarding state synced 24/7,
+			// even during post-switch cooldowns or when AutoSwitchEnabled is toggled off!
+			sum := e.deps.QueryActiveSummary()
+			if sum != nil && strings.TrimSpace(sum.Email) != "" {
+				if e.ReconcilePinnedAccount(ctx, sum.Email) {
+					continue
+				}
+				e.ensureOnboardingForActiveEmail(sum.Email)
+				e.deps.Quotas.UpdateFromLiveSummary(sum)
+
+				// If the currently running IDE account has been turned OFF ("status": "off"), evacuate immediately!
+				if e.deps.Store != nil {
+					if actCred, cErr := e.deps.Store.GetAccountCredential(sum.Email); cErr == nil && strings.EqualFold(actCred.Status, "off") {
+						offCopy := sum.Email
+						go func(em string) {
+							evCtx, cancelEv := context.WithTimeout(ctx, 25*time.Second)
+							defer cancelEv()
+							_, _, _ = e.EvacuateIfActiveDisabled(evCtx, em)
+						}(offCopy)
+						continue
+					}
+				}
+			}
+
 			cfg := e.deps.Config.Get()
-			if !cfg.AutoSwitchEnabled {
+			if !cfg.AutoSwitchEnabled || sum == nil || strings.TrimSpace(sum.Email) == "" {
 				continue
 			}
 
@@ -1397,29 +1439,6 @@ func (e *Engine) Run(ctx context.Context) {
 			e.stateMu.RUnlock()
 			if !lastSw.IsZero() && time.Since(lastSw) < 35*time.Second {
 				continue
-			}
-
-			sum := e.deps.QueryActiveSummary()
-			if sum == nil || strings.TrimSpace(sum.Email) == "" {
-				continue
-			}
-			if e.ReconcilePinnedAccount(ctx, sum.Email) {
-				continue
-			}
-			e.ensureOnboardingForActiveEmail(sum.Email)
-			e.deps.Quotas.UpdateFromLiveSummary(sum)
-
-			// If the currently running IDE account has been turned OFF ("status": "off"), evacuate immediately!
-			if e.deps.Store != nil {
-				if actCred, cErr := e.deps.Store.GetAccountCredential(sum.Email); cErr == nil && strings.EqualFold(actCred.Status, "off") {
-					offCopy := sum.Email
-					go func(em string) {
-						evCtx, cancelEv := context.WithTimeout(ctx, 25*time.Second)
-						defer cancelEv()
-						_, _, _ = e.EvacuateIfActiveDisabled(evCtx, em)
-					}(offCopy)
-					continue
-				}
 			}
 
 			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 25s so UI bars and trigger stay tightly synced

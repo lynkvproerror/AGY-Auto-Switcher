@@ -2021,3 +2021,63 @@ func TestOnboarding_SyncAppStorageAndAutoDismissOnSwitch(t *testing.T) {
 		t.Fatal("expected DismissOnboarding to be triggered after switch")
 	}
 }
+
+func TestReconcilePinnedAccount_DefeatsForeignWriterIDHijack(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"stale.old@example.com", "chosen.target@example.com"} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29." + em,
+			RefreshToken: "1//rt_" + em,
+			Tier:         "PRO",
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wincredEmail := "stale.old@example.com"
+	wincredWriter := "agy-purego-100"
+	ramEmail := "stale.old@example.com"
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store: vStore,
+		WriteCredentials: func(c vault.StoredCredential) error {
+			wincredEmail = c.Email
+			wincredWriter = "agy-purego-200"
+			return nil
+		},
+		ReadStoredEmail:    func() string { return wincredEmail },
+		ReadStoredWriterID: func() string { return wincredWriter },
+		HotSwapLS: func(ctx context.Context, targetEmail string) (string, bool, error) {
+			ramEmail = targetEmail
+			return targetEmail, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: ramEmail}
+		},
+	})
+
+	// 1. Operator clicks [⚡ Chuyển] to chosen.target@example.com
+	if _, err := eng.SwitchManual(context.Background(), "chosen.target@example.com"); err != nil {
+		t.Fatalf("SwitchManual failed: %v", err)
+	}
+	if ramEmail != "chosen.target@example.com" {
+		t.Fatalf("expected ramEmail=chosen.target@example.com, got %s", ramEmail)
+	}
+
+	// 2. 42s later, language_server.exe's stale onTokenRefreshed overwrites BOTH WinCred AND RAM with foreign writer_id!
+	wincredEmail = "stale.old@example.com"
+	wincredWriter = "a3GrfrlkVQY1FcHLBafixk1bCypbHC3hmmpHIG_iiNI"
+	ramEmail = "stale.old@example.com"
+
+	healed := eng.ReconcilePinnedAccount(context.Background(), ramEmail)
+	if !healed {
+		t.Fatal("expected ReconcilePinnedAccount to detect foreign writer_id hijack and heal back to chosen.target@example.com!")
+	}
+	if wincredEmail != "chosen.target@example.com" || ramEmail != "chosen.target@example.com" {
+		t.Fatalf("expected WinCred & RAM restored to chosen.target@example.com, got wincred=%s ram=%s", wincredEmail, ramEmail)
+	}
+}

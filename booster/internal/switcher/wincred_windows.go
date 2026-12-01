@@ -276,6 +276,22 @@ func DefaultReadWinCredEmail() string {
 	return ""
 }
 
+// DefaultReadWinCredWriterID reads the writer_id stamp from WinCred gemini:antigravity so ReconcilePinnedAccount
+// can distinguish AGY Auto Switcher writes ("agy-purego-*") from stale language_server onTokenRefreshed overwrites.
+func DefaultReadWinCredWriterID() string {
+	for _, target := range wincredTargetIDs {
+		raw, err := readWinCredBlob(target)
+		if err != nil {
+			continue
+		}
+		var parsed wincredPayload
+		if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.WriterID) != "" {
+			return strings.TrimSpace(parsed.WriterID)
+		}
+	}
+	return ""
+}
+
 // DefaultPreSwapLogoutLanguageServer invokes AuthLogoutRPC on live language_server hubs immediately BEFORE writing
 // new WinCred credentials so Server.cancelAndDrainPostAuthInit + stopRemoteControlConnectionAfterLogout + ClearCaches
 // terminate the previous account's MendelStateCache/RefreshingTokenSource goroutines (preventing 55-minute onTokenRefreshed RAM hijacks)

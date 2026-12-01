@@ -10,22 +10,17 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 const createNoWindowFlag = 0x08000000
 
 var uiaDismissMu sync.Mutex
 
-const uiaDismissPowerShellScript = `
+const uiaSharedFunctions = `
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-
-$agyPids = @((Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Id)
-if ($agyPids.Count -eq 0) {
-    Write-Output '0'
-    exit 0
-}
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
@@ -47,13 +42,15 @@ $btnCond = New-Object System.Windows.Automation.AndCondition(
 function Test-IsTermsModalContainer($container) {
     if ($null -eq $container) { return $false }
     $desc = $container.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    if ($desc.Count -lt 6 -or $desc.Count -gt 120) { return $false }
+    if ($desc.Count -lt 5 -or $desc.Count -gt 130) { return $false }
     $hasHeading = $false
     $hasMarker = $false
     foreach ($el in $desc) {
         $ct = $el.Current.ControlType.ProgrammaticName
         $nm = $el.Current.Name
-        if ($ct -eq 'ControlType.Heading' -and
+        if ([string]::IsNullOrEmpty($nm)) { continue }
+        # Note: .NET UIAutomationClient maps HTML <h2> headings to ControlType.Text (LocalizedControlType = 'heading')!
+        if (($ct -eq 'ControlType.Text' -or $ct -eq 'ControlType.Heading') -and
             ($nm.StartsWith('One last thing before getting started') -or $nm -eq 'Terms of Service & Data Use')) {
             $hasHeading = $true
         }
@@ -69,8 +66,10 @@ function Test-IsTermsModalContainer($container) {
     return $false
 }
 
-$dismissed = 0
-for ($pass = 1; $pass -le 26; $pass++) {
+function Invoke-OnceOnboardingDismiss() {
+    $agyPids = @((Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Id)
+    if ($agyPids.Count -eq 0) { return 0 }
+    $count = 0
     $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $clsCond)
     foreach ($w in $wins) {
         if ($agyPids -notcontains $w.Current.ProcessId) { continue }
@@ -79,7 +78,7 @@ for ($pass = 1; $pass -le 26; $pass++) {
             if (-not $b.Current.IsEnabled) { continue }
             $cur = $b
             $matchedModal = $false
-            for ($up = 1; $up -le 6; $up++) {
+            for ($up = 1; $up -le 7; $up++) {
                 $cur = $walker.GetParent($cur)
                 if ($null -eq $cur -or $cur -eq $w -or $cur -eq $root) { break }
                 if (Test-IsTermsModalContainer $cur) {
@@ -91,20 +90,37 @@ for ($pass = 1; $pass -le 26; $pass++) {
                 $pat = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
                 if ($null -ne $pat) {
                     $pat.Invoke()
-                    $dismissed++
+                    $count++
                     break
                 }
             }
         }
     }
-    if ($dismissed -gt 0) { break }
-    if ($pass -lt 26) { Start-Sleep -Milliseconds 550 }
+    return $count
+}
+`
+
+const uiaDismissBurstScript = uiaSharedFunctions + `
+$dismissed = 0
+for ($pass = 1; $pass -le 20; $pass++) {
+    $c = Invoke-OnceOnboardingDismiss
+    if ($c -gt 0) {
+        $dismissed += $c
+        break
+    }
+    if ($pass -lt 20) { Start-Sleep -Milliseconds 450 }
 }
 Write-Output $dismissed
 `
 
-// DismissOnboardingModal inspects Antigravity windows via Windows UI Automation (waking Chromium's lazy accessibility tree)
-// and invokes the Continue button strictly when the post-onboarding terms modal is open, without moving mouse or stealing focus.
+const uiaPersistentWatchScript = uiaSharedFunctions + `
+while ($true) {
+    $null = Invoke-OnceOnboardingDismiss
+    Start-Sleep -Milliseconds 950
+}
+`
+
+// DismissOnboardingModal runs a multi-pass UIA scan after an account switch and clicks Continue strictly inside the onboarding terms modal.
 func DismissOnboardingModal(ctx context.Context) (int, error) {
 	if !uiaDismissMu.TryLock() {
 		return 0, nil
@@ -118,7 +134,7 @@ func DismissOnboardingModal(ctx context.Context) (int, error) {
 		"-NoProfile",
 		"-NonInteractive",
 		"-ExecutionPolicy", "Bypass",
-		"-Command", uiaDismissPowerShellScript,
+		"-Command", uiaDismissBurstScript,
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
@@ -135,4 +151,33 @@ func DismissOnboardingModal(ctx context.Context) (int, error) {
 	}
 	n, _ := strconv.Atoi(lines[len(lines)-1])
 	return n, nil
+}
+
+// RunOnboardingPopupWatcher maintains a single lightweight persistent hidden UIA watcher process so even delayed
+// onboarding modals (triggered minutes after a RAM hot-swap when Antigravity refreshes userStatus) are dismissed within <1s.
+func RunOnboardingPopupWatcher(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		cmd := exec.CommandContext(
+			ctx,
+			"powershell.exe",
+			"-NoLogo",
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy", "Bypass",
+			"-Command", uiaPersistentWatchScript,
+		)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: createNoWindowFlag,
+		}
+		_ = cmd.Run()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
 }

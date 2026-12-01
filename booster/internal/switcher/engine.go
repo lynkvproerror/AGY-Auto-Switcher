@@ -87,6 +87,8 @@ type EngineDeps struct {
 	CapturePreSwitch      func(ctx context.Context) int
 	OnSwitched            func(targetEmail string)
 	OnHotSwitched         func(targetEmail string)
+	AppStoragePath        string
+	DismissOnboarding     func(ctx context.Context) (int, error)
 }
 
 type refreshBatchFlight struct {
@@ -106,15 +108,16 @@ type Engine struct {
 	resetRefreshMu   sync.Mutex
 	lastResetRefresh map[string]time.Time
 
-	stateMu        sync.RWMutex
-	state          string
-	statusMsg      string
-	lastErr        string
-	lastSwitchedAt time.Time
-	pinnedEmail    string
-	refreshDone    int
-	refreshTotal   int
-	events         []SwitchEvent
+	stateMu             sync.RWMutex
+	state               string
+	statusMsg           string
+	lastErr             string
+	lastSwitchedAt      time.Time
+	pinnedEmail         string
+	lastOnboardingEmail string
+	refreshDone         int
+	refreshTotal        int
+	events              []SwitchEvent
 }
 
 // NewEngine constructs a Pure-Go Switcher Engine with production defaults for any omitted OS callbacks.
@@ -157,6 +160,12 @@ func NewEngine(deps EngineDeps) *Engine {
 	}
 	if !hasMockedOS && deps.QueryActiveModels == nil {
 		deps.QueryActiveModels = idlegate.QueryDefaultActiveConversationModels
+	}
+	if !hasMockedOS && strings.TrimSpace(deps.AppStoragePath) == "" {
+		deps.AppStoragePath = DefaultAppStoragePath()
+	}
+	if !hasMockedOS && deps.DismissOnboarding == nil {
+		deps.DismissOnboarding = DismissOnboardingModal
 	}
 	return &Engine{
 		deps:             deps,
@@ -597,7 +606,11 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		e.deps.PreSwapLogoutLS(ctx)
 	}
 
-	// 1. Write target credential to WinCred + standalone/CLI fallbacks BEFORE attempting in-RAM hot-swap
+	// 1. Pre-sync Antigravity's app_storage.json onboarding email BEFORE swapping credentials / recycling LS
+	// so window reloads never trigger the "One last thing before getting started…" modal.
+	e.syncOnboardingState(targetEmail, false)
+
+	// 1b. Write target credential to WinCred + standalone/CLI fallbacks BEFORE attempting in-RAM hot-swap
 	if err := e.deps.WriteCredentials(cred); err != nil {
 		e.failSwitch(start, fromEmail, targetEmail, mode, err)
 		return SwitchResult{}, err
@@ -641,6 +654,9 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		e.logTimeline(start, time.Since(start), "KILL_LS", "Language Server đã được khởi động lại sạch")
 	}
 	e.logTimeline(start, time.Since(start), "RAM_CHECK_DONE", fmt.Sprintf("Xác thực RAM thành công: %s", verifiedEmail))
+
+	// Auto-dismiss post-onboarding terms modal in background if in-memory UI cache triggered it during Hot-Swap
+	e.syncOnboardingState(targetEmail, true)
 
 	dur := time.Since(start)
 	e.logTimeline(start, dur, "SWITCH_SUCCESS", fmt.Sprintf("Chuyển sang %s thành công hoàn tất", targetEmail))
@@ -1355,6 +1371,10 @@ func (e *Engine) Run(ctx context.Context) {
 	var lastExpiredBucketCheck time.Time
 	var lastPreemptCheck time.Time
 
+	if initSum := e.deps.QueryActiveSummary(); initSum != nil && strings.TrimSpace(initSum.Email) != "" {
+		e.syncOnboardingState(initSum.Email, true)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -1386,6 +1406,7 @@ func (e *Engine) Run(ctx context.Context) {
 			if e.ReconcilePinnedAccount(ctx, sum.Email) {
 				continue
 			}
+			e.ensureOnboardingForActiveEmail(sum.Email)
 			e.deps.Quotas.UpdateFromLiveSummary(sum)
 
 			// If the currently running IDE account has been turned OFF ("status": "off"), evacuate immediately!
@@ -1478,4 +1499,40 @@ func (e *Engine) VerifyAndHydrateImportedAccount(ctx context.Context, acc oauthf
 		return true, q.Tier, nil
 	}
 	return true, acc.Tier, nil
+}
+
+func (e *Engine) syncOnboardingState(email string, triggerUIA bool) {
+	em := strings.ToLower(strings.TrimSpace(email))
+	if em == "" {
+		return
+	}
+	if strings.TrimSpace(e.deps.AppStoragePath) != "" {
+		_, _ = SyncAppStorageOnboardingEmail(e.deps.AppStoragePath, em)
+	}
+	e.stateMu.Lock()
+	e.lastOnboardingEmail = em
+	e.stateMu.Unlock()
+
+	if triggerUIA && e.deps.DismissOnboarding != nil {
+		dismissFn := e.deps.DismissOnboarding
+		go func() {
+			dCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_, _ = dismissFn(dCtx)
+		}()
+	}
+}
+
+func (e *Engine) ensureOnboardingForActiveEmail(email string) {
+	em := strings.ToLower(strings.TrimSpace(email))
+	if em == "" {
+		return
+	}
+	e.stateMu.RLock()
+	prev := e.lastOnboardingEmail
+	e.stateMu.RUnlock()
+	if prev == em {
+		return
+	}
+	e.syncOnboardingState(em, true)
 }

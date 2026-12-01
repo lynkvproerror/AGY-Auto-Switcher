@@ -1917,3 +1917,107 @@ func TestLastMileDrain_LowersThresholdBeforeWeeklyOr5hReset(t *testing.T) {
 		t.Fatalf("expected 14%% candidate with 2h until Weekly Reset to be unlocked as Eligible for Last-Mile Drain, got %+v", cands)
 	}
 }
+
+func TestOnboarding_SyncAppStorageAndAutoDismissOnSwitch(t *testing.T) {
+	tmp := t.TempDir()
+	appStorage := filepath.Join(tmp, "app_storage.json")
+
+	// Seed existing app_storage.json with unrelated keys + old email + legacy jetski key
+	seed := map[string]any{
+		"agy.homeGreeting.next":               1,
+		"agy.onboarding.lastLoginUsername":    "old@example.com",
+		"agy.onboarding.lastLoginIsGcpTos":    "true",
+		"jetski.onboarding.lastLoginUsername": "legacy@example.com",
+		"customLayoutKey":                     "keep_me_intact",
+	}
+	rawSeed, _ := json.MarshalIndent(seed, "", "  ")
+	if err := os.WriteFile(appStorage, rawSeed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := switcher.SyncAppStorageOnboardingEmail(appStorage, "Next.Account@example.com")
+	if err != nil || !changed {
+		t.Fatalf("expected SyncAppStorageOnboardingEmail changed=true err=nil, got changed=%v err=%v", changed, err)
+	}
+
+	// Second call with same email must be a no-op (changed=false)
+	changed2, err2 := switcher.SyncAppStorageOnboardingEmail(appStorage, "next.account@example.com")
+	if err2 != nil || changed2 {
+		t.Fatalf("expected idempotent no-op changed=false, got changed=%v err=%v", changed2, err2)
+	}
+
+	afterRaw, _ := os.ReadFile(appStorage)
+	var afterMap map[string]any
+	if err := json.Unmarshal(afterRaw, &afterMap); err != nil {
+		t.Fatalf("invalid app_storage.json after sync: %v", err)
+	}
+	if afterMap["agy.onboarding.lastLoginUsername"] != "next.account@example.com" {
+		t.Fatalf("unexpected lastLoginUsername: %v", afterMap["agy.onboarding.lastLoginUsername"])
+	}
+	if afterMap["agy.onboarding.lastLoginIsGcpTos"] != "false" {
+		t.Fatalf("unexpected lastLoginIsGcpTos: %v", afterMap["agy.onboarding.lastLoginIsGcpTos"])
+	}
+	if _, hasLegacy := afterMap["jetski.onboarding.lastLoginUsername"]; hasLegacy {
+		t.Fatal("expected legacy jetski.onboarding.lastLoginUsername removed")
+	}
+	if afterMap["customLayoutKey"] != "keep_me_intact" {
+		t.Fatal("expected unrelated keys in app_storage.json preserved intact")
+	}
+
+	// Corrupt file must NOT be overwritten
+	corruptPath := filepath.Join(tmp, "corrupt_storage.json")
+	_ = os.WriteFile(corruptPath, []byte("{corrupt_json"), 0o644)
+	if _, cErr := switcher.SyncAppStorageOnboardingEmail(corruptPath, "next@example.com"); cErr == nil {
+		t.Fatal("expected error when app_storage.json is corrupt rather than clobbering file")
+	}
+
+	// Verify Engine SwitchManual updates app_storage.json BEFORE hot-swap AND invokes DismissOnboarding!
+	storeDir := filepath.Join(tmp, "store")
+	vStore := vault.NewMultiStore([]string{storeDir})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "switched.target@example.com",
+		AccessToken:  "ya29.tok",
+		RefreshToken: "1//rt_tok",
+		Tier:         "PRO",
+		ExpiresIn:    3600,
+		Expiry:       time.Now().Add(time.Hour),
+	})
+
+	dismissCh := make(chan struct{}, 1)
+	var storageEmailAtHotSwap string
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		AppStoragePath:   appStorage,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(ctx context.Context, targetEmail string) (string, bool, error) {
+			b, _ := os.ReadFile(appStorage)
+			var m map[string]any
+			_ = json.Unmarshal(b, &m)
+			storageEmailAtHotSwap, _ = m["agy.onboarding.lastLoginUsername"].(string)
+			return targetEmail, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "old@example.com"}
+		},
+		DismissOnboarding: func(ctx context.Context) (int, error) {
+			select {
+			case dismissCh <- struct{}{}:
+			default:
+			}
+			return 1, nil
+		},
+	})
+
+	res, swErr := eng.SwitchManual(context.Background(), "switched.target@example.com")
+	if swErr != nil || res.ToEmail != "switched.target@example.com" {
+		t.Fatalf("SwitchManual failed: res=%+v err=%v", res, swErr)
+	}
+	if storageEmailAtHotSwap != "switched.target@example.com" {
+		t.Fatalf("expected app_storage.json updated BEFORE HotSwapLS/RecycleLS, got %q", storageEmailAtHotSwap)
+	}
+	select {
+	case <-dismissCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected DismissOnboarding to be triggered after switch")
+	}
+}

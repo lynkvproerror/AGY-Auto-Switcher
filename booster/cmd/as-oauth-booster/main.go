@@ -119,18 +119,28 @@ func main() {
 		os.Exit(1)
 	}
 
+	var swEngine *switcher.Engine
 	flowMgr := oauthflow.NewManager(oauthflow.Config{
 		ClientID:     creds.ClientID,
 		ClientSecret: creds.ClientSecret,
 		OnAuthorized: func(acc oauthflow.AuthorizedAccount) error {
-			return vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
 				Email:        acc.Email,
 				AccessToken:  acc.AccessToken,
 				RefreshToken: acc.RefreshToken,
 				IDToken:      acc.IDToken,
 				ExpiresIn:    acc.ExpiresIn,
 				Expiry:       acc.Expiry,
+				Tier:         acc.Tier,
 			})
+			if err == nil && swEngine != nil && acc.Tier == "" {
+				go func(em string) {
+					rCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					_, _ = swEngine.RefreshQuotas(rCtx, em)
+				}(acc.Email)
+			}
+			return err
 		},
 	})
 	defer flowMgr.CancelPending()
@@ -201,7 +211,7 @@ func main() {
 	})
 	go healthMon.Run(watchCtx, 15*time.Minute)
 
-	swEngine := switcher.NewEngine(switcher.EngineDeps{
+	swEngine = switcher.NewEngine(switcher.EngineDeps{
 		Store:        vStore,
 		Config:       cfgStore,
 		Quotas:       quotaStore,

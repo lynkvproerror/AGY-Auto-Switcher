@@ -66,14 +66,21 @@ type cachedVerdict struct {
 
 // ScannerConfig configures the local browser profile discovery and tier-filtered OAuth verifier.
 type ScannerConfig struct {
-	Store          *vault.MultiStore
-	Flow           *oauthflow.Manager
-	Quotas         *switcher.QuotaStore
-	CachePath      string
-	AuxDirs        []string
-	CustomBrowsers []BrowserSpec
-	Refresher      switcher.TokenRefresher
-	OpenProfileURL func(spec BrowserSpec, profileDir string, targetURL string) error
+	Store            *vault.MultiStore
+	Flow             *oauthflow.Manager
+	Quotas           *switcher.QuotaStore
+	CachePath        string
+	AuxDirs          []string
+	CustomBrowsers   []BrowserSpec
+	IncludeWorkspace bool
+	Refresher        switcher.TokenRefresher
+	OpenProfileURL   func(spec BrowserSpec, profileDir string, targetURL string) error
+}
+
+// IsPersonalGmail returns true if email belongs to consumer @gmail.com or @googlemail.com.
+func IsPersonalGmail(email string) bool {
+	em := strings.ToLower(strings.TrimSpace(email))
+	return strings.HasSuffix(em, "@gmail.com") || strings.HasSuffix(em, "@googlemail.com")
 }
 
 // Scanner coordinates local browser profile scanning and tier-gated account onboarding.
@@ -287,6 +294,9 @@ func (sc *Scanner) loadAuxRefreshTokens(skipEmails map[string]bool) map[string]s
 			if em == "" || skipEmails[em] || out[em] != "" {
 				continue
 			}
+			if !sc.cfg.IncludeWorkspace && !IsPersonalGmail(em) {
+				continue
+			}
 			rt := ""
 			if tok, ok := obj["token"].(map[string]any); ok {
 				rt, _ = tok["refresh_token"].(string)
@@ -352,6 +362,9 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 	profilesScanned := 0
 
 	recordFound := func(cand rawFoundAccount) {
+		if !sc.cfg.IncludeWorkspace && !IsPersonalGmail(cand.email) {
+			return
+		}
 		prev, exists := bestByEmail[cand.email]
 		if !exists {
 			bestByEmail[cand.email] = cand

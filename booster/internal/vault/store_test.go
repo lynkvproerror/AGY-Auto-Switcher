@@ -177,7 +177,24 @@ func TestMultiStore_IgnoresAccTmpFilesAndCleansStaleTemps(t *testing.T) {
 	if _, statErr := os.Stat(staleDup); !os.IsNotExist(statErr) {
 		t.Fatalf("expected %s removed", staleDup)
 	}
-	if _, statErr := os.Stat(filepath.Join(storeDir, "real.account@example.com.json")); err != nil {
-		t.Fatalf("canonical account file must remain intact: %v", statErr)
+	if _, statErr := os.Stat(filepath.Join(storeDir, "real.account@example.com.json")); err != nil || statErr != nil {
+		t.Fatalf("canonical account file must remain intact: %v / %v", err, statErr)
+	}
+}
+
+func TestDiscoverProductionStores_SingleCanonicalRepoStore(t *testing.T) {
+	t.Setenv("AS_DATA_DIR", "")
+	repoRoot := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repoRoot, "accounts_store", "antigravity"), 0o755)
+	_ = os.MkdirAll(filepath.Join(repoRoot, "release_pkg", "accounts_store", "antigravity"), 0o755)
+	_ = os.WriteFile(filepath.Join(repoRoot, "go.mod"), []byte("module demo\n"), 0o644)
+
+	stores := vault.DiscoverProductionStores(repoRoot)
+	if len(stores) != 1 {
+		t.Fatalf("expected exactly 1 canonical repo store without legacy duplicates, got %d: %v", len(stores), stores)
+	}
+	want, _ := filepath.Abs(filepath.Join(repoRoot, "accounts_store", "antigravity"))
+	if stores[0] != want {
+		t.Fatalf("expected %s, got %s", want, stores[0])
 	}
 }

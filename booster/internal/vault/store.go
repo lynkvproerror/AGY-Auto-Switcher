@@ -93,9 +93,8 @@ type MultiStore struct {
 	storeDirs []string
 }
 
-// DiscoverProductionStores detects all production AS Auto Switcher Antigravity store directories,
-// matching internal/core/storage.ResolveRootStoreDir (AS_DATA_DIR, repo-root accounts_store when go.mod exists,
-// portable release_pkg/accounts_store, and MSI install root).
+// DiscoverProductionStores resolves the single canonical production Antigravity account store directory
+// (eliminating redundant legacy release_pkg and old MSI mirror directories).
 func DiscoverProductionStores(repoRoot string) []string {
 	var dirs []string
 	seen := map[string]bool{}
@@ -111,35 +110,31 @@ func DiscoverProductionStores(repoRoot string) []string {
 		}
 	}
 
-	// 0. Explicit AS_DATA_DIR override if configured in environment
+	// 1. Explicit AS_DATA_DIR override if configured in environment
 	if envData := strings.TrimSpace(os.Getenv("AS_DATA_DIR")); envData != "" {
 		add(filepath.Join(envData, "accounts_store", "antigravity"))
+		return dirs
 	}
 
-	// 1. Repo-root store (selected by AS_Auto_Switcher's findRepoAccountsStore when go.mod or accounts_store exists at repoRoot)
-	hasGoMod := false
-	if st, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err == nil && !st.IsDir() {
-		hasGoMod = true
-	}
-	hasRootStore := false
-	if st, err := os.Stat(filepath.Join(repoRoot, "accounts_store")); err == nil && st.IsDir() {
-		hasRootStore = true
-	}
-	if hasGoMod || hasRootStore {
-		add(filepath.Join(repoRoot, "accounts_store", "antigravity"))
-	}
-
-	// 2. Portable release_pkg store
-	add(filepath.Join(repoRoot, "release_pkg", "accounts_store", "antigravity"))
-
-	// 3. Installed MSI store under %LOCALAPPDATA%\Programs\AS_Auto_Switcher (if installed)
-	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
-		msiRoot := filepath.Join(localApp, "Programs", "AS_Auto_Switcher")
-		if st, err := os.Stat(msiRoot); err == nil && st.IsDir() {
-			add(filepath.Join(msiRoot, "accounts_store", "antigravity"))
+	// 2. Canonical repo-root store (single source of truth)
+	if strings.TrimSpace(repoRoot) != "" {
+		hasRepoMarker := false
+		for _, marker := range []string{"go.mod", "booster", "accounts_store"} {
+			if _, err := os.Stat(filepath.Join(repoRoot, marker)); err == nil {
+				hasRepoMarker = true
+				break
+			}
+		}
+		if hasRepoMarker {
+			add(filepath.Join(repoRoot, "accounts_store", "antigravity"))
+			return dirs
 		}
 	}
 
+	// 3. Standalone fallback only when running outside a repo workspace
+	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+		add(filepath.Join(localApp, "Programs", "AGY_Auto_Switcher", "accounts_store", "antigravity"))
+	}
 	return dirs
 }
 

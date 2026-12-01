@@ -130,8 +130,8 @@ func TestRepoRootStoreAndTimelineDiscovery(t *testing.T) {
 	if !hasPath(stores, rootStore) {
 		t.Fatalf("expected DiscoverProductionStores to include repo-root store %s, got %v", rootStore, stores)
 	}
-	if !hasPath(stores, pkgStore) {
-		t.Fatalf("expected DiscoverProductionStores to include release_pkg store %s, got %v", pkgStore, stores)
+	if hasPath(stores, pkgStore) {
+		t.Fatalf("expected DiscoverProductionStores to omit legacy release_pkg store %s, got %v", pkgStore, stores)
 	}
 
 	tDirs := guiwatch.DiscoverTimelineDirs(tmp, stores...)
@@ -140,8 +140,8 @@ func TestRepoRootStoreAndTimelineDiscovery(t *testing.T) {
 	if !hasPath(tDirs, wantRootTimeline) {
 		t.Fatalf("expected DiscoverTimelineDirs to include %s, got %v", wantRootTimeline, tDirs)
 	}
-	if !hasPath(tDirs, wantPkgTimeline) {
-		t.Fatalf("expected DiscoverTimelineDirs to include %s, got %v", wantPkgTimeline, tDirs)
+	if hasPath(tDirs, wantPkgTimeline) {
+		t.Fatalf("expected DiscoverTimelineDirs to omit legacy %s, got %v", wantPkgTimeline, tDirs)
 	}
 }
 

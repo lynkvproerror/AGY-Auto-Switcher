@@ -64,14 +64,6 @@ func discoverSubLogDirs(repoRoot string, subDir string, storeDirs ...string) []s
 	}
 	add(filepath.Join(repoRoot, "logs", subDir))
 	add(filepath.Join(repoRoot, "accounts_store", "logs", subDir))
-	add(filepath.Join(repoRoot, "release_pkg", "accounts_store", "logs", subDir))
-	add(filepath.Join(repoRoot, "release_pkg", "logs", subDir))
-	add(filepath.Join(repoRoot, "sandbox_runtime", "logs", subDir))
-	add(filepath.Join(repoRoot, "sandbox_runtime", "as_data", "logs", subDir))
-	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
-		add(filepath.Join(localApp, "Programs", "AS_Auto_Switcher", "accounts_store", "logs", subDir))
-		add(filepath.Join(localApp, "Programs", "AS_Auto_Switcher", "logs", subDir))
-	}
 	return dirs
 }
 

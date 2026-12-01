@@ -433,12 +433,20 @@ func (s *Server) Handler() http.Handler {
 		var req struct {
 			RawInput string `json:"raw_input"`
 			ProxyURL string `json:"proxy_url"`
+			ProOnly  bool   `json:"pro_only"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dữ liệu JSON không hợp lệ"})
 			return
 		}
-		report := s.flow.BatchImportTokens(r.Context(), req.RawInput, req.ProxyURL)
+		var verifyFn oauthflow.BatchVerifyFunc
+		if s.switcherEngine != nil {
+			proOnly := req.ProOnly
+			verifyFn = func(ctx context.Context, acc oauthflow.AuthorizedAccount) (bool, string, error) {
+				return s.switcherEngine.VerifyAndHydrateImportedAccount(ctx, acc, proOnly)
+			}
+		}
+		report := s.flow.BatchImportWithOptions(r.Context(), req.RawInput, req.ProxyURL, verifyFn)
 		writeJSON(w, http.StatusOK, report)
 	})
 

@@ -294,3 +294,51 @@ func TestStartIndependentProbeSession_ConcurrentWithoutCancelingEachOther(t *tes
 	}
 }
 
+func TestExtractCandidateRefreshTokens_AllFormatsAndProOnlyBatchImport(t *testing.T) {
+	rawMulti := `
+# 1. MMO pipe & quad-dash formats
+user1@gmail.com|secretPass|1//valid_acc1_01234567890123456789
+user2@gmail.com----pass----1//valid_acc2_01234567890123456789
+# 2. URL-encoded query string
+https://localhost/cb?refresh_token=1%2F%2Fvalid_urlenc_0123456789012345&state=xyz
+# 3. Concatenated camelCase & snake_case JSON
+{"refreshToken": "1//valid_camel_01234567890123456789"}
+{"nested": {"rt": "1//valid_shortkey_012345678901234"}}
+`
+	toks := oauthflow.ExtractCandidateRefreshTokens(rawMulti)
+	if len(toks) != 5 {
+		t.Fatalf("expected 5 extracted multi-format tokens, got %d: %v", len(toks), toks)
+	}
+
+	// Base64 JSON blob test
+	b64Input := "eyJhY2NvdW50cyI6W3sicmVmcmVzaFRva2VuIjoiMS8vdmFsaWRfYjY0XzAxMjM0NTY3ODkwMTIzNDU2NzgifV19"
+	b64Toks := oauthflow.ExtractCandidateRefreshTokens(b64Input)
+	if len(b64Toks) != 1 || b64Toks[0] != "1//valid_b64_0123456789012345678" {
+		t.Fatalf("expected Base64 JSON token extraction, got %v", b64Toks)
+	}
+
+	// BatchImportWithOptions Pro-only filter test
+	mockSrv := newMockGoogleServer(t)
+	defer mockSrv.Close()
+
+	mgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "mock-client-id.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-mock_secret_28_chars_12345678",
+		TokenURL:     mockSrv.URL + "/token",
+		UserInfoURL:  mockSrv.URL + "/userinfo",
+	})
+
+	report := mgr.BatchImportWithOptions(context.Background(), "1//valid_acc1\n1//valid_acc2", "", func(ctx context.Context, acc oauthflow.AuthorizedAccount) (bool, string, error) {
+		if acc.Email == "acc1@gmail.com" {
+			return true, "PRO", nil
+		}
+		return false, "Gói FREE — đã tự động bỏ qua", nil
+	})
+	if len(report.Imported) != 1 || report.Imported[0].Email != "acc1@gmail.com" {
+		t.Fatalf("expected only PRO acc1@gmail.com imported, got %+v", report.Imported)
+	}
+	if len(report.Skipped) != 1 || report.Skipped[0].Email != "acc2@gmail.com" {
+		t.Fatalf("expected FREE acc2@gmail.com in Skipped, got %+v", report.Skipped)
+	}
+}
+

@@ -75,9 +75,9 @@ func TestScanner_ScanAuxTokensSignalRankingAndProOnlyProbe(t *testing.T) {
 		auth := r.Header.Get("Authorization")
 		switch auth {
 		case "Bearer ya29.code_pro_cand":
-			_ = json.NewEncoder(w).Encode(map[string]any{"email": "high.cand@example.com", "name": "Pro Cand"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "high.cand@gmail.com", "name": "Pro Cand"})
 		case "Bearer ya29.code_free_cand":
-			_ = json.NewEncoder(w).Encode(map[string]any{"email": "med.cand@example.com", "name": "Free Cand"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "med.cand@gmail.com", "name": "Free Cand"})
 		default:
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 		}
@@ -130,17 +130,19 @@ func TestScanner_ScanAuxTokensSignalRankingAndProOnlyProbe(t *testing.T) {
 				"Default":    map[string]any{"name": "Connected", "user_name": "connected@gmail.com"},
 				"Profile 8":  map[string]any{"name": "AuxFree", "user_name": "auxfree@gmail.com"},
 				"Profile 9":  map[string]any{"name": "AuxPro", "user_name": "auxpro@gmail.com"},
-				"Profile 60": map[string]any{"name": "MedCand", "user_name": "med.cand@example.com"},
-				"Profile 61": map[string]any{"name": "HighCand", "user_name": "high.cand@example.com"},
+				"Profile 52": map[string]any{"name": "WsAdmin", "user_name": "admin@workspace-corp.co"},
+				"Profile 53": map[string]any{"name": "WsStaff", "user_name": "staff@workspace-corp.co"},
+				"Profile 60": map[string]any{"name": "MedCand", "user_name": "med.cand@gmail.com"},
+				"Profile 61": map[string]any{"name": "HighCand", "user_name": "high.cand@gmail.com"},
 				"Profile 97": map[string]any{"name": "LowCand", "user_name": "low@gmail.com"},
 			},
 		},
 	})
-	// high.cand@example.com also appears as secondary account in Default -> scanner MUST still pick Profile 61 (its primary profile)!
+	// high.cand@gmail.com also appears as secondary account in Default -> scanner MUST still pick Profile 61 (its primary profile)!
 	writeJSONFile(t, filepath.Join(chromeUD, "Default", "Preferences"), map[string]any{
 		"account_info": []map[string]any{
 			{"email": "connected@gmail.com"},
-			{"email": "high.cand@example.com"},
+			{"email": "high.cand@gmail.com"},
 		},
 	})
 	for _, pd := range []string{"Profile 8", "Profile 9", "Profile 60", "Profile 61", "Profile 97"} {
@@ -212,21 +214,27 @@ func TestScanner_ScanAuxTokensSignalRankingAndProOnlyProbe(t *testing.T) {
 	for _, c := range snap.Candidates {
 		candByEmail[c.Email] = c
 	}
-	highCand, ok := candByEmail["high.cand@example.com"]
+	highCand, ok := candByEmail["high.cand@gmail.com"]
 	if !ok || highCand.ProfileDir != "Profile 61" || highCand.SignalLevel != "high" {
-		t.Fatalf("expected high.cand@example.com on Profile 61 with high signal, got %+v", highCand)
+		t.Fatalf("expected high.cand@gmail.com on Profile 61 with high signal, got %+v", highCand)
 	}
-	medCand, ok := candByEmail["med.cand@example.com"]
+	medCand, ok := candByEmail["med.cand@gmail.com"]
 	if !ok || medCand.ProfileDir != "Profile 60" || medCand.SignalLevel != "medium" {
-		t.Fatalf("expected med.cand@example.com on Profile 60 with medium signal, got %+v", medCand)
+		t.Fatalf("expected med.cand@gmail.com on Profile 60 with medium signal, got %+v", medCand)
 	}
 	freeAux, ok := candByEmail["auxfree@gmail.com"]
 	if !ok || freeAux.Verdict != "skipped_free" {
 		t.Fatalf("expected auxfree@gmail.com verdict skipped_free, got %+v", freeAux)
 	}
+	if _, wsFound := candByEmail["admin@workspace-corp.co"]; wsFound {
+		t.Fatal("expected Workspace domain admin@workspace-corp.co to be skipped by Gmail-only scanner")
+	}
+	if _, wsFound2 := candByEmail["staff@workspace-corp.co"]; wsFound2 {
+		t.Fatal("expected Workspace domain staff@workspace-corp.co to be skipped by Gmail-only scanner")
+	}
 
-	// 3. Probe high + medium candidates concurrently ("high.cand@example.com" -> PRO, "med.cand@example.com" -> FREE)
-	launched, err := sc.ProbeEmails([]string{"high.cand@example.com", "med.cand@example.com"}, "")
+	// 3. Probe high + medium candidates concurrently ("high.cand@gmail.com" -> PRO, "med.cand@gmail.com" -> FREE)
+	launched, err := sc.ProbeEmails([]string{"high.cand@gmail.com", "med.cand@gmail.com"}, "")
 	if err != nil || len(launched) != 2 {
 		t.Fatalf("ProbeEmails failed: launched=%d err=%v", len(launched), err)
 	}
@@ -263,11 +271,11 @@ func TestScanner_ScanAuxTokensSignalRankingAndProOnlyProbe(t *testing.T) {
 	for _, c := range credsAfter {
 		afterMap[c.Email] = true
 	}
-	if !afterMap["high.cand@example.com"] {
-		t.Fatal("expected PRO candidate high.cand@example.com to be saved in MultiStore")
+	if !afterMap["high.cand@gmail.com"] {
+		t.Fatal("expected PRO candidate high.cand@gmail.com to be saved in MultiStore")
 	}
-	if afterMap["med.cand@example.com"] {
-		t.Fatal("expected FREE candidate med.cand@example.com NOT to be saved in MultiStore")
+	if afterMap["med.cand@gmail.com"] {
+		t.Fatal("expected FREE candidate med.cand@gmail.com NOT to be saved in MultiStore")
 	}
 
 	stAfter := sc.Status()
@@ -275,10 +283,10 @@ func TestScanner_ScanAuxTokensSignalRankingAndProOnlyProbe(t *testing.T) {
 	for _, c := range stAfter.Candidates {
 		afterCands[c.Email] = c
 	}
-	if afterCands["high.cand@example.com"].Verdict != "added_pro" {
-		t.Fatalf("expected added_pro verdict, got %+v", afterCands["high.cand@example.com"])
+	if afterCands["high.cand@gmail.com"].Verdict != "added_pro" {
+		t.Fatalf("expected added_pro verdict, got %+v", afterCands["high.cand@gmail.com"])
 	}
-	if afterCands["med.cand@example.com"].Verdict != "skipped_free" {
-		t.Fatalf("expected skipped_free verdict, got %+v", afterCands["med.cand@example.com"])
+	if afterCands["med.cand@gmail.com"].Verdict != "skipped_free" {
+		t.Fatalf("expected skipped_free verdict, got %+v", afterCands["med.cand@gmail.com"])
 	}
 }

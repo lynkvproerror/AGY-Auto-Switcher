@@ -3,6 +3,7 @@ package oauthflow
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,7 +36,7 @@ var defaultScopes = []string{
 	"https://www.googleapis.com/auth/aicode",
 }
 
-var reRefreshTokenCandidate = regexp.MustCompile(`1//[A-Za-z0-9_-]{20,}`)
+var reRefreshTokenCandidate = regexp.MustCompile(`1//[A-Za-z0-9._-]{20,}|1/[A-Za-z0-9._-]{25,}`)
 
 // Config configures the Antigravity OAuth2 flow manager.
 type Config struct {
@@ -51,6 +52,7 @@ type Config struct {
 type AuthorizedAccount struct {
 	Email        string    `json:"email"`
 	DisplayName  string    `json:"display_name,omitempty"`
+	Tier         string    `json:"tier,omitempty"`
 	AccessToken  string    `json:"access_token"`
 	RefreshToken string    `json:"refresh_token"`
 	IDToken      string    `json:"id_token,omitempty"`
@@ -73,9 +75,19 @@ type FailedImport struct {
 	Reason       string `json:"reason"`
 }
 
+// SkippedImport records an account skipped by a tier filter (e.g., FREE or 403 when Pro-only is active).
+type SkippedImport struct {
+	Email  string `json:"email"`
+	Reason string `json:"reason"`
+}
+
+// BatchVerifyFunc inspects a verified AuthorizedAccount and returns whether to import it plus tier/reason detail.
+type BatchVerifyFunc func(ctx context.Context, acc AuthorizedAccount) (keep bool, detail string, err error)
+
 // BatchImportReport summarizes a batch refresh_token import run.
 type BatchImportReport struct {
 	Imported []AuthorizedAccount `json:"imported"`
+	Skipped  []SkippedImport     `json:"skipped,omitempty"`
 	Failed   []FailedImport      `json:"failed"`
 }
 
@@ -700,13 +712,32 @@ func (m *Manager) fetchUserInfo(ctx context.Context, client *http.Client, access
 	return info, nil
 }
 
+func isRefreshTokenJSONKey(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "refresh_token", "refreshtoken", "refresh-token", "rt":
+		return true
+	default:
+		return false
+	}
+}
+
+func maybeUnescapeTokenString(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "%2F") || strings.Contains(s, "%2f") {
+		if dec, err := url.QueryUnescape(s); err == nil && strings.TrimSpace(dec) != "" {
+			return strings.TrimSpace(dec)
+		}
+	}
+	return s
+}
+
 func collectRefreshTokensFromJSON(v any, out *[]string) {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, val := range x {
-			if strings.EqualFold(k, "refresh_token") {
+			if isRefreshTokenJSONKey(k) {
 				if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
-					*out = append(*out, strings.TrimSpace(s))
+					*out = append(*out, maybeUnescapeTokenString(s))
 				}
 			} else {
 				collectRefreshTokensFromJSON(val, out)
@@ -719,35 +750,95 @@ func collectRefreshTokensFromJSON(v any, out *[]string) {
 	}
 }
 
-func extractCandidateRefreshTokens(raw string) []string {
+func tryDecodeBase64Payload(s string) string {
+	t := strings.TrimSpace(s)
+	if len(t) < 24 || strings.ContainsAny(t, " \t\r\n{}|:") {
+		return ""
+	}
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		raw, err := enc.DecodeString(t)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		str := string(raw)
+		low := strings.ToLower(str)
+		if strings.Contains(str, "1//") || strings.Contains(str, "1/") || strings.Contains(low, "refresh") {
+			return str
+		}
+	}
+	return ""
+}
+
+// ExtractCandidateRefreshTokens extracts unique Google OAuth refresh_token values across plain lines,
+// delimited MMO exports (pipe/colon/quad-dash/CSV), snake_case & camelCase JSON, concatenated JSON streams,
+// URL-encoded query strings, .env assignments, and Base64-encoded JSON/token blobs.
+func ExtractCandidateRefreshTokens(raw string) []string {
 	var candidates []string
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil
 	}
 
-	// Try parsing whole input as JSON first (e.g. Cockpit Tools export array/object)
-	var parsed any
-	if json.Unmarshal([]byte(trimmed), &parsed) == nil {
-		collectRefreshTokensFromJSON(parsed, &candidates)
+	sources := []string{trimmed}
+	if decoded := tryDecodeBase64Payload(trimmed); decoded != "" {
+		sources = append([]string{decoded}, sources...)
 	}
 
-	if len(candidates) == 0 {
-		for _, line := range strings.Split(trimmed, "\n") {
+	for _, src := range sources {
+		// 1. Try streaming JSON decoder (handles single JSON object, JSON array, or multiple concatenated JSON objects)
+		dec := json.NewDecoder(strings.NewReader(src))
+		decodedAnyJSON := false
+		for dec.More() {
+			var v any
+			if err := dec.Decode(&v); err != nil {
+				break
+			}
+			decodedAnyJSON = true
+			collectRefreshTokensFromJSON(v, &candidates)
+		}
+		if decodedAnyJSON && len(candidates) > 0 {
+			break
+		}
+
+		// 2. Scan line-by-line across mixed formats
+		for _, line := range strings.Split(src, "\n") {
 			l := strings.TrimSpace(line)
-			if l == "" || strings.HasPrefix(l, "#") {
+			if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "//") {
 				continue
 			}
+			if b64Line := tryDecodeBase64Payload(l); b64Line != "" {
+				var b64Obj any
+				if json.Unmarshal([]byte(b64Line), &b64Obj) == nil {
+					collectRefreshTokensFromJSON(b64Obj, &candidates)
+					continue
+				}
+				l = b64Line
+			}
+			l = maybeUnescapeTokenString(l)
+
 			var lineObj any
-			if strings.HasPrefix(l, "{") && json.Unmarshal([]byte(l), &lineObj) == nil {
+			if (strings.HasPrefix(l, "{") || strings.HasPrefix(l, "[")) && json.Unmarshal([]byte(l), &lineObj) == nil {
 				collectRefreshTokensFromJSON(lineObj, &candidates)
 				continue
 			}
 			if matches := reRefreshTokenCandidate.FindAllString(l, -1); len(matches) > 0 {
 				candidates = append(candidates, matches...)
-			} else {
-				candidates = append(candidates, l)
+				continue
 			}
+			// Preserve short mock tokens or raw single-token inputs without delimiters
+			cleaned := strings.Trim(l, "\"'`,; ")
+			if strings.HasPrefix(cleaned, "1//") || strings.HasPrefix(cleaned, "1/") || !strings.ContainsAny(cleaned, "|=& ") {
+				candidates = append(candidates, cleaned)
+			}
+		}
+		if len(candidates) > 0 {
+			break
 		}
 	}
 
@@ -772,8 +863,13 @@ func maskTokenPreview(tok string) string {
 
 // BatchImportTokens validates and imports one or more refresh_tokens (or JSON exports) into the vault.
 func (m *Manager) BatchImportTokens(ctx context.Context, rawInput string, proxyURL string) BatchImportReport {
+	return m.BatchImportWithOptions(ctx, rawInput, proxyURL, nil)
+}
+
+// BatchImportWithOptions validates multi-format refresh_tokens in parallel (4 workers) and applies an optional tier filter.
+func (m *Manager) BatchImportWithOptions(ctx context.Context, rawInput string, proxyURL string, verifyFn BatchVerifyFunc) BatchImportReport {
 	var report BatchImportReport
-	tokens := extractCandidateRefreshTokens(rawInput)
+	tokens := ExtractCandidateRefreshTokens(rawInput)
 	if len(tokens) == 0 {
 		report.Failed = append(report.Failed, FailedImport{
 			TokenPreview: "(trống)",
@@ -791,37 +887,88 @@ func (m *Manager) BatchImportTokens(ctx context.Context, rawInput string, proxyU
 		return report
 	}
 
-	for _, rt := range tokens {
-		acc, err := m.RefreshAccessToken(ctx, rt, proxyURL)
-		if err != nil {
-			report.Failed = append(report.Failed, FailedImport{
-				TokenPreview: maskTokenPreview(rt),
-				Reason:       err.Error(),
-			})
-			continue
-		}
+	type slotOutcome struct {
+		imported *AuthorizedAccount
+		skipped  *SkippedImport
+		failed   *FailedImport
+	}
+	outcomes := make([]slotOutcome, len(tokens))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
 
-		uinfo, err := m.fetchUserInfo(ctx, client, acc.AccessToken)
-		if err != nil {
-			report.Failed = append(report.Failed, FailedImport{
-				TokenPreview: maskTokenPreview(rt),
-				Reason:       err.Error(),
-			})
-			continue
-		}
+	for idx, rt := range tokens {
+		wg.Add(1)
+		go func(i int, tokenStr string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 
-		acc.Email = strings.ToLower(strings.TrimSpace(uinfo.Email))
-		acc.DisplayName = strings.TrimSpace(uinfo.Name)
-		if m.cfg.OnAuthorized != nil {
-			if saveErr := m.cfg.OnAuthorized(acc); saveErr != nil {
-				report.Failed = append(report.Failed, FailedImport{
-					TokenPreview: maskTokenPreview(rt),
-					Reason:       saveErr.Error(),
-				})
-				continue
+			acc, rErr := m.RefreshAccessToken(ctx, tokenStr, proxyURL)
+			if rErr != nil {
+				outcomes[i].failed = &FailedImport{
+					TokenPreview: maskTokenPreview(tokenStr),
+					Reason:       rErr.Error(),
+				}
+				return
 			}
+
+			uinfo, uErr := m.fetchUserInfo(ctx, client, acc.AccessToken)
+			if uErr != nil {
+				outcomes[i].failed = &FailedImport{
+					TokenPreview: maskTokenPreview(tokenStr),
+					Reason:       uErr.Error(),
+				}
+				return
+			}
+
+			acc.Email = strings.ToLower(strings.TrimSpace(uinfo.Email))
+			acc.DisplayName = strings.TrimSpace(uinfo.Name)
+
+			if verifyFn != nil {
+				keep, detail, vErr := verifyFn(ctx, acc)
+				if vErr != nil {
+					outcomes[i].failed = &FailedImport{
+						TokenPreview: maskTokenPreview(tokenStr),
+						Reason:       vErr.Error(),
+					}
+					return
+				}
+				if !keep {
+					outcomes[i].skipped = &SkippedImport{
+						Email:  acc.Email,
+						Reason: detail,
+					}
+					return
+				}
+				if detail != "" {
+					acc.Tier = detail
+				}
+			}
+
+			if m.cfg.OnAuthorized != nil {
+				if saveErr := m.cfg.OnAuthorized(acc); saveErr != nil {
+					outcomes[i].failed = &FailedImport{
+						TokenPreview: maskTokenPreview(tokenStr),
+						Reason:       saveErr.Error(),
+					}
+					return
+				}
+			}
+			outcomes[i].imported = &acc
+		}(idx, rt)
+	}
+	wg.Wait()
+
+	for _, o := range outcomes {
+		if o.imported != nil {
+			report.Imported = append(report.Imported, *o.imported)
 		}
-		report.Imported = append(report.Imported, acc)
+		if o.skipped != nil {
+			report.Skipped = append(report.Skipped, *o.skipped)
+		}
+		if o.failed != nil {
+			report.Failed = append(report.Failed, *o.failed)
+		}
 	}
 	return report
 }

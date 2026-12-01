@@ -1446,3 +1446,36 @@ func (e *Engine) Run(ctx context.Context) {
 		}
 	}
 }
+
+// VerifyAndHydrateImportedAccount checks live subscription tier and quota during batch token import,
+// filtering out FREE/403 accounts when proOnly is enabled and hydrating QuotaStore immediately for kept accounts.
+func (e *Engine) VerifyAndHydrateImportedAccount(ctx context.Context, acc oauthflow.AuthorizedAccount, proOnly bool) (bool, string, error) {
+	if e == nil || e.deps.Quotas == nil {
+		return true, acc.Tier, nil
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	defer cancel()
+
+	q, qErr := e.deps.Quotas.FetchAccountQuotaNoSave(qCtx, vault.StoredCredential{
+		Email:        acc.Email,
+		AccessToken:  acc.AccessToken,
+		RefreshToken: acc.RefreshToken,
+		Expiry:       acc.Expiry,
+	}, e.deps.Refresher)
+
+	if proOnly {
+		if qErr != nil || q.IsForbidden {
+			return false, "403 Không hỗ trợ AI Pro — đã bỏ qua", nil
+		}
+		if q.Tier != "PRO" && q.Tier != "ULTRA" {
+			return false, "Gói " + q.Tier + " — đã tự động bỏ qua", nil
+		}
+	}
+
+	if qErr == nil {
+		e.deps.Quotas.Set(q)
+		_ = e.deps.Quotas.SaveToDisk()
+		return true, q.Tier, nil
+	}
+	return true, acc.Tier, nil
+}

@@ -279,10 +279,14 @@
     }
 
     const thrInput = document.getElementById('cfgThresholdPct');
-    if (thrInput) {
-      thrInput.addEventListener('focus', () => { configDirty = true; });
-      thrInput.addEventListener('blur', () => { setTimeout(() => { configDirty = false; }, 400); });
-    }
+    const stratInput = document.getElementById('cfgRankStrategy');
+    [thrInput, stratInput].forEach(el => {
+      if (el) {
+        el.addEventListener('focus', () => { configDirty = true; });
+        el.addEventListener('mousedown', () => { configDirty = true; });
+        el.addEventListener('blur', () => { setTimeout(() => { configDirty = false; }, 450); });
+      }
+    });
 
     function showToast(msg, isErr) {
       const el = document.getElementById('toastBox');
@@ -524,9 +528,13 @@
                 stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
               }
               if (a.priority_hint && a.status !== 'off' && th.status !== 'revoked') {
-                const hintColor = a.priority_hint.startsWith('🔥') ? '#fb923c' : (a.priority_hint.startsWith('⚡') ? '#38bdf8' : '#94a3b8');
-                const hintTitle = 'Áp lực cần đốt trước giờ Reset Tuần: ' + (a.burn_rate_pct_per_day || 0) + '%/ngày · Điểm ưu tiên Smart: ' + (a.smart_score || 0);
-                stBadgeHtml += '<div style="font-size:11px;font-weight:600;color:' + hintColor + ';margin-top:3px;" title="' + hintTitle + '">' + a.priority_hint + '</div>';
+                const isSmartActive = !!(sw.config && sw.config.smart_burn_rate);
+                const hintColor = !isSmartActive
+                  ? '#64748b'
+                  : (a.priority_hint.startsWith('🔥') ? '#fb923c' : (a.priority_hint.startsWith('⚡') ? '#38bdf8' : '#94a3b8'));
+                const displayHint = isSmartActive ? a.priority_hint : ('(' + (a.burn_rate_pct_per_day || 0) + '%/ngày)');
+                const hintTitle = 'Áp lực cần đốt khả dụng trước giờ Reset Tuần: ' + (a.burn_rate_pct_per_day || 0) + '%/ngày · Điểm ưu tiên Smart: ' + (a.smart_score || 0);
+                stBadgeHtml += '<div style="font-size:11px;font-weight:600;color:' + hintColor + ';margin-top:3px;" title="' + hintTitle + '">' + displayHint + '</div>';
               }
 
               const aiCr = a.ai_credits_amount || 0;
@@ -603,7 +611,7 @@
     async function switchAccount(email) {
       switchingBusy = true;
       document.getElementById('btnSmartSwitch').disabled = true;
-      showToast(email ? ('⚡ Đang chuyển sang ' + email + '...') : '⚡ Đang chọn tài khoản có Quota Tuần & 5h cao nhất để chuyển...', false);
+      showToast(email ? ('⚡ Đang chuyển sang ' + email + '...') : '⚡ Đang chọn tài khoản tối ưu nhất theo Chiến lược ưu tiên để chuyển...', false);
       try {
         const res = await fetch('/api/switcher/switch', {
           method: 'POST',

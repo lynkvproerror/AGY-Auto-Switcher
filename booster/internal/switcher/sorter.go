@@ -161,89 +161,177 @@ func compareWindowPair(wkA, fhA, wkB, fhB float64, preferHighWeekly bool) (decid
 	return false, false
 }
 
-func poolWindowDetailsForCandidate(c Candidate, pool string) (pWk, pFh float64, pWkReset, pFhReset string) {
-	switch pool {
-	case PoolModeClaude:
-		return c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset
-	case PoolModeBoth:
-		if math.Min(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction) < math.Min(c.WeeklyFraction, c.FiveHourFraction) {
-			return c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset
-		}
-		return c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset
-	default:
-		return c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset
-	}
+type singlePoolSmartMetrics struct {
+	burnPerDay float64
+	score      float64
+	runwayTier int
+	bottleneck float64
+	hint       string
 }
 
-func computeSmartMetricsAt(c *Candidate, pool string, cfg Config, now time.Time) {
-	pWk, pFh, pWkReset, pFhReset := poolWindowDetailsForCandidate(*c, pool)
-
+func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg Config, now time.Time) singlePoolSmartMetrics {
 	hrsWk := 168.0
 	hasOpenWk := false
-	if tWk, ok := ParseResetTimestamp(pWkReset); ok {
+	if tWk, ok := ParseResetTimestamp(wkReset); ok {
 		hasOpenWk = true
 		hrsWk = tWk.Sub(now).Hours()
 		if hrsWk < 0.5 {
 			hrsWk = 0.5
 		}
 	}
-	burnPerDay := (pWk * 100.0) / (hrsWk / 24.0)
-	c.BurnRatePctPerDay = math.Round(burnPerDay*10) / 10
 
 	hrsFh := math.Inf(1)
-	if tFh, ok := ParseResetTimestamp(pFhReset); ok {
+	if tFh, ok := ParseResetTimestamp(fhReset); ok {
 		hrsFh = tFh.Sub(now).Hours()
 	}
 
-	entryFloor := math.Min(0.50, math.Max(cfg.QuotaThreshold+0.12, 0.32))
-	isLastMileWk := hasOpenWk && hrsWk <= 6.0 && pWk > 0.06 && pFh > 0.06
-	if pFh >= entryFloor || isLastMileWk {
-		c.runwayTier = 1
-	} else {
-		c.runwayTier = 0
+	baseThr := cfg.QuotaThreshold
+	if baseThr <= 0 {
+		baseThr = 0.20
+	}
+	ultFloor := baseThr
+	if cfg.LastMileDrain {
+		ultFloor = math.Min(baseThr, 0.06)
 	}
 
-	score := burnPerDay * (0.85 + 0.15*pFh)
-	if !hasOpenWk && pWk >= 0.999 {
+	usableWk := math.Max(0, wk-ultFloor)
+	burnPerDay := (usableWk * 100.0) / (hrsWk / 24.0)
+	roundedBurn := math.Round(burnPerDay*10) / 10
+
+	bottleneck := math.Min(wk, fh)
+	isLastMileWk := cfg.LastMileDrain && hasOpenWk && hrsWk > 0 && hrsWk <= 6.0 && bottleneck >= 0.12
+	isLastMile5h := cfg.LastMileDrain && hrsFh > 0 && hrsFh <= 0.75 && wk >= math.Max(baseThr+0.15, 0.35) && fh >= 0.12
+
+	exitNow := baseThr
+	if isLastMileWk || isLastMile5h {
+		exitNow = 0.06
+	}
+	sessionRunway := bottleneck - exitNow
+	minRequiredRunway := 0.12
+	if isLastMileWk || isLastMile5h {
+		minRequiredRunway = 0.06
+	}
+	runwayTier := 0
+	if sessionRunway >= minRequiredRunway-1e-6 {
+		runwayTier = 1
+	}
+
+	entryFloor := math.Min(0.50, math.Max(baseThr+0.12, 0.32))
+	score := burnPerDay * (0.85 + 0.15*fh)
+	if !hasOpenWk && wk >= 0.999 {
 		// Gently conserve pristine 100% accounts whose 7-day timer hasn't started yet
 		score *= 0.92
 	}
-	has5hHarvest := hrsFh > 0 && hrsFh <= 1.0 && pFh >= entryFloor && pWk >= entryFloor
+	has5hHarvest := hrsFh > 0 && hrsFh <= 1.0 && runwayTier == 1 && wk >= entryFloor
 	if has5hHarvest {
 		score += 10.0 * (1.0 - hrsFh/1.0)
 	}
 	if isLastMileWk {
-		score += 50.0
+		score += 35.0 + 40.0*math.Max(0, bottleneck-0.06)
 	}
-	c.SmartScore = math.Round(score*100) / 100
+	if runwayTier == 0 {
+		effCap := math.Max(0.005, bottleneck-0.02)
+		score *= effCap / math.Max(entryFloor, 0.32)
+	}
 
+	var hint string
 	switch {
 	case isLastMileWk:
-		c.PriorityHint = "🔥 Vét tuần <6h"
+		hint = "🔥 Vét tuần <6h"
 	case has5hHarvest:
-		c.PriorityHint = fmt.Sprintf("⚡ Vét 5h · %.0f%%/ngày", c.BurnRatePctPerDay)
-	case c.runwayTier == 0 && pFh > 0:
-		c.PriorityHint = fmt.Sprintf("⏳ Hồi 5h · %.0f%%/ngày", c.BurnRatePctPerDay)
-	case !hasOpenWk && pWk >= 0.999:
-		c.PriorityHint = "🛡️ Chưa khui tuần"
-	case c.BurnRatePctPerDay >= 16.0:
-		c.PriorityHint = fmt.Sprintf("🔥 %.1f%%/ngày", c.BurnRatePctPerDay)
+		hint = fmt.Sprintf("⚡ Vét 5h · %.0f%%/ngày", roundedBurn)
+	case runwayTier == 0 && fh < wk && fh > 0:
+		hint = fmt.Sprintf("⏳ Hồi 5h · %.0f%%/ngày", roundedBurn)
+	case runwayTier == 0 && wk <= fh && wk > 0:
+		hint = fmt.Sprintf("⏳ Sát ngưỡng · %.0f%%/ngày", roundedBurn)
+	case !hasOpenWk && wk >= 0.999:
+		hint = "🛡️ Chưa khui tuần"
+	case roundedBurn >= 15.5:
+		hint = fmt.Sprintf("🔥 %.1f%%/ngày", roundedBurn)
 	default:
-		c.PriorityHint = fmt.Sprintf("%.1f%%/ngày", c.BurnRatePctPerDay)
+		hint = fmt.Sprintf("%.1f%%/ngày", roundedBurn)
+	}
+
+	return singlePoolSmartMetrics{
+		burnPerDay: roundedBurn,
+		score:      math.Round(score*100) / 100,
+		runwayTier: runwayTier,
+		bottleneck: bottleneck,
+		hint:       hint,
+	}
+}
+
+func computeSmartMetricsAt(c *Candidate, pool string, cfg Config, now time.Time) {
+	switch pool {
+	case PoolModeClaude:
+		m := computeSinglePoolSmartMetrics(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset, cfg, now)
+		c.BurnRatePctPerDay = m.burnPerDay
+		c.SmartScore = m.score
+		c.runwayTier = m.runwayTier
+		c.PriorityHint = m.hint
+	case PoolModeBoth:
+		mGem := computeSinglePoolSmartMetrics(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset, cfg, now)
+		mCld := computeSinglePoolSmartMetrics(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset, cfg, now)
+		tier := mGem.runwayTier
+		if mCld.runwayTier < tier {
+			tier = mCld.runwayTier
+		}
+		c.runwayTier = tier
+		chosen := mGem
+		if tier == 1 {
+			if mCld.score > mGem.score {
+				chosen = mCld
+			}
+		} else {
+			// When constrained in runwayTier 0, bottleneck across both pools governs survival
+			minBot := math.Min(mGem.bottleneck, mCld.bottleneck)
+			baseThr := cfg.QuotaThreshold
+			if baseThr <= 0 {
+				baseThr = 0.20
+			}
+			entryFloor := math.Min(0.50, math.Max(baseThr+0.12, 0.32))
+			maxBurn := math.Max(mGem.burnPerDay, mCld.burnPerDay)
+			chosen.burnPerDay = maxBurn
+			chosen.score = math.Round((maxBurn*(math.Max(0.005, minBot-0.02)/math.Max(entryFloor, 0.32)))*100) / 100
+			if mCld.bottleneck < mGem.bottleneck {
+				chosen.hint = mCld.hint
+			}
+		}
+		c.BurnRatePctPerDay = chosen.burnPerDay
+		c.SmartScore = chosen.score
+		c.PriorityHint = chosen.hint
+	default:
+		m := computeSinglePoolSmartMetrics(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset, cfg, now)
+		c.BurnRatePctPerDay = m.burnPerDay
+		c.SmartScore = m.score
+		c.runwayTier = m.runwayTier
+		c.PriorityHint = m.hint
 	}
 }
 
 func isCandidateLastMileEligible(c Candidate, pool string, now time.Time) bool {
-	pWk, pFh, pWkReset, _ := poolWindowDetailsForCandidate(c, pool)
-	if pWk <= 0.08 || pFh <= 0.08 {
-		return false
+	check := func(wk, fh float64, wkReset string) bool {
+		if math.Min(wk, fh) < 0.12 {
+			return false
+		}
+		tWk, ok := ParseResetTimestamp(wkReset)
+		if !ok {
+			return false
+		}
+		rem := tWk.Sub(now)
+		return rem > 0 && rem <= 6*time.Hour
 	}
-	tWk, ok := ParseResetTimestamp(pWkReset)
-	if !ok {
-		return false
+	switch pool {
+	case PoolModeClaude:
+		return check(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset)
+	case PoolModeBoth:
+		return (check(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset) ||
+			check(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset)) &&
+			math.Min(c.WeeklyFraction, c.FiveHourFraction) >= 0.12 &&
+			math.Min(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction) >= 0.12
+	default:
+		return check(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset)
 	}
-	rem := tWk.Sub(now)
-	return rem > 0 && rem <= 6*time.Hour
 }
 
 func compareCandidatesForPoolWithConfig(a, b Candidate, cfg Config, pool string) bool {
@@ -364,6 +452,7 @@ func BuildAccountViewsForPool(
 			FiveHourFraction:       fh,
 			ClaudeWeeklyFraction:   cwk,
 			ClaudeFiveHourFraction: cfh,
+			HasClaudeQuota:         q.HasClaudeQuota,
 			MinModelFraction:       minMod,
 			AICreditsAmount:        q.AICreditsAmount,
 			AICreditsMinUse:        q.AICreditsMinUse,

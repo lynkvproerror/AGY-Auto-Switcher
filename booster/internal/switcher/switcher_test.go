@@ -1536,8 +1536,164 @@ func TestSmartBurnRate_PrioritizesExpiringCohortAndAvoids5hPingPong(t *testing.T
 			t.Fatalf("SmartBurnRate rank[%d] = %s (score=%.2f hint=%q), want %s", i, ranked[i].Email, ranked[i].SmartScore, ranked[i].PriorityHint, want)
 		}
 	}
-	if ranked[1].BurnRatePctPerDay < 20.0 || ranked[1].PriorityHint == "" {
-		t.Fatalf("expected cohort-3d to populate BurnRatePctPerDay (>20) and PriorityHint, got %.2f / %q", ranked[1].BurnRatePctPerDay, ranked[1].PriorityHint)
+	if ranked[1].BurnRatePctPerDay < 19.0 || ranked[1].PriorityHint == "" {
+		t.Fatalf("expected cohort-3d to populate BurnRatePctPerDay (>19) and PriorityHint, got %.2f / %q", ranked[1].BurnRatePctPerDay, ranked[1].PriorityHint)
+	}
+}
+
+func TestSmartBurnRate_HardeningEdgeCases(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := switcher.DefaultConfig() // QuotaThreshold = 0.20, SmartBurnRate = true, LastMileDrain = true
+
+	// Part A: Anti-ping-pong against thin Weekly runway (21% wk / 18h left -> only 1% session runway!)
+	// and thin Last-Mile 5h (3h left, wk=30%, 5h=8.5% -> only 2.5% runway above 6% floor!)
+	creds := []vault.StoredCredential{
+		{Email: "active@example.com", Tier: "PRO", Status: "on", RefreshToken: "r0"},
+		{Email: "trap-21wk@example.com", Tier: "PRO", Status: "on", RefreshToken: "r1"},
+		{Email: "trap-lastmile-8pct5h@example.com", Tier: "PRO", Status: "on", RefreshToken: "r2"},
+		{Email: "healthy-3d@example.com", Tier: "PRO", Status: "on", RefreshToken: "r3"},
+	}
+	quotas := map[string]switcher.AccountQuota{
+		"active@example.com": {Email: "active@example.com", WeeklyFraction: 0.10, FiveHourFraction: 0.10},
+		"trap-21wk@example.com": {
+			Email: "trap-21wk@example.com", Tier: "PRO",
+			WeeklyFraction: 0.21, FiveHourFraction: 1.0,
+			WeeklyReset: now.Add(18 * time.Hour).Format(time.RFC3339),
+		},
+		"trap-lastmile-8pct5h@example.com": {
+			Email: "trap-lastmile-8pct5h@example.com", Tier: "PRO",
+			WeeklyFraction: 0.30, FiveHourFraction: 0.085,
+			WeeklyReset:   now.Add(3 * time.Hour).Format(time.RFC3339),
+			FiveHourReset: now.Add(2 * time.Hour).Format(time.RFC3339),
+		},
+		"healthy-3d@example.com": {
+			Email: "healthy-3d@example.com", Tier: "PRO",
+			WeeklyFraction: 0.67, FiveHourFraction: 1.0,
+			HasClaudeQuota: true,
+			WeeklyReset:    now.Add(74 * time.Hour).Format(time.RFC3339),
+		},
+	}
+
+	ranked := switcher.RankCandidates(creds, quotas, nil, "active@example.com", cfg)
+	if len(ranked) == 0 || ranked[0].Email != "healthy-3d@example.com" {
+		t.Fatalf("expected healthy-3d to rank #1 ahead of 1%%-runway and 8.5%%-5h traps, got %+v", ranked)
+	}
+	if !ranked[0].HasClaudeQuota {
+		t.Fatalf("expected HasClaudeQuota to be preserved on Candidate")
+	}
+	for _, c := range ranked {
+		if c.Email == "trap-lastmile-8pct5h@example.com" {
+			t.Fatalf("expected trap-lastmile-8pct5h (5h=8.5%% < 12%% min floor) NOT to be unlocked into primary eligible list")
+		}
+	}
+
+	// Part B: Fallback bottleneck scaling when all accounts are < 20% threshold:
+	// (18% wk, 19% 5h) MUST beat (18% wk, 3% 5h with sooner reset)!
+	fbCreds := []vault.StoredCredential{
+		{Email: "active@example.com", Tier: "PRO", Status: "on", RefreshToken: "f0"},
+		{Email: "choked-3pct5h@example.com", Tier: "PRO", Status: "on", RefreshToken: "f1"},
+		{Email: "usable-19pct5h@example.com", Tier: "PRO", Status: "on", RefreshToken: "f2"},
+	}
+	fbQuotas := map[string]switcher.AccountQuota{
+		"active@example.com":         {Email: "active@example.com", WeeklyFraction: 0.02, FiveHourFraction: 0.02},
+		"choked-3pct5h@example.com":  {Email: "choked-3pct5h@example.com", WeeklyFraction: 0.18, FiveHourFraction: 0.03, WeeklyReset: now.Add(12 * time.Hour).Format(time.RFC3339)},
+		"usable-19pct5h@example.com": {Email: "usable-19pct5h@example.com", WeeklyFraction: 0.18, FiveHourFraction: 0.19, WeeklyReset: now.Add(36 * time.Hour).Format(time.RFC3339)},
+	}
+	fbRanked := switcher.RankCandidates(fbCreds, fbQuotas, nil, "active@example.com", cfg)
+	if len(fbRanked) != 2 || fbRanked[0].Email != "usable-19pct5h@example.com" {
+		t.Fatalf("expected fallback to pick usable-19pct5h ahead of choked-3pct5h, got %+v", fbRanked)
+	}
+
+	// Part C: PoolModeBoth takes max urgency across Gemini & Claude while enforcing min runway across both
+	bothCfg := cfg
+	bothCfg.QuotaPoolMode = switcher.PoolModeBoth
+	bCreds := []vault.StoredCredential{
+		{Email: "active@example.com", Tier: "PRO", Status: "on", RefreshToken: "b0"},
+		{Email: "gem-6d-claude-pristine@example.com", Tier: "PRO", Status: "on", RefreshToken: "b1"},
+		{Email: "gem-2d-urgent-claude-68@example.com", Tier: "PRO", Status: "on", RefreshToken: "b2"},
+	}
+	bQuotas := map[string]switcher.AccountQuota{
+		"active@example.com": {Email: "active@example.com", WeeklyFraction: 0.05, FiveHourFraction: 0.05, ClaudeWeeklyFraction: 0.05, ClaudeFiveHourFraction: 0.05, HasClaudeQuota: true},
+		"gem-6d-claude-pristine@example.com": {
+			Email: "gem-6d-claude-pristine@example.com", WeeklyFraction: 0.72, FiveHourFraction: 1.0,
+			WeeklyReset:          now.Add(148 * time.Hour).Format(time.RFC3339),
+			ClaudeWeeklyFraction: 1.0, ClaudeFiveHourFraction: 1.0, HasClaudeQuota: true,
+		},
+		"gem-2d-urgent-claude-68@example.com": {
+			Email: "gem-2d-urgent-claude-68@example.com", WeeklyFraction: 0.70, FiveHourFraction: 1.0,
+			WeeklyReset:          now.Add(48 * time.Hour).Format(time.RFC3339),
+			ClaudeWeeklyFraction: 0.68, ClaudeFiveHourFraction: 1.0, HasClaudeQuota: true,
+		},
+	}
+	bRanked := switcher.RankCandidates(bCreds, bQuotas, nil, "active@example.com", bothCfg)
+	if len(bRanked) != 2 || bRanked[0].Email != "gem-2d-urgent-claude-68@example.com" {
+		t.Fatalf("expected PoolModeBoth to capture 2-day Gemini urgency (not hide it behind 68%% untouched Claude), got %+v", bRanked)
+	}
+}
+
+func TestLastMileDrain_SubagentHeadroomAndProactiveRescue(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := switcher.DefaultConfig() // QuotaThreshold = 0.20, SmartBurnRate = true, LastMileDrain = true
+
+	// 1. Full multi-subagent headroom preserved during Last-Mile Drain:
+	// 1 root agent + 3 subagents => extraHeadroom = 3 * 0.02 = 0.06 => drainFloor = 0.06 + 0.06 = 0.12 (12%)!
+	qLastMile := switcher.AccountQuota{
+		Email:            "multi-sub@example.com",
+		ProjectID:        "aicode-consumers",
+		WeeklyFraction:   0.105,
+		FiveHourFraction: 0.80,
+		WeeklyReset:      now.Add(3 * time.Hour).Format(time.RFC3339),
+	}
+	// Single agent at 10.5% does NOT switch yet (10.5% > 6%):
+	if _, r1 := switcher.EvaluateAutoSwitchTriggerWithCounts(nil, qLastMile, true, cfg, false, 1, 0); r1 != "" {
+		t.Fatalf("expected single agent at 10.5%% in Last-Mile to keep draining, got %q", r1)
+	}
+	// 1 root + 3 subagents at 10.5% DOES switch safely (10.5% <= 12.0% full subagent cushion!):
+	if _, rMulti := switcher.EvaluateAutoSwitchTriggerWithCounts(nil, qLastMile, true, cfg, false, 1, 3); rMulti == "" {
+		t.Fatalf("expected 1 root + 3 subagents at 10.5%% (<= 12%% Last-Mile multi-agent cushion) to trigger safe switch!")
+	}
+
+	// 2. Proactive Last-Mile Rescue detects expiring <6h background candidate while sitting on a 6-day active account!
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, acc := range []vault.AccountInput{
+		{Email: "long-6d@example.com", AccessToken: "t1", RefreshToken: "r1", Expiry: now.Add(time.Hour), Tier: "PRO"},
+		{Email: "dying-4h@example.com", AccessToken: "t2", RefreshToken: "r2", Expiry: now.Add(time.Hour), Tier: "PRO"},
+	} {
+		if err := vStore.SaveAuthenticatedAccount(acc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{
+		Email: "long-6d@example.com", Tier: "PRO",
+		WeeklyFraction: 0.75, FiveHourFraction: 0.90,
+		WeeklyReset: now.Add(144 * time.Hour).Format(time.RFC3339),
+	})
+	qs.Set(switcher.AccountQuota{
+		Email: "dying-4h@example.com", Tier: "PRO",
+		WeeklyFraction: 0.42, FiveHourFraction: 1.0,
+		WeeklyReset: now.Add(4 * time.Hour).Format(time.RFC3339),
+	})
+	cs := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             cs,
+		Quotas:             qs,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+
+	activeQ, _ := qs.Get("long-6d@example.com")
+	cand, ok := eng.FindProactiveLastMileRescueCandidate("long-6d@example.com", switcher.PoolModeGemini, activeQ, now)
+	if !ok || cand.Email != "dying-4h@example.com" {
+		t.Fatalf("expected FindProactiveLastMileRescueCandidate to select dying-4h@example.com, got ok=%v cand=%+v", ok, cand)
+	}
+
+	// Once switched onto dying-4h@example.com (which is already in Last-Mile), rescue MUST return false (no oscillation!)
+	dyingQ, _ := qs.Get("dying-4h@example.com")
+	if _, ok2 := eng.FindProactiveLastMileRescueCandidate("dying-4h@example.com", switcher.PoolModeGemini, dyingQ, now); ok2 {
+		t.Fatalf("expected FindProactiveLastMileRescueCandidate to return false when active account is already in Last-Mile")
 	}
 }
 

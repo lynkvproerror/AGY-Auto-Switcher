@@ -1041,7 +1041,8 @@ func EvaluateAutoSwitchTriggerWithCounts(
 			base = 0.20
 		}
 		extraHeadroom := math.Max(0, plan.EffectiveThreshold-base)
-		drainFloor := math.Min(0.10, 0.06+extraHeadroom*0.5)
+		// Preserve 100% of multi-agent/subagent headroom so parallel streams never exhaust 0% while waiting for turn boundary
+		drainFloor := math.Min(0.15, 0.06+extraHeadroom)
 		if drainFloor < plan.EffectiveThreshold {
 			plan.EffectiveThreshold = drainFloor
 		}
@@ -1090,6 +1091,71 @@ func IsLastMileDrainWindowAt(quota AccountQuota, effectivePool string, cfg Confi
 	default:
 		return checkOne(quota.WeeklyFraction, quota.WeeklyReset, quota.FiveHourReset)
 	}
+}
+
+// FindProactiveLastMileRescueCandidate checks whether the active session is sitting on a long-horizon account
+// (> 12h until Weekly Reset) while a model-compatible candidate of equal-or-higher tier has entered a < 6h
+// Last-Mile Weekly Reset window with substantial deliverable quota (>= 18%, i.e. >= 12% net above the 6% floor).
+func (e *Engine) FindProactiveLastMileRescueCandidate(
+	activeEmail string,
+	activePool string,
+	activeQuota AccountQuota,
+	now time.Time,
+) (Candidate, bool) {
+	cfg := e.deps.Config.Get()
+	if !cfg.AutoSwitchEnabled || !cfg.SmartBurnRate || !cfg.LastMileDrain {
+		return Candidate{}, false
+	}
+	effPool := ResolveEffectivePool(cfg.QuotaPoolMode, activePool)
+	if IsLastMileDrainWindowAt(activeQuota, effPool, cfg, now) {
+		return Candidate{}, false
+	}
+	activeWkReset := activeQuota.WeeklyReset
+	if effPool == PoolModeClaude {
+		activeWkReset = activeQuota.ClaudeWeeklyReset
+	}
+	if tAct, ok := ParseResetTimestamp(activeWkReset); ok && tAct.Sub(now) <= 12*time.Hour {
+		return Candidate{}, false
+	}
+
+	ranked, err := e.rankCandidates(activeEmail, activePool)
+	if err != nil || len(ranked) == 0 {
+		return Candidate{}, false
+	}
+	var reqModels []string
+	if e.deps.QueryActiveModels != nil {
+		reqModels = e.deps.QueryActiveModels()
+	}
+	qSnap := e.deps.Quotas.Snapshot()
+	activeTier := tierRank(activeQuota.Tier)
+	if activeTier <= 1 && strings.TrimSpace(activeQuota.Tier) == "" {
+		activeTier = tierRank("PRO")
+	}
+
+	for _, cand := range ranked {
+		if tierRank(cand.Tier) < activeTier {
+			continue
+		}
+		if len(reqModels) > 0 {
+			if cq, ok := qSnap[strings.ToLower(strings.TrimSpace(cand.Email))]; ok && !cq.SupportsRequiredModels(reqModels) {
+				continue
+			}
+		}
+		pWk, pFh, pWkReset := cand.WeeklyFraction, cand.FiveHourFraction, cand.WeeklyReset
+		if effPool == PoolModeClaude {
+			pWk, pFh, pWkReset = cand.ClaudeWeeklyFraction, cand.ClaudeFiveHourFraction, cand.ClaudeWeeklyReset
+		}
+		if math.Min(pWk, pFh) < 0.18 {
+			continue
+		}
+		if tWk, ok := ParseResetTimestamp(pWkReset); ok {
+			rem := tWk.Sub(now)
+			if rem > 0 && rem <= 6*time.Hour {
+				return cand, true
+			}
+		}
+	}
+	return Candidate{}, false
 }
 
 // ReconcilePinnedAccount detects when a stale in-memory token refresh callback (AuthClient.onTokenRefreshed)
@@ -1214,6 +1280,7 @@ func (e *Engine) Run(ctx context.Context) {
 	var lastActiveQuotaPoll time.Time
 	var lastActivePollEmail string
 	var lastExpiredBucketCheck time.Time
+	var lastPreemptCheck time.Time
 
 	for {
 		select {
@@ -1263,11 +1330,13 @@ func (e *Engine) Run(ctx context.Context) {
 			quotaStalled := false
 			activeAgents := 1
 			activeSubs := 0
+			idleNow := true
 			if e.deps.IdleGate != nil {
 				gst := e.deps.IdleGate.Status()
 				quotaStalled = gst.QuotaStalled
 				activeAgents = gst.ActiveAgentCount
 				activeSubs = gst.ActiveSubagentCount
+				idleNow = !gst.GateLocked && gst.ActiveAgentCount == 0 && gst.ActiveSubagentCount == 0
 			}
 
 			accQuota, hasQuota := e.deps.Quotas.Get(sum.Email)
@@ -1276,6 +1345,17 @@ func (e *Engine) Run(ctx context.Context) {
 				go func(r string) {
 					_, _ = e.TriggerAutoSwitch(ctx, r)
 				}(reason)
+				continue
+			}
+
+			if idleNow && (lastSw.IsZero() || time.Since(lastSw) >= 5*time.Minute) && time.Since(lastPreemptCheck) >= 3*time.Minute {
+				lastPreemptCheck = time.Now()
+				if rescueCand, ok := e.FindProactiveLastMileRescueCandidate(sum.Email, sum.ActiveModelPool, accQuota, time.Now().UTC()); ok {
+					rescueReason := fmt.Sprintf("cứu hộ quota sắp reset tuần (<6h) trên %s", rescueCand.Email)
+					go func(r string) {
+						_, _ = e.TriggerAutoSwitch(ctx, r)
+					}(rescueReason)
+				}
 			}
 		}
 	}

@@ -28,47 +28,77 @@ if ($agyPids.Count -eq 0) {
 }
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $clsCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ClassNameProperty,
     'Chrome_WidgetWin_1'
 )
-$btnCond = New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-    [System.Windows.Automation.ControlType]::Button
+$btnCond = New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button
+    )),
+    (New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::NameProperty,
+        'Continue'
+    ))
 )
 
+function Test-IsTermsModalContainer($container) {
+    if ($null -eq $container) { return $false }
+    $desc = $container.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    if ($desc.Count -lt 6 -or $desc.Count -gt 120) { return $false }
+    $hasHeading = $false
+    $hasMarker = $false
+    foreach ($el in $desc) {
+        $ct = $el.Current.ControlType.ProgrammaticName
+        $nm = $el.Current.Name
+        if ($ct -eq 'ControlType.Heading' -and
+            ($nm.StartsWith('One last thing before getting started') -or $nm -eq 'Terms of Service & Data Use')) {
+            $hasHeading = $true
+        }
+        if ($ct -eq 'ControlType.Text' -and
+            ($nm -eq 'A few things to know, and a couple settings to review.' -or
+             $nm -eq 'Optimized for you' -or
+             $nm -eq 'Built to help, not hurt' -or
+             $nm -eq 'Terms and Privacy:')) {
+            $hasMarker = $true
+        }
+        if ($hasHeading -and $hasMarker) { return $true }
+    }
+    return $false
+}
+
 $dismissed = 0
-for ($pass = 1; $pass -le 7; $pass++) {
+for ($pass = 1; $pass -le 26; $pass++) {
     $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $clsCond)
     foreach ($w in $wins) {
         if ($agyPids -notcontains $w.Current.ProcessId) { continue }
-        $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-        $hasTermsModal = $false
-        foreach ($el in $all) {
-            $nm = $el.Current.Name
-            if ($nm -like '*One last thing before getting started*' -or
-                $nm -like '*A few things to know, and a couple settings to review*' -or
-                $nm -like '*Terms of Service & Data Use*') {
-                $hasTermsModal = $true
-                break
+        $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+        foreach ($b in $btns) {
+            if (-not $b.Current.IsEnabled) { continue }
+            $cur = $b
+            $matchedModal = $false
+            for ($up = 1; $up -le 6; $up++) {
+                $cur = $walker.GetParent($cur)
+                if ($null -eq $cur -or $cur -eq $w -or $cur -eq $root) { break }
+                if (Test-IsTermsModalContainer $cur) {
+                    $matchedModal = $true
+                    break
+                }
             }
-        }
-        if ($hasTermsModal) {
-            $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-            foreach ($b in $btns) {
-                if ($b.Current.Name -eq 'Continue' -and $b.Current.IsEnabled) {
-                    $pat = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-                    if ($null -ne $pat) {
-                        $pat.Invoke()
-                        $dismissed++
-                        break
-                    }
+            if ($matchedModal) {
+                $pat = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                if ($null -ne $pat) {
+                    $pat.Invoke()
+                    $dismissed++
+                    break
                 }
             }
         }
     }
     if ($dismissed -gt 0) { break }
-    if ($pass -lt 7) { Start-Sleep -Milliseconds 450 }
+    if ($pass -lt 26) { Start-Sleep -Milliseconds 550 }
 }
 Write-Output $dismissed
 `

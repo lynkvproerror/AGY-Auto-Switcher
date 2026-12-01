@@ -1516,7 +1516,7 @@ func (e *Engine) syncOnboardingState(email string, triggerUIA bool) {
 	if triggerUIA && e.deps.DismissOnboarding != nil {
 		dismissFn := e.deps.DismissOnboarding
 		go func() {
-			dCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			dCtx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 			defer cancel()
 			_, _ = dismissFn(dCtx)
 		}()

@@ -31,6 +31,7 @@ type AccountQuota struct {
 	IsForbidden            bool      `json:"is_forbidden,omitempty"`
 	TosBlocked             bool      `json:"tos_blocked,omitempty"`
 	ErrorMessage           string    `json:"error_message,omitempty"`
+	ValidationURL          string    `json:"validation_url,omitempty"`
 	SupportedModels        []string  `json:"supported_models,omitempty"`
 	UnsupportedModels      []string  `json:"unsupported_models,omitempty"`
 	LastUpdated            time.Time `json:"last_updated,omitempty"`
@@ -120,6 +121,7 @@ type Candidate struct {
 	IsActive               bool      `json:"is_active"`
 	Eligible               bool      `json:"eligible"`
 	SkipReason             string    `json:"skip_reason,omitempty"`
+	ValidationURL          string    `json:"validation_url,omitempty"`
 	runwayTier             int
 }
 
@@ -525,6 +527,7 @@ func BuildAccountViewsForPool(
 			LastUpdated:            q.LastUpdated,
 			IsActive:               email == activeNorm,
 			Eligible:               true,
+			ValidationURL:          q.ValidationURL,
 		}
 
 		computeSmartMetricsAt(&cand, pool, cfg, now)

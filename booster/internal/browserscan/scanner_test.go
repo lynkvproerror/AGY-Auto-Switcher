@@ -290,3 +290,54 @@ func TestScanner_ScanAuxTokensSignalRankingAndProOnlyProbe(t *testing.T) {
 		t.Fatalf("expected skipped_free verdict, got %+v", afterCands["med.cand@gmail.com"])
 	}
 }
+
+func TestOpenURLForEmail_MatchesConnectedAccountProfile(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "verify.conn@example.com",
+		AccessToken:  "ya29.conn",
+		RefreshToken: "1//rt_conn",
+		ExpiresIn:    3600,
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO",
+	})
+
+	chromeUD := filepath.Join(tmp, "ChromeUserData")
+	writeJSONFile(t, filepath.Join(chromeUD, "Local State"), map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 36": map[string]any{
+					"name":      "Verify Profile",
+					"user_name": "verify.conn@example.com",
+				},
+			},
+		},
+	})
+	_ = os.MkdirAll(filepath.Join(chromeUD, "Profile 36"), 0o755)
+
+	var gotBrowser, gotProfile, gotURL string
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:            vStore,
+		IncludeWorkspace: true,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: true},
+		},
+		OpenProfileURL: func(spec browserscan.BrowserSpec, profileDir string, targetURL string) error {
+			gotBrowser = spec.Name
+			gotProfile = profileDir
+			gotURL = targetURL
+			return nil
+		},
+	})
+
+	// Even WITHOUT calling sc.Scan() beforehand, OpenURLForEmail should discover Profile 36 for the connected account!
+	verifyLink := "https://accounts.google.com/v3/signin/continue?plt=fresh"
+	bName, pDir, matched, err := sc.OpenURLForEmail(context.Background(), "verify.conn@example.com", verifyLink)
+	if err != nil {
+		t.Fatalf("OpenURLForEmail failed: %v", err)
+	}
+	if !matched || bName != "Google Chrome" || pDir != "Profile 36" || gotBrowser != "Google Chrome" || gotProfile != "Profile 36" || gotURL != verifyLink {
+		t.Fatalf("unexpected profile launch: matched=%v bName=%q pDir=%q got=(%q, %q, %q)", matched, bName, pDir, gotBrowser, gotProfile, gotURL)
+	}
+}

@@ -549,12 +549,14 @@
         document.getElementById('draftCount').textContent = drafts.length;
         const freeCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'FREE').length;
         const trialCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'PRO_TRIAL').length;
+        const verifyCnt = list.filter(a => a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required').length;
         const fullPaidCnt = list.length - freeCnt - trialCnt;
         let tierParts = [];
         if (fullPaidCnt > 0 || list.length === 0) tierParts.push(fullPaidCnt + ' PRO');
+        if (verifyCnt > 0) tierParts.push(verifyCnt + ' Cần Verify');
         if (trialCnt > 0) tierParts.push(trialCnt + ' TRIAL');
         if (freeCnt > 0) tierParts.push(freeCnt + ' FREE');
-        const tierLabel = (trialCnt === 0 && freeCnt === 0)
+        const tierLabel = (trialCnt === 0 && freeCnt === 0 && verifyCnt === 0)
           ? (list.length + ' Tài khoản PRO')
           : tierParts.join(' · ');
         document.getElementById('summaryBadge').textContent = drafts.length > 0
@@ -641,9 +643,11 @@
               const toggleLabel = a.status === 'off' ? '▶️ Bật' : '⏸️ Tắt';
               const swBtn = a.is_active
                 ? '<button class="btn-success" disabled style="padding:5px 10px;font-size:12px;">' + (a.status === 'off' ? 'Đang sơ tán' : 'Đang dùng') + '</button>'
-                : (a.status === 'off'
-                    ? '<button class="btn-secondary" disabled style="padding:5px 10px;font-size:12px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
-                    : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>');
+                : (isVerifyReq
+                    ? '<button class="btn-primary" style="padding:5px 10px;font-size:12px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="openVerifyAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc vào thẳng trang Verify của Google &amp; tự động mở khóa 100% Quota">🔐 Mở Verify</button>'
+                    : (a.status === 'off'
+                        ? '<button class="btn-secondary" disabled style="padding:5px 10px;font-size:12px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
+                        : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'));
 
               const tierHtml = isFreeTier
                 ? '<span class="badge badge-danger" title="Antigravity Starter Quota (Gói Free / hết hạn Pro)">FREE ⬇️</span>'
@@ -652,17 +656,22 @@
                     : (tierNorm === 'ULTRA'
                         ? '<span class="badge" style="background:rgba(168,85,247,0.18);border-color:rgba(168,85,247,0.45);color:#e9d5ff;">ULTRA</span>'
                         : '<b style="color:#38bdf8;">' + tierNorm + '</b>'));
-              const claudeCellHtml = (isFreeTier && !a.has_claude_quota)
-                ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Free không được cấp hạn mức Claude·GPT">Không hỗ trợ (Free)</span>'
-                : ((isProTrial && !a.has_claude_quota)
-                    ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
-                    : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status));
+              const gemCellHtml = isVerifyReq
+                ? '<span style="color:#fbbf24;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Gói Pro còn nguyên 100% nhưng đang chờ bấm Verify Google 1 lần">🔐 Bấm &quot;Mở Verify&quot; để mở 100%</span>'
+                : renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status);
+              const claudeCellHtml = isVerifyReq
+                ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;">Chờ mở khóa Verify</span>'
+                : ((isFreeTier && !a.has_claude_quota)
+                    ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Free không được cấp hạn mức Claude·GPT">Không hỗ trợ (Free)</span>'
+                    : ((isProTrial && !a.has_claude_quota)
+                        ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
+                        : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status)));
               const rowClass = a.is_active ? 'active-row' : (a.status === 'off' ? 'disabled-row' : '');
               return '<tr class="' + rowClass + '">' +
                 '<td style="color:#64748b;font-weight:700;white-space:nowrap;">' + (idx + 1) + '</td>' +
                 '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
                 '<td style="white-space:nowrap;">' + tierHtml + '</td>' +
-                '<td>' + renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status) + '</td>' +
+                '<td>' + gemCellHtml + '</td>' +
                 '<td>' + claudeCellHtml + '</td>' +
                 '<td style="white-space:nowrap;">' + aiCrHtml + '</td>' +
                 '<td style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
@@ -750,6 +759,42 @@
         if (btn) {
           btn.disabled = false;
           btn.textContent = '⏱️ Mồi đồng hồ';
+        }
+        lastTbodySignature = '';
+        refreshStatus();
+      }
+    }
+
+    async function openVerifyAccount(email, btnEl) {
+      if (!email) return;
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '⏳ Đang mở...';
+      }
+      showToast('🔐 Đang lấy link xác minh mới nhất từ Google cho ' + email + '...', false);
+      try {
+        const res = await fetch('/api/switcher/open-verify', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ email })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Không thể mở trang xác minh'), true);
+          return;
+        }
+        if (data.already_verified) {
+          showToast('✅ Tài khoản ' + email + ' đã được xác minh xong và mở khóa 100% Quota!', false);
+        } else {
+          const where = data.matched_profile
+            ? (data.browser_name + ' · ' + data.profile_dir)
+            : 'trình duyệt mặc định';
+          showToast('🔐 Đã mở trang Verify của Google cho ' + email + ' trên ' + where + ' — sau khi bạn xác nhận xong, bảng sẽ tự động cập nhật lên 100%!', false);
+        }
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = '🔐 Mở Verify';
         }
         lastTbodySignature = '';
         refreshStatus();

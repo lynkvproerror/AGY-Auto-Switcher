@@ -224,3 +224,63 @@ func TestProTrialJio_RanksBelowPaidProAndBlocksClaudeCarbonNeonSessions(t *testi
 		}
 	}
 }
+
+func TestVerifyRequired_ExtractsValidationURL(t *testing.T) {
+	wantURL := "https://accounts.google.com/v3/signin/continue?plt=AKgnsb_test_token&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    403,
+					"message": "Verify your account to continue.",
+					"details": []map[string]any{
+						{
+							"reason":   "VALIDATION_REQUIRED",
+							"metadata": map[string]any{"validation_url": wantURL},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "verify.url@example.com",
+		AccessToken:  "tok-v",
+		RefreshToken: "rt-v",
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO",
+		Status:       "on",
+	})
+
+	qLogDir := filepath.Join(tmp, "qlog")
+	qs := switcher.NewQuotaStore(qLogDir, srv.URL)
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:             qs,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+
+	_, _ = eng.RefreshQuotas(context.Background(), "")
+	q, ok := eng.GetAccountQuota("verify.url@example.com")
+	if !ok || q.ValidationURL != wantURL {
+		t.Fatalf("expected AccountQuota.ValidationURL=%q, got %+v", wantURL, q)
+	}
+	st := eng.Status()
+	if len(st.Accounts) != 1 || st.Accounts[0].ValidationURL != wantURL {
+		t.Fatalf("expected Candidate.ValidationURL=%q, got %+v", wantURL, st.Accounts)
+	}
+}

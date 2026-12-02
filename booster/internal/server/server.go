@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -354,6 +355,100 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, rep)
+	})
+
+	mux.HandleFunc("/api/switcher/open-verify", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.switcherEngine == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Switcher Engine chưa được khởi tạo"})
+			return
+		}
+		var req struct {
+			Email string `json:"email"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Email) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "thiếu email tài khoản cần xác minh"})
+			return
+		}
+		email := strings.ToLower(strings.TrimSpace(req.Email))
+
+		// Refresh once up front to mint a fresh non-expired plt=... validation_url (or detect if already unlocked!)
+		rCtx, cancelR := context.WithTimeout(r.Context(), 14*time.Second)
+		_, _ = s.switcherEngine.RefreshQuotas(rCtx, email)
+		cancelR()
+
+		q, hasQ := s.switcherEngine.GetAccountQuota(email)
+		if hasQ && !q.IsForbidden {
+			if s.switcherConfig != nil && s.switcherConfig.Get().AutoPrimeTimers {
+				go func() {
+					pCtx, cancelP := context.WithTimeout(context.Background(), 60*time.Second)
+					defer cancelP()
+					_, _ = s.switcherEngine.PrimeUntouchedTimers(pCtx, false)
+				}()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"opened":           false,
+				"already_verified": true,
+				"email":            email,
+				"tier":             q.Tier,
+			})
+			return
+		}
+
+		verifyURL := strings.TrimSpace(q.ValidationURL)
+		if verifyURL == "" {
+			verifyURL = "https://accounts.google.com/AccountChooser?Email=" + url.QueryEscape(email) + "&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini"
+		}
+
+		var browserName, profileDir string
+		matchedProfile := false
+		if s.browserScanner != nil {
+			bName, pDir, matched, openErr := s.browserScanner.OpenURLForEmail(r.Context(), email, verifyURL)
+			if matched && openErr == nil {
+				browserName = bName
+				profileDir = pDir
+				matchedProfile = true
+			}
+		}
+		if !matchedProfile && s.openBrowser != nil {
+			if err := s.openBrowser(verifyURL); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+
+		// Background watcher: poll every 6s for up to 90s so the moment user completes Google Verify in browser,
+		// the account automatically unlocks to 100% and primes its 7-day reset clock with 0 extra clicks!
+		go func(targetEmail string) {
+			for i := 0; i < 15; i++ {
+				time.Sleep(6 * time.Second)
+				pCtx, cancelP := context.WithTimeout(context.Background(), 12*time.Second)
+				_, err := s.switcherEngine.RefreshQuotas(pCtx, targetEmail)
+				cancelP()
+				if err == nil {
+					if qNow, ok := s.switcherEngine.GetAccountQuota(targetEmail); ok && !qNow.IsForbidden {
+						if s.switcherConfig != nil && s.switcherConfig.Get().AutoPrimeTimers {
+							prCtx, cancelPr := context.WithTimeout(context.Background(), 60*time.Second)
+							_, _ = s.switcherEngine.PrimeUntouchedTimers(prCtx, false)
+							cancelPr()
+						}
+						return
+					}
+				}
+			}
+		}(email)
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"opened":           true,
+			"already_verified": false,
+			"email":            email,
+			"browser_name":     browserName,
+			"profile_dir":      profileDir,
+			"matched_profile":  matchedProfile,
+		})
 	})
 
 	mux.HandleFunc("/api/idle-gate/wait-idle", func(w http.ResponseWriter, r *http.Request) {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -254,6 +255,7 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			IsForbidden       bool       `json:"is_forbidden"`
 			TosBlocked        bool       `json:"tos_blocked"`
 			ErrorMessage      string     `json:"error_message"`
+			ValidationURL     string     `json:"validation_url"`
 			SupportedModels   []string   `json:"supported_models"`
 			UnsupportedModels []string   `json:"unsupported_models"`
 			LastUpdated       time.Time  `json:"last_updated"`
@@ -326,6 +328,7 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			IsForbidden:            item.IsForbidden,
 			TosBlocked:             item.TosBlocked,
 			ErrorMessage:           item.ErrorMessage,
+			ValidationURL:          sanitizeGoogleValidationURL(item.ValidationURL),
 			SupportedModels:        append([]string(nil), item.SupportedModels...),
 			UnsupportedModels:      append([]string(nil), item.UnsupportedModels...),
 			LastUpdated:            item.LastUpdated,
@@ -374,6 +377,7 @@ func (qs *QuotaStore) SaveToDisk() error {
 		IsForbidden       bool      `json:"is_forbidden,omitempty"`
 		TosBlocked        bool      `json:"tos_blocked,omitempty"`
 		ErrorMessage      string    `json:"error_message,omitempty"`
+		ValidationURL     string    `json:"validation_url,omitempty"`
 		SupportedModels   []string  `json:"supported_models,omitempty"`
 		UnsupportedModels []string  `json:"unsupported_models,omitempty"`
 		LastUpdated       time.Time `json:"last_updated"`
@@ -415,6 +419,7 @@ func (qs *QuotaStore) SaveToDisk() error {
 			IsForbidden:       q.IsForbidden,
 			TosBlocked:        q.TosBlocked,
 			ErrorMessage:      q.ErrorMessage,
+			ValidationURL:     q.ValidationURL,
 			SupportedModels:   q.SupportedModels,
 			UnsupportedModels: q.UnsupportedModels,
 			LastUpdated:       q.LastUpdated,
@@ -511,9 +516,13 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		AvailableCredits        []rawCreditEntry `json:"availableCredits"`
 	}
 	var caResp struct {
-		CloudProject any      `json:"cloudaicompanionProject"`
-		CurrentTier  *rawTier `json:"currentTier"`
-		PaidTier     *rawTier `json:"paidTier"`
+		CloudProject    any       `json:"cloudaicompanionProject"`
+		CurrentTier     *rawTier  `json:"currentTier"`
+		PaidTier        *rawTier  `json:"paidTier"`
+		IneligibleTiers []struct {
+			ReasonCode    string `json:"reasonCode"`
+			ValidationURL string `json:"validationUrl"`
+		} `json:"ineligibleTiers"`
 	}
 	caReq := map[string]any{
 		"mode": "FULL_ELIGIBILITY_CHECK",
@@ -669,8 +678,17 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		rawErr := strings.TrimSpace(string(body))
 		upErr := strings.ToUpper(rawErr)
 		stLabel := "Forbidden"
+		valURL := ""
 		if strings.Contains(upErr, "VALIDATION_REQUIRED") || strings.Contains(upErr, "VERIFY YOUR ACCOUNT") {
 			stLabel = "VerifyRequired"
+			var caFallbackURL string
+			for _, inel := range caResp.IneligibleTiers {
+				if strings.TrimSpace(inel.ValidationURL) != "" {
+					caFallbackURL = inel.ValidationURL
+					break
+				}
+			}
+			valURL = extractGoogleValidationURL(body, caFallbackURL)
 		}
 		q := AccountQuota{
 			Email:           email,
@@ -681,6 +699,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			IsForbidden:     true,
 			Status:          stLabel,
 			ErrorMessage:    rawErr,
+			ValidationURL:   valURL,
 			LastUpdated:     time.Now().UTC(),
 		}
 		qs.Set(q)
@@ -922,6 +941,54 @@ func NormalizeActiveResetTime(rst string, frac float64, window string, refTime t
 		}
 	}
 	return t.Format(time.RFC3339)
+}
+
+func sanitizeGoogleValidationURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "google.com" || strings.HasSuffix(host, ".google.com") {
+		return s
+	}
+	return ""
+}
+
+func extractGoogleValidationURL(errBody []byte, fallbackURL string) string {
+	var parsed struct {
+		Error struct {
+			Details []struct {
+				Metadata map[string]any `json:"metadata"`
+				Links    []struct {
+					URL string `json:"url"`
+				} `json:"links"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(errBody, &parsed) == nil {
+		for _, d := range parsed.Error.Details {
+			if d.Metadata != nil {
+				for _, k := range []string{"validation_url", "validationUrl"} {
+					if v, ok := d.Metadata[k].(string); ok {
+						if clean := sanitizeGoogleValidationURL(v); clean != "" {
+							return clean
+						}
+					}
+				}
+			}
+			for _, lnk := range d.Links {
+				if clean := sanitizeGoogleValidationURL(lnk.URL); clean != "" && strings.Contains(clean, "accounts.google.com") {
+					return clean
+				}
+			}
+		}
+	}
+	return sanitizeGoogleValidationURL(fallbackURL)
 }
 
 func firstNonEmpty(vals ...string) string {

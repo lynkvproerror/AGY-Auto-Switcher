@@ -561,12 +561,14 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 
 	sc.mu.Lock()
 	for em, found := range bestByEmail {
+		// Always cache browser + profile mapping for BOTH connected and unconnected accounts
+		// so 1-click Google Verification ("Mở Verify") can open the exact originating browser profile!
+		sc.specByEm[em] = found.spec
+		sc.profByEm[em] = found.profileDir
 		if connected[em] {
 			alreadyConnCount++
 			continue
 		}
-		sc.specByEm[em] = found.spec
-		sc.profByEm[em] = found.profileDir
 
 		sigLevel, sigReason := inspectHistorySignals(filepath.Join(found.spec.UserDataDir, found.profileDir, "History"))
 		v := sc.verdicts[em]
@@ -787,4 +789,118 @@ func (sc *Scanner) CandidateEmailsBySignal(includeMedium bool) []string {
 		}
 	}
 	return out
+}
+
+// OpenURLForEmail opens targetURL directly inside the local Chromium browser profile signed into email
+// (supporting both connected vault accounts and unconnected candidates without heavy SQLite History scans).
+func (sc *Scanner) OpenURLForEmail(_ context.Context, email string, targetURL string) (browserName string, profileDir string, matched bool, err error) {
+	target := strings.ToLower(strings.TrimSpace(email))
+	if target == "" || strings.TrimSpace(targetURL) == "" {
+		return "", "", false, errors.New("thiếu email hoặc URL cần mở")
+	}
+
+	sc.mu.RLock()
+	spec, hasSpec := sc.specByEm[target]
+	prof := sc.profByEm[target]
+	sc.mu.RUnlock()
+
+	if !hasSpec || prof == "" {
+		if found, ok := sc.findFastProfileForEmail(target); ok {
+			spec = found.spec
+			prof = found.profileDir
+			hasSpec = true
+			sc.mu.Lock()
+			sc.specByEm[target] = spec
+			sc.profByEm[target] = prof
+			sc.mu.Unlock()
+		}
+	}
+
+	if !hasSpec || prof == "" {
+		return "", "", false, nil
+	}
+	if openErr := sc.cfg.OpenProfileURL(spec, prof, targetURL); openErr != nil {
+		return spec.Name, prof, true, openErr
+	}
+	return spec.Name, prof, true, nil
+}
+
+func (sc *Scanner) findFastProfileForEmail(targetEmail string) (rawFoundAccount, bool) {
+	browsers := sc.cfg.CustomBrowsers
+	if len(browsers) == 0 {
+		browsers = discoverInstalledBrowsers()
+	}
+	var best rawFoundAccount
+	foundAny := false
+
+	consider := func(cand rawFoundAccount) {
+		if !strings.EqualFold(cand.email, targetEmail) {
+			return
+		}
+		if !foundAny || (cand.isPrimary && !best.isPrimary) {
+			best = cand
+			foundAny = true
+		}
+	}
+
+	for _, b := range browsers {
+		infoCache := map[string]struct {
+			Name     string `json:"name"`
+			UserName string `json:"user_name"`
+		}{}
+		if rawLS, err := os.ReadFile(filepath.Join(b.UserDataDir, "Local State")); err == nil {
+			var ls struct {
+				Profile struct {
+					InfoCache map[string]struct {
+						Name     string `json:"name"`
+						UserName string `json:"user_name"`
+					} `json:"info_cache"`
+				} `json:"profile"`
+			}
+			if json.Unmarshal(rawLS, &ls) == nil && ls.Profile.InfoCache != nil {
+				infoCache = ls.Profile.InfoCache
+			}
+		}
+
+		profSet := make(map[string]bool)
+		for pd := range infoCache {
+			profSet[pd] = true
+		}
+		if ents, err := os.ReadDir(b.UserDataDir); err == nil {
+			for _, e := range ents {
+				if e.IsDir() {
+					if _, pErr := os.Stat(filepath.Join(b.UserDataDir, e.Name(), "Preferences")); pErr == nil {
+						profSet[e.Name()] = true
+					}
+				}
+			}
+		}
+
+		for pd := range profSet {
+			ic := infoCache[pd]
+			primaryEm := strings.ToLower(strings.TrimSpace(ic.UserName))
+			if strings.EqualFold(primaryEm, targetEmail) {
+				consider(rawFoundAccount{email: primaryEm, spec: b, profileDir: pd, profileName: ic.Name, isPrimary: true})
+				if best.isPrimary {
+					return best, true
+				}
+			}
+			if rawPref, err := os.ReadFile(filepath.Join(b.UserDataDir, pd, "Preferences")); err == nil {
+				var pref struct {
+					AccountInfo []struct {
+						Email string `json:"email"`
+					} `json:"account_info"`
+				}
+				if json.Unmarshal(rawPref, &pref) == nil {
+					for _, ai := range pref.AccountInfo {
+						em := strings.ToLower(strings.TrimSpace(ai.Email))
+						if strings.EqualFold(em, targetEmail) {
+							consider(rawFoundAccount{email: em, spec: b, profileDir: pd, profileName: ic.Name, isPrimary: em == primaryEm})
+						}
+					}
+				}
+			}
+		}
+	}
+	return best, foundAny
 }

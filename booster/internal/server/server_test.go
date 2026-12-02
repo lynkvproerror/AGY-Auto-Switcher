@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"as-oauth-booster/internal/browserscan"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
@@ -571,5 +573,161 @@ func TestServer_PrimeTimersAndConfigPatchEndpoint(t *testing.T) {
 	uiHTML := buf.String()
 	if !strings.Contains(uiHTML, `id="cfgAutoPrime"`) || !strings.Contains(uiHTML, `id="btnPrimeTimers"`) {
 		t.Fatalf("expected #cfgAutoPrime and #btnPrimeTimers in Control Center UI HTML")
+	}
+}
+
+func TestServer_OpenVerifyEndpoint_LaunchesMatchingProfileAndAutoUnlocks(t *testing.T) {
+	var mu sync.Mutex
+	verified := false
+	freshLink := "https://accounts.google.com/v3/signin/continue?plt=fresh_minted_token"
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			mu.Lock()
+			isVer := verified
+			mu.Unlock()
+			if !isVer {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    403,
+						"message": "Verify your account to continue.",
+						"details": []map[string]any{
+							{"reason": "VALIDATION_REQUIRED", "metadata": map[string]any{"validation_url": freshLink}},
+						},
+					},
+				})
+				return
+			}
+			now := time.Now().UTC()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": now.Add(7 * 24 * time.Hour).Format(time.RFC3339), "description": "used"},
+							{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": now.Add(5 * time.Hour).Format(time.RFC3339), "description": "used"},
+						},
+					},
+					{
+						"displayName": "Claude and GPT models",
+						"buckets": []map[string]any{
+							{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": now.Add(7 * 24 * time.Hour).Format(time.RFC3339), "description": "used"},
+							{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": now.Add(5 * time.Hour).Format(time.RFC3339), "description": "used"},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer cloudSrv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "verify.srv@example.com",
+		AccessToken:  "tok-vsrv",
+		RefreshToken: "rt-vsrv",
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO",
+		Status:       "on",
+	})
+
+	chromeUD := filepath.Join(tmp, "ChromeUD")
+	_ = os.MkdirAll(filepath.Join(chromeUD, "Profile 36"), 0o755)
+	lsRaw, _ := json.Marshal(map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 36": map[string]any{"name": "P36", "user_name": "verify.srv@example.com"},
+			},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(chromeUD, "Local State"), lsRaw, 0o644)
+
+	var launchedProfile, launchedURL string
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:            vStore,
+		IncludeWorkspace: true,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: true},
+		},
+		OpenProfileURL: func(_ browserscan.BrowserSpec, profileDir string, targetURL string) error {
+			launchedProfile = profileDir
+			launchedURL = targetURL
+			return nil
+		},
+	})
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), cloudSrv.URL)
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             cfgStore,
+		Quotas:             qs,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetBrowserScanner(sc)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Call POST /api/switcher/open-verify while locked -> opens Profile 36 with freshly minted validation_url
+	resp, err := http.Post(ts.URL+"/api/switcher/open-verify", "application/json", strings.NewReader(`{"email":"verify.srv@example.com"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/open-verify failed: %v %v", resp, err)
+	}
+	var out struct {
+		Opened          bool   `json:"opened"`
+		AlreadyVerified bool   `json:"already_verified"`
+		BrowserName     string `json:"browser_name"`
+		ProfileDir      string `json:"profile_dir"`
+		MatchedProfile  bool   `json:"matched_profile"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	if !out.Opened || out.AlreadyVerified || !out.MatchedProfile || out.ProfileDir != "Profile 36" || launchedProfile != "Profile 36" || launchedURL != freshLink {
+		t.Fatalf("unexpected open-verify response: %+v launched=(%q, %q)", out, launchedProfile, launchedURL)
+	}
+
+	// 2. Once user completes verification in Chrome, calling open-verify returns already_verified=true and unlocks 100% quota!
+	mu.Lock()
+	verified = true
+	mu.Unlock()
+	resp2, err := http.Post(ts.URL+"/api/switcher/open-verify", "application/json", strings.NewReader(`{"email":"verify.srv@example.com"}`))
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second POST /api/switcher/open-verify failed: %v %v", resp2, err)
+	}
+	_ = json.NewDecoder(resp2.Body).Decode(&out)
+	_ = resp2.Body.Close()
+	if !out.AlreadyVerified {
+		t.Fatalf("expected already_verified=true once Google unlocks account, got %+v", out)
+	}
+	qAfter, ok := eng.GetAccountQuota("verify.srv@example.com")
+	if !ok || qAfter.IsForbidden || qAfter.WeeklyFraction < 0.999 {
+		t.Fatalf("expected unlocked 100%% quota after verification, got %+v", qAfter)
+	}
+
+	// 3. Control Center HTML serves openVerifyAccount & Mở Verify UI controls
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil || uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var uiBuf bytes.Buffer
+	_, _ = uiBuf.ReadFrom(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if !strings.Contains(uiBuf.String(), "openVerifyAccount") || !strings.Contains(uiBuf.String(), "Mở Verify") {
+		t.Fatalf("expected Control Center HTML to include openVerifyAccount and Mở Verify button")
 	}
 }

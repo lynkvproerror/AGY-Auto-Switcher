@@ -308,6 +308,14 @@ func (e *Engine) IsActiveEmail(email string) bool {
 	return activeEmail != "" && strings.EqualFold(activeEmail, target)
 }
 
+// GetAccountQuota retrieves the latest cached AccountQuota entry for email from QuotaStore.
+func (e *Engine) GetAccountQuota(email string) (AccountQuota, bool) {
+	if e == nil || e.deps.Quotas == nil {
+		return AccountQuota{}, false
+	}
+	return e.deps.Quotas.Get(email)
+}
+
 // EvacuateIfActiveDisabled clears any pinned reference to disabledEmail and, if disabledEmail is currently
 // active in Antigravity, safely evacuates the session onto the #1 ranked enabled ("on") account.
 func (e *Engine) EvacuateIfActiveDisabled(ctx context.Context, disabledEmail string) (bool, string, error) {

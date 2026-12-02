@@ -242,7 +242,7 @@ func isPaidEligibleForPrime(q AccountQuota) bool {
 		return false
 	}
 	tier := strings.ToUpper(strings.TrimSpace(q.Tier))
-	return tier == "PRO" || tier == "ULTRA"
+	return tier == "PRO" || tier == "PRO_TRIAL" || tier == "ULTRA"
 }
 
 type accountPrimePlan struct {

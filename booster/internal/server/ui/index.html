@@ -547,11 +547,16 @@
         const list = sw.accounts || [];
         document.getElementById('authCount').textContent = list.length;
         document.getElementById('draftCount').textContent = drafts.length;
-        const proUltraCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() !== 'FREE').length;
-        const freeCnt = list.length - proUltraCnt;
-        const tierLabel = freeCnt > 0
-          ? (proUltraCnt + ' PRO · ' + freeCnt + ' FREE')
-          : (list.length + ' Tài khoản PRO');
+        const freeCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'FREE').length;
+        const trialCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'PRO_TRIAL').length;
+        const fullPaidCnt = list.length - freeCnt - trialCnt;
+        let tierParts = [];
+        if (fullPaidCnt > 0 || list.length === 0) tierParts.push(fullPaidCnt + ' PRO');
+        if (trialCnt > 0) tierParts.push(trialCnt + ' TRIAL');
+        if (freeCnt > 0) tierParts.push(freeCnt + ' FREE');
+        const tierLabel = (trialCnt === 0 && freeCnt === 0)
+          ? (list.length + ' Tài khoản PRO')
+          : tierParts.join(' · ');
         document.getElementById('summaryBadge').textContent = drafts.length > 0
           ? (tierLabel + ' · ' + drafts.length + ' Nháp')
           : tierLabel;
@@ -576,6 +581,7 @@
             a.claude_weekly_reset || '', a.claude_five_hour_reset || '',
             a.priority_hint || '', a.smart_score || 0,
             a.ai_credits_amount || 0, a.ai_credits_min_use || 50,
+            a.quota_status || '', a.skip_reason || '', !!a.has_claude_quota,
             (healthMap[(a.email || '').toLowerCase()] || {}).status || ''
           ])
         });
@@ -589,6 +595,8 @@
               const th = healthMap[(a.email || '').toLowerCase()] || {};
               const tierNorm = (a.tier || 'PRO').toUpperCase();
               const isFreeTier = tierNorm === 'FREE';
+              const isProTrial = tierNorm === 'PRO_TRIAL';
+              const isVerifyReq = a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required';
               let stBadgeHtml = '';
               if (a.is_active && a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-warn">⏳ Đã tắt · Đang sơ tán...</span>';
@@ -600,11 +608,16 @@
                 stBadgeHtml = '<span class="badge badge-danger">⚠️ Cần Re-OAuth</span>';
               } else if (a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>' +
-                  (isFreeTier ? ' <span class="badge badge-danger" style="margin-left:3px;" title="Tài khoản đã rớt xuống gói Free (Starter Quota)">⬇️ FREE</span>' : '');
+                  (isFreeTier ? ' <span class="badge badge-danger" style="margin-left:3px;" title="Tài khoản đã rớt xuống gói Free (Starter Quota)">⬇️ FREE</span>' : '') +
+                  (isProTrial ? ' <span class="badge badge-warn" style="margin-left:3px;" title="Gói Pro Trial / Jio — chỉ mở Hydrogen &amp; Flash">Jio/Trial</span>' : '');
+              } else if (isVerifyReq) {
+                stBadgeHtml = '<span class="badge badge-warn" title="Mở trình duyệt đăng nhập tài khoản này bấm Verify your account 1 lần để mở lại quota Pro">🔐 Cần Verify Google</span>';
               } else if (isFreeTier) {
                 stBadgeHtml = '<span class="badge badge-danger" title="Đã hết hạn gói Pro — tự động loại khỏi luân chuyển">⬇️ Rớt FREE</span>';
               } else if (a.eligible) {
                 stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
+              } else if (a.skip_reason === 'no_claude_on_trial') {
+                stBadgeHtml = '<span class="badge badge-muted" title="Gói Pro Trial/Jio không hỗ trợ model Claude">🔒 Không có Claude</span>';
               } else {
                 stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
               }
@@ -634,12 +647,16 @@
 
               const tierHtml = isFreeTier
                 ? '<span class="badge badge-danger" title="Antigravity Starter Quota (Gói Free / hết hạn Pro)">FREE ⬇️</span>'
-                : (tierNorm === 'ULTRA'
-                    ? '<span class="badge" style="background:rgba(168,85,247,0.18);border-color:rgba(168,85,247,0.45);color:#e9d5ff;">ULTRA</span>'
-                    : '<b style="color:#38bdf8;">' + tierNorm + '</b>');
+                : (isProTrial
+                    ? '<span class="badge badge-warn" title="Google AI Pro · Trial (Jio / Dùng thử): chỉ mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">PRO · TRIAL</span>'
+                    : (tierNorm === 'ULTRA'
+                        ? '<span class="badge" style="background:rgba(168,85,247,0.18);border-color:rgba(168,85,247,0.45);color:#e9d5ff;">ULTRA</span>'
+                        : '<b style="color:#38bdf8;">' + tierNorm + '</b>'));
               const claudeCellHtml = (isFreeTier && !a.has_claude_quota)
                 ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Free không được cấp hạn mức Claude·GPT">Không hỗ trợ (Free)</span>'
-                : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status);
+                : ((isProTrial && !a.has_claude_quota)
+                    ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
+                    : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status));
               const rowClass = a.is_active ? 'active-row' : (a.status === 'off' ? 'disabled-row' : '');
               return '<tr class="' + rowClass + '">' +
                 '<td style="color:#64748b;font-weight:700;white-space:nowrap;">' + (idx + 1) + '</td>' +

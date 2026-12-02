@@ -36,14 +36,35 @@ type AccountQuota struct {
 	LastUpdated            time.Time `json:"last_updated,omitempty"`
 }
 
+func isBlockedOnProTrial(modelID string) bool {
+	m := strings.ToLower(strings.TrimSpace(modelID))
+	if m == "" {
+		return false
+	}
+	if strings.Contains(m, "carbon") || strings.Contains(m, "neon") ||
+		strings.Contains(m, "claude") || strings.Contains(m, "opus") || strings.Contains(m, "sonnet") {
+		return true
+	}
+	up := strings.ToUpper(strings.TrimSpace(modelID))
+	switch up {
+	case "MODEL_PLACEHOLDER_M532", "MODEL_PLACEHOLDER_M533", "MODEL_PLACEHOLDER_M534", "MODEL_PLACEHOLDER_M535", // Neon
+		"MODEL_PLACEHOLDER_M427", "MODEL_PLACEHOLDER_M437", "MODEL_PLACEHOLDER_M438", // Carbon
+		"MODEL_PLACEHOLDER_M400", "MODEL_PLACEHOLDER_M401", "MODEL_PLACEHOLDER_M402",
+		"MODEL_PLACEHOLDER_M403", "MODEL_PLACEHOLDER_M404", "MODEL_PLACEHOLDER_M405": // Claude 5.5
+		return true
+	}
+	return false
+}
+
 // SupportsRequiredModels evaluates whether this account is compatible with all active conversation models.
 // Any model recorded in UnsupportedModels (e.g. from a prior HTTP 404 entity cohort rejection) immediately marks
-// the account incompatible; if SupportedModels has been populated and lacks a required model (while not already
-// covered by a tier alias), it also marks the account incompatible.
+// the account incompatible; PRO_TRIAL accounts additionally reject Carbon, Neon, and Claude models; and if
+// SupportedModels has been populated and lacks a required model, it also marks the account incompatible.
 func (q AccountQuota) SupportsRequiredModels(required []string) bool {
 	if len(required) == 0 {
 		return true
 	}
+	isTrial := strings.EqualFold(strings.TrimSpace(q.Tier), "PRO_TRIAL")
 	unsup := make(map[string]bool, len(q.UnsupportedModels))
 	for _, m := range q.UnsupportedModels {
 		if t := strings.TrimSpace(m); t != "" {
@@ -60,6 +81,9 @@ func (q AccountQuota) SupportsRequiredModels(required []string) bool {
 		r := strings.TrimSpace(req)
 		if r == "" {
 			continue
+		}
+		if isTrial && isBlockedOnProTrial(r) {
+			return false
 		}
 		if unsup[r] {
 			return false
@@ -119,8 +143,10 @@ func ResolveEffectivePool(mode string, activeModelPool string) string {
 func tierRank(tier string) int {
 	switch strings.ToUpper(strings.TrimSpace(tier)) {
 	case "ULTRA", "ENTERPRISE":
-		return 3
+		return 4
 	case "PRO", "PLUS", "STANDARD":
+		return 3
+	case "PRO_TRIAL":
 		return 2
 	default:
 		return 1
@@ -459,7 +485,7 @@ func BuildAccountViewsForPool(
 		cwk := 1.0
 		cfh := 1.0
 		minMod := 0.50
-		if tier == "FREE" {
+		if tier == "FREE" || tier == "PRO_TRIAL" {
 			cwk = 0.0
 			cfh = 0.0
 		}
@@ -469,7 +495,7 @@ func BuildAccountViewsForPool(
 			if q.HasClaudeQuota || q.ClaudeWeeklyFraction > 0 || q.ClaudeFiveHourFraction > 0 || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "" {
 				cwk = q.ClaudeWeeklyFraction
 				cfh = q.ClaudeFiveHourFraction
-			} else if tier == "FREE" {
+			} else if tier == "FREE" || tier == "PRO_TRIAL" {
 				cwk = 0.0
 				cfh = 0.0
 			}
@@ -512,13 +538,20 @@ func BuildAccountViewsForPool(
 			cand.SkipReason = "disabled"
 		case q.IsForbidden || q.TosBlocked:
 			cand.Eligible = false
-			cand.SkipReason = "forbidden_or_tos"
+			if q.Status == "VerifyRequired" {
+				cand.SkipReason = "verify_required"
+			} else {
+				cand.SkipReason = "forbidden_or_tos"
+			}
 		case health != nil && health[email].Status == vault.HealthRevoked:
 			cand.Eligible = false
 			cand.SkipReason = "token_revoked"
 		case tier == "FREE" && hasPaidAccount:
 			cand.Eligible = false
 			cand.SkipReason = "free_tier"
+		case tier == "PRO_TRIAL" && (pool == PoolModeClaude || pool == PoolModeBoth):
+			cand.Eligible = false
+			cand.SkipReason = "no_claude_on_trial"
 		case hasQ && isBelowPoolThreshold(wk, fh, cwk, cfh, cfg.QuotaThreshold, pool) && !(cfg.LastMileDrain && isCandidateLastMileEligible(cand, pool, now)):
 			cand.Eligible = false
 			cand.SkipReason = "below_threshold"

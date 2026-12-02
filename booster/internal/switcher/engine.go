@@ -939,6 +939,9 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 			e.deps.Health.RecordOutcome(cred.Email, latestExpiry, didRefresh, err)
 		}
 		if err != nil {
+			if q.Tier != "" {
+				e.syncAccountTierToStore(cred, q)
+			}
 			return 0, err
 		}
 		e.syncAccountTierToStore(cred, q)
@@ -1077,6 +1080,8 @@ func (e *Engine) executeParallelRefreshBatch(
 					counterMu.Lock()
 					updated++
 					counterMu.Unlock()
+				} else if q.Tier != "" {
+					e.syncAccountTierToStore(c, q)
 				}
 
 				counterMu.Lock()

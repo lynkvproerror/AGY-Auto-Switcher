@@ -283,7 +283,7 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 		hasClaude := item.Claude.ModelID != "" || item.Claude.WeeklyReset != "" || item.Claude.FiveHourReset != "" ||
 			item.Claude.WeeklyFraction > 0 || item.Claude.FiveHourFraction > 0
 		if !hasClaude {
-			if tierNorm == "FREE" {
+			if tierNorm == "FREE" || tierNorm == "PRO_TRIAL" {
 				cwk = 0.0
 				cfh = 0.0
 			} else {
@@ -395,7 +395,7 @@ func (qs *QuotaStore) SaveToDisk() error {
 			},
 			Claude: logBucket{
 				ModelID: func() string {
-					if !q.HasClaudeQuota && strings.EqualFold(q.Tier, "FREE") {
+					if !q.HasClaudeQuota && (strings.EqualFold(q.Tier, "FREE") || strings.EqualFold(q.Tier, "PRO_TRIAL")) {
 						return ""
 					}
 					return "3p-weekly"
@@ -505,9 +505,10 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		MinimumCreditAmountForUsage any    `json:"minimumCreditAmountForUsage"`
 	}
 	type rawTier struct {
-		ID               string           `json:"id"`
-		Name             string           `json:"name"`
-		AvailableCredits []rawCreditEntry `json:"availableCredits"`
+		ID                      string           `json:"id"`
+		Name                    string           `json:"name"`
+		UpgradeSubscriptionText string           `json:"upgradeSubscriptionText"`
+		AvailableCredits        []rawCreditEntry `json:"availableCredits"`
 	}
 	var caResp struct {
 		CloudProject any      `json:"cloudaicompanionProject"`
@@ -602,6 +603,9 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		}
 		if caResp.PaidTier != nil && (caResp.PaidTier.Name != "" || caResp.PaidTier.ID != "") {
 			tier = normalizeTierName(caResp.PaidTier.Name, caResp.PaidTier.ID)
+			if tier == "PRO" && strings.Contains(strings.ToUpper(caResp.PaidTier.UpgradeSubscriptionText), "TRIAL") {
+				tier = "PRO_TRIAL"
+			}
 		} else if caResp.CurrentTier != nil && (caResp.CurrentTier.Name != "" || caResp.CurrentTier.ID != "") {
 			tier = normalizeTierName(caResp.CurrentTier.Name, caResp.CurrentTier.ID)
 		}
@@ -662,6 +666,12 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		return AccountQuota{}, err
 	}
 	if statusCode == http.StatusForbidden {
+		rawErr := strings.TrimSpace(string(body))
+		upErr := strings.ToUpper(rawErr)
+		stLabel := "Forbidden"
+		if strings.Contains(upErr, "VALIDATION_REQUIRED") || strings.Contains(upErr, "VERIFY YOUR ACCOUNT") {
+			stLabel = "VerifyRequired"
+		}
 		q := AccountQuota{
 			Email:           email,
 			Tier:            tier,
@@ -669,8 +679,8 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			AICreditsMinUse: aiCreditsMinUse,
 			ProjectID:       projectID,
 			IsForbidden:     true,
-			Status:          "Forbidden",
-			ErrorMessage:    strings.TrimSpace(string(body)),
+			Status:          stLabel,
+			ErrorMessage:    rawErr,
 			LastUpdated:     time.Now().UTC(),
 		}
 		qs.Set(q)
@@ -701,11 +711,13 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		wk, fh, cwk, cfh float64,
 		wkReset, fhReset, cwkReset, cfhReset string,
 		hasWk, hasFh, hasCwk, hasCfh bool,
+		gemGroupDesc string,
 		pErr error,
 	) {
 		var qResp struct {
 			Groups []struct {
 				DisplayName string      `json:"displayName"`
+				Description string      `json:"description"`
 				Buckets     []rawBucket `json:"buckets"`
 			} `json:"groups"`
 			Buckets      []rawBucket `json:"buckets"`
@@ -713,11 +725,14 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			QuotaCamel   []rawBucket `json:"quotaBuckets"`
 		}
 		if uErr := json.Unmarshal(rawBody, &qResp); uErr != nil {
-			return 0, 0, 0, 0, "", "", "", "", false, false, false, false, fmt.Errorf("parse retrieveUserQuotaSummary: %w", uErr)
+			return 0, 0, 0, 0, "", "", "", "", false, false, false, false, "", fmt.Errorf("parse retrieveUserQuotaSummary: %w", uErr)
 		}
 
 		var allBuckets []rawBucket
 		for _, g := range qResp.Groups {
+			if strings.Contains(strings.ToLower(g.DisplayName), "gemini") && strings.TrimSpace(g.Description) != "" {
+				gemGroupDesc = g.Description
+			}
 			allBuckets = append(allBuckets, g.Buckets...)
 		}
 		allBuckets = append(append(append(allBuckets, qResp.Buckets...), qResp.QuotaBuckets...), qResp.QuotaCamel...)
@@ -763,11 +778,11 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 				hasCfh = true
 			}
 		}
-		return wk, fh, cwk, cfh, wkReset, fhReset, cwkReset, cfhReset, hasWk, hasFh, hasCwk, hasCfh, nil
+		return wk, fh, cwk, cfh, wkReset, fhReset, cwkReset, cfhReset, hasWk, hasFh, hasCwk, hasCfh, gemGroupDesc, nil
 	}
 
 	fetchedNow := time.Now().UTC()
-	wk, fh, cwk, cfh, wkReset, fhReset, cwkReset, cfhReset, hasWk, hasFh, hasCwk, hasCfh, pErr := parseBuckets(body, fetchedNow)
+	wk, fh, cwk, cfh, wkReset, fhReset, cwkReset, cfhReset, hasWk, hasFh, hasCwk, hasCfh, gemDesc, pErr := parseBuckets(body, fetchedNow)
 	if pErr != nil {
 		return AccountQuota{}, pErr
 	}
@@ -786,13 +801,26 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		rCode, rBody, rErr := qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", accessToken, map[string]any{"project": projectID})
 		if rErr == nil && rCode == http.StatusOK {
 			fetchedNow = time.Now().UTC()
-			if rWk, rFh, rCwk, rCfh, rWkRst, rFhRst, rCwkRst, rCfhRst, rHasWk, rHasFh, rHasCwk, rHasCfh, err2 := parseBuckets(rBody, fetchedNow); err2 == nil && (rHasWk || rHasFh) {
+			if rWk, rFh, rCwk, rCfh, rWkRst, rFhRst, rCwkRst, rCfhRst, rHasWk, rHasFh, rHasCwk, rHasCfh, rDesc, err2 := parseBuckets(rBody, fetchedNow); err2 == nil && (rHasWk || rHasFh) {
 				wk, fh, wkReset, fhReset, hasWk, hasFh = rWk, rFh, rWkRst, rFhRst, rHasWk, rHasFh
+				if rDesc != "" {
+					gemDesc = rDesc
+				}
 				if rHasCwk || rHasCfh {
 					cwk, cfh, cwkReset, cfhReset, hasCwk, hasCfh = rCwk, rCfh, rCwkRst, rCfhRst, rHasCwk, rHasCfh
 				}
 				break
 			}
+		}
+	}
+
+	hasClaude := hasCwk || hasCfh
+	// Deterministic Jio / Trial Pro detection: even if loadCodeAssist returned generic "Google AI Pro",
+	// a Pro account that has 5h+weekly Gemini buckets restricted ONLY to Hydrogen (no Carbon, no Neon, no Claude group) is PRO_TRIAL!
+	if tier == "PRO" && hasWk && hasFh && !hasClaude && gemDesc != "" {
+		lowDesc := strings.ToLower(gemDesc)
+		if strings.Contains(lowDesc, "hydrogen") && !strings.Contains(lowDesc, "carbon") && !strings.Contains(lowDesc, "neon") {
+			tier = "PRO_TRIAL"
 		}
 	}
 
@@ -811,8 +839,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 	} else if !hasFh && hasWk {
 		fh = wk
 	}
-	hasClaude := hasCwk || hasCfh
-	if !hasClaude && strings.EqualFold(tier, "FREE") {
+	if !hasClaude && (strings.EqualFold(tier, "FREE") || strings.EqualFold(tier, "PRO_TRIAL")) {
 		cwk = 0.0
 		cfh = 0.0
 	} else if !hasCwk && hasCfh {
@@ -828,8 +855,8 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		overallMin = math.Min(minGem, minClaude)
 	}
 	statusClaude := minClaude
-	if !hasClaude && strings.EqualFold(tier, "FREE") {
-		statusClaude = 1.0 // Avoid false "Low Claude" status label on FREE accounts where Claude pool does not exist
+	if !hasClaude && (strings.EqualFold(tier, "FREE") || strings.EqualFold(tier, "PRO_TRIAL")) {
+		statusClaude = 1.0 // Avoid false "Low Claude" status label on FREE / PRO_TRIAL accounts where Claude pool does not exist
 	}
 	out := AccountQuota{
 		Email:                  email,
@@ -914,6 +941,8 @@ func normalizeTierName(name string, id string) string {
 	case strings.Contains(comb, "FREE") || strings.Contains(comb, "STARTER") || strings.Contains(comb, "PLUS"):
 		// Google AI Plus ("g1-plus-tier") and Free ("free-tier") both receive "Antigravity Starter Quota" base limits
 		return "FREE"
+	case strings.Contains(comb, "TRIAL"):
+		return "PRO_TRIAL"
 	case strings.Contains(comb, "PRO") || strings.Contains(comb, "STANDARD") || strings.Contains(comb, "ENTERPRISE"):
 		return "PRO"
 	default:

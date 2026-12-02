@@ -85,6 +85,7 @@ type EngineDeps struct {
 	ReadStoredWriterID    func() string
 	QueryActiveSummary    func() *idlegate.UserQuotaCreditsSummary
 	QueryActiveModels     func() []string
+	QueryMaxContextTokens func() int
 	CapturePreSwitch      func(ctx context.Context) int
 	OnSwitched            func(targetEmail string)
 	OnHotSwitched         func(targetEmail string)
@@ -169,6 +170,9 @@ func NewEngine(deps EngineDeps) *Engine {
 	}
 	if !hasMockedOS && deps.QueryActiveModels == nil {
 		deps.QueryActiveModels = idlegate.QueryDefaultActiveConversationModels
+	}
+	if !hasMockedOS && deps.QueryMaxContextTokens == nil {
+		deps.QueryMaxContextTokens = idlegate.QueryDefaultMaxActiveContextTokens
 	}
 	if !hasMockedOS && strings.TrimSpace(deps.AppStoragePath) == "" {
 		deps.AppStoragePath = DefaultAppStoragePath()
@@ -400,38 +404,83 @@ func ComputeAdaptiveSwitchPlan(cfg Config, activeAgents int, activeSubagents int
 	}
 }
 
-// TriggerAutoSwitch adapts wait budgets to live agent/subagent counts, prioritizes letting active subagents
-// and child commands reach zero before cutting language_server, switches before hitting 0% quota, and wakes root agents.
+func (e *Engine) realActivePoolFraction() float64 {
+	curFrac := 0.20
+	has := false
+	sum := e.deps.QueryActiveSummary()
+	if sum != nil {
+		if sum.HasActiveModelQuota {
+			curFrac = sum.ActiveModelFraction
+			has = true
+		} else if sum.HasModelQuota {
+			curFrac = sum.MinModelFraction
+			has = true
+		}
+		if e.deps.Quotas != nil && strings.TrimSpace(sum.Email) != "" {
+			if q, ok := e.deps.Quotas.Get(sum.Email); ok && (q.ProjectID != "" || q.WeeklyReset != "" || q.FiveHourReset != "" || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "") {
+				effPool := ResolveEffectivePool(e.deps.Config.Get().QuotaPoolMode, sum.ActiveModelPool)
+				var qFrac float64
+				switch effPool {
+				case PoolModeClaude:
+					qFrac = math.Min(q.ClaudeWeeklyFraction, q.ClaudeFiveHourFraction)
+				case PoolModeBoth:
+					qFrac = math.Min(math.Min(q.WeeklyFraction, q.FiveHourFraction), math.Min(q.ClaudeWeeklyFraction, q.ClaudeFiveHourFraction))
+				default:
+					qFrac = math.Min(q.WeeklyFraction, q.FiveHourFraction)
+				}
+				if !has || qFrac < curFrac {
+					curFrac = qFrac
+				}
+			}
+		}
+	}
+	return curFrac
+}
+
+func (e *Engine) waitAutoIdleIfBusy(ctx context.Context, reason string) error {
+	if e.deps.IdleGate == nil {
+		return nil
+	}
+	gst := e.deps.IdleGate.Status()
+	if !gst.Enabled || (!gst.Busy && !gst.GateLocked) || gst.QuotaStalled {
+		return nil
+	}
+	curFrac := e.realActivePoolFraction()
+	plan := ComputeAdaptiveSwitchPlan(e.deps.Config.Get(), gst.ActiveAgentCount, gst.ActiveSubagentCount, curFrac)
+	waitBudget := plan.MaxIdleWait
+	if e.deps.MaxAutoWaitIdle > 0 {
+		waitBudget = e.deps.MaxAutoWaitIdle
+	}
+	e.setState(
+		StateWaitingIdle,
+		fmt.Sprintf("⏳ Đang canh điểm chuyển an toàn (%d Agent, %d Subagent · %s)...", gst.ActiveAgentCount, gst.ActiveSubagentCount, reason),
+		"",
+	)
+	waitCtx, cancelWait := context.WithTimeout(ctx, waitBudget)
+	_, ok := e.deps.IdleGate.WaitUntilIdle(waitCtx)
+	cancelWait()
+	if !ok && ctx.Err() != nil {
+		e.setState(StateIdle, "Đã hủy chờ tự động chuyển", "")
+		return ctx.Err()
+	}
+	return nil
+}
+
+// TriggerAutoSwitch executes zero-interruption RAM Hot-Swap immediately when HotSwapLS is configured (avoiding
+// unnecessary 18s-30s delays behind background workers like FL64.exe), falling back to bounded Idle-Gate waiting
+// only when language_server must be recycled.
 func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchResult, error) {
 	if !e.autoMu.TryLock() {
 		return SwitchResult{}, nil
 	}
 	defer e.autoMu.Unlock()
 
-	if e.deps.IdleGate != nil {
-		gst := e.deps.IdleGate.Status()
-		if gst.Enabled && (gst.Busy || gst.GateLocked) {
-			curFrac := 0.20
-			if sum := e.deps.QueryActiveSummary(); sum != nil && sum.HasActiveModelQuota {
-				curFrac = sum.ActiveModelFraction
-			}
-			plan := ComputeAdaptiveSwitchPlan(e.deps.Config.Get(), gst.ActiveAgentCount, gst.ActiveSubagentCount, curFrac)
-			waitBudget := plan.MaxIdleWait
-			if e.deps.MaxAutoWaitIdle > 0 {
-				waitBudget = e.deps.MaxAutoWaitIdle
-			}
-			e.setState(
-				StateWaitingIdle,
-				fmt.Sprintf("⏳ Đang canh điểm chuyển an toàn (%d Agent, %d Subagent · %s)...", gst.ActiveAgentCount, gst.ActiveSubagentCount, reason),
-				"",
-			)
-			waitCtx, cancelWait := context.WithTimeout(ctx, waitBudget)
-			_, ok := e.deps.IdleGate.WaitUntilIdle(waitCtx)
-			cancelWait()
-			if !ok && ctx.Err() != nil {
-				e.setState(StateIdle, "Đã hủy chờ tự động chuyển", "")
-				return SwitchResult{}, ctx.Err()
-			}
+	// Only block up-front on IdleGate when HotSwapLS is unavailable (legacy RecycleLS-only mode);
+	// when HotSwapLS is available, executePreparedSwitchLocked attempts RAM Hot-Swap immediately and
+	// waits on IdleGate ONLY if HotSwapLS fails and must recycle language_server.exe.
+	if e.deps.HotSwapLS == nil {
+		if err := e.waitAutoIdleIfBusy(ctx, reason); err != nil {
+			return SwitchResult{}, err
 		}
 	}
 
@@ -572,7 +621,7 @@ func (e *Engine) waitOptimalSwitchBoundary(ctx context.Context, mode string) {
 	if e.deps.MaxAutoWaitIdle > 0 && e.deps.MaxAutoWaitIdle < time.Second {
 		subBudget = 600 * time.Millisecond
 	}
-	if sum := e.deps.QueryActiveSummary(); sum != nil && sum.HasActiveModelQuota && sum.ActiveModelFraction <= 0.06 && subBudget > 4*time.Second {
+	if e.realActivePoolFraction() <= 0.06 && subBudget > 4*time.Second {
 		subBudget = 4 * time.Second
 	}
 
@@ -646,6 +695,11 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 
 	// 3. Fallback to clean Language Server recycle ONLY if RAM session refused live external sync
 	if !hotSwapped {
+		if mode == "auto" && e.deps.HotSwapLS != nil {
+			if wErr := e.waitAutoIdleIfBusy(ctx, reason); wErr != nil {
+				return SwitchResult{}, wErr
+			}
+		}
 		e.waitOptimalSwitchBoundary(ctx, mode)
 		if e.deps.CapturePreSwitch != nil {
 			snapCount = e.deps.CapturePreSwitch(ctx)
@@ -1055,6 +1109,19 @@ func EvaluateAutoSwitchTrigger(
 	return EvaluateAutoSwitchTriggerWithCounts(sum, quota, hasQuota, cfg, quotaStalled, 1, 0)
 }
 
+// ComputeContextTokenHeadroom computes additional proactive quota headroom and minimum Last-Mile Drain floor
+// when an active conversation carries a massive prompt context (e.g. >300k tokens burning ~10%-13% per uncached turn).
+func ComputeContextTokenHeadroom(maxPromptTokens int) (extraHeadroom float64, minThreshold float64, minDrainFloor float64) {
+	switch {
+	case maxPromptTokens >= 300000:
+		return 0.10, 0.20, 0.15
+	case maxPromptTokens >= 150000:
+		return 0.05, 0.15, 0.12
+	default:
+		return 0.0, 0.0, 0.06
+	}
+}
+
 // EvaluateAutoSwitchTriggerWithCounts evaluates automatic switch triggers while scaling proactive threshold headroom
 // dynamically based on the live number of running root agents and child subagents.
 func EvaluateAutoSwitchTriggerWithCounts(
@@ -1065,6 +1132,21 @@ func EvaluateAutoSwitchTriggerWithCounts(
 	quotaStalled bool,
 	activeAgents int,
 	activeSubagents int,
+) (effectivePool string, reason string) {
+	return EvaluateAutoSwitchTriggerWithContext(sum, quota, hasQuota, cfg, quotaStalled, activeAgents, activeSubagents, 0)
+}
+
+// EvaluateAutoSwitchTriggerWithContext evaluates automatic switch triggers accounting for both multi-agent concurrency
+// and large conversation prompt footprints (preventing single 400k+ token steps from piercing a 10% threshold to 0%).
+func EvaluateAutoSwitchTriggerWithContext(
+	sum *idlegate.UserQuotaCreditsSummary,
+	quota AccountQuota,
+	hasQuota bool,
+	cfg Config,
+	quotaStalled bool,
+	activeAgents int,
+	activeSubagents int,
+	maxPromptTokens int,
 ) (effectivePool string, reason string) {
 	var activePool string
 	if sum != nil {
@@ -1133,14 +1215,18 @@ func EvaluateAutoSwitchTriggerWithCounts(
 	}
 
 	plan := ComputeAdaptiveSwitchPlan(cfg, activeAgents, activeSubagents, frac)
+	base := cfg.QuotaThreshold
+	if base <= 0 {
+		base = 0.20
+	}
+	concurrencyHeadroom := math.Max(0, plan.EffectiveThreshold-base)
+	ctxExtra, ctxMinThr, ctxMinDrain := ComputeContextTokenHeadroom(maxPromptTokens)
+	if ctxExtra > 0 {
+		plan.EffectiveThreshold = math.Min(0.95, math.Max(plan.EffectiveThreshold+ctxExtra, ctxMinThr))
+	}
 	if hasQuota && IsLastMileDrainWindowAt(quota, effectivePool, cfg, time.Now().UTC()) {
-		base := cfg.QuotaThreshold
-		if base <= 0 {
-			base = 0.20
-		}
-		extraHeadroom := math.Max(0, plan.EffectiveThreshold-base)
-		// Preserve 100% of multi-agent/subagent headroom so parallel streams never exhaust 0% while waiting for turn boundary
-		drainFloor := math.Min(0.15, 0.06+extraHeadroom)
+		// Preserve 100% of multi-agent/subagent headroom AND mega-context single-turn safety floor
+		drainFloor := math.Min(0.22, math.Max(ctxMinDrain, 0.06)+concurrencyHeadroom)
 		if drainFloor < plan.EffectiveThreshold {
 			plan.EffectiveThreshold = drainFloor
 		}
@@ -1448,25 +1534,6 @@ func (e *Engine) Run(ctx context.Context) {
 				continue
 			}
 
-			e.stateMu.RLock()
-			lastSw := e.lastSwitchedAt
-			e.stateMu.RUnlock()
-			if !lastSw.IsZero() && time.Since(lastSw) < 35*time.Second {
-				continue
-			}
-
-			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 25s so UI bars and trigger stay tightly synced
-			if !strings.EqualFold(lastActivePollEmail, sum.Email) || time.Since(lastActiveQuotaPoll) >= 25*time.Second {
-				lastActivePollEmail = sum.Email
-				lastActiveQuotaPoll = time.Now()
-				activeEmailCopy := sum.Email
-				go func() {
-					qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
-					defer cancelQ()
-					_, _ = e.RefreshQuotas(qCtx, activeEmailCopy)
-				}()
-			}
-
 			quotaStalled := false
 			activeAgents := 1
 			activeSubs := 0
@@ -1479,8 +1546,39 @@ func (e *Engine) Run(ctx context.Context) {
 				idleNow = !gst.GateLocked && gst.ActiveAgentCount == 0 && gst.ActiveSubagentCount == 0
 			}
 
+			e.stateMu.RLock()
+			lastSw := e.lastSwitchedAt
+			e.stateMu.RUnlock()
+			switchCooldown := 30 * time.Second
+			if !idleNow || quotaStalled {
+				switchCooldown = 12 * time.Second
+			}
+			if !lastSw.IsZero() && time.Since(lastSw) < switchCooldown {
+				continue
+			}
+
+			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 8s when busy (25s when idle)
+			activePollInterval := 25 * time.Second
+			if !idleNow {
+				activePollInterval = 8 * time.Second
+			}
+			if !strings.EqualFold(lastActivePollEmail, sum.Email) || time.Since(lastActiveQuotaPoll) >= activePollInterval {
+				lastActivePollEmail = sum.Email
+				lastActiveQuotaPoll = time.Now()
+				activeEmailCopy := sum.Email
+				go func() {
+					qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
+					defer cancelQ()
+					_, _ = e.RefreshQuotas(qCtx, activeEmailCopy)
+				}()
+			}
+
+			maxCtxTokens := 0
+			if e.deps.QueryMaxContextTokens != nil {
+				maxCtxTokens = e.deps.QueryMaxContextTokens()
+			}
 			accQuota, hasQuota := e.deps.Quotas.Get(sum.Email)
-			_, reason := EvaluateAutoSwitchTriggerWithCounts(sum, accQuota, hasQuota, cfg, quotaStalled, activeAgents, activeSubs)
+			_, reason := EvaluateAutoSwitchTriggerWithContext(sum, accQuota, hasQuota, cfg, quotaStalled, activeAgents, activeSubs, maxCtxTokens)
 			if reason != "" {
 				go func(r string) {
 					_, _ = e.TriggerAutoSwitch(ctx, r)

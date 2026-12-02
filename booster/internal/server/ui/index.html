@@ -547,9 +547,14 @@
         const list = sw.accounts || [];
         document.getElementById('authCount').textContent = list.length;
         document.getElementById('draftCount').textContent = drafts.length;
-        document.getElementById('summaryBadge').textContent = drafts.length > 0
-          ? (list.length + ' Tài khoản · ' + drafts.length + ' Nháp')
+        const proUltraCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() !== 'FREE').length;
+        const freeCnt = list.length - proUltraCnt;
+        const tierLabel = freeCnt > 0
+          ? (proUltraCnt + ' PRO · ' + freeCnt + ' FREE')
           : (list.length + ' Tài khoản PRO');
+        document.getElementById('summaryBadge').textContent = drafts.length > 0
+          ? (tierLabel + ' · ' + drafts.length + ' Nháp')
+          : tierLabel;
         const cleanBtn = document.getElementById('btnCleanup');
         if (cleanBtn) {
           cleanBtn.style.display = drafts.length > 0 ? 'inline-flex' : 'none';
@@ -582,15 +587,22 @@
             tbody.innerHTML = list.map((a, idx) => {
               const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
               const th = healthMap[(a.email || '').toLowerCase()] || {};
+              const tierNorm = (a.tier || 'PRO').toUpperCase();
+              const isFreeTier = tierNorm === 'FREE';
               let stBadgeHtml = '';
               if (a.is_active && a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-warn">⏳ Đã tắt · Đang sơ tán...</span>';
+              } else if (a.is_active && isFreeTier) {
+                stBadgeHtml = '<span class="badge badge-danger">⬇️ Rớt FREE · Đang sơ tán...</span>';
               } else if (a.is_active) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
               } else if (th.status === 'revoked') {
                 stBadgeHtml = '<span class="badge badge-danger">⚠️ Cần Re-OAuth</span>';
               } else if (a.status === 'off') {
-                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>';
+                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>' +
+                  (isFreeTier ? ' <span class="badge badge-danger" style="margin-left:3px;" title="Tài khoản đã rớt xuống gói Free (Starter Quota)">⬇️ FREE</span>' : '');
+              } else if (isFreeTier) {
+                stBadgeHtml = '<span class="badge badge-danger" title="Đã hết hạn gói Pro — tự động loại khỏi luân chuyển">⬇️ Rớt FREE</span>';
               } else if (a.eligible) {
                 stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
               } else {
@@ -620,13 +632,21 @@
                     ? '<button class="btn-secondary" disabled style="padding:5px 10px;font-size:12px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
                     : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>');
 
+              const tierHtml = isFreeTier
+                ? '<span class="badge badge-danger" title="Antigravity Starter Quota (Gói Free / hết hạn Pro)">FREE ⬇️</span>'
+                : (tierNorm === 'ULTRA'
+                    ? '<span class="badge" style="background:rgba(168,85,247,0.18);border-color:rgba(168,85,247,0.45);color:#e9d5ff;">ULTRA</span>'
+                    : '<b style="color:#38bdf8;">' + tierNorm + '</b>');
+              const claudeCellHtml = (isFreeTier && !a.has_claude_quota)
+                ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Free không được cấp hạn mức Claude·GPT">Không hỗ trợ (Free)</span>'
+                : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status);
               const rowClass = a.is_active ? 'active-row' : (a.status === 'off' ? 'disabled-row' : '');
               return '<tr class="' + rowClass + '">' +
                 '<td style="color:#64748b;font-weight:700;white-space:nowrap;">' + (idx + 1) + '</td>' +
                 '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
-                '<td style="white-space:nowrap;"><b>' + (a.tier || 'PRO') + '</b></td>' +
+                '<td style="white-space:nowrap;">' + tierHtml + '</td>' +
                 '<td>' + renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status) + '</td>' +
-                '<td>' + renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status) + '</td>' +
+                '<td>' + claudeCellHtml + '</td>' +
                 '<td style="white-space:nowrap;">' + aiCrHtml + '</td>' +
                 '<td style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
                 '<td style="text-align:right;white-space:nowrap;">' +

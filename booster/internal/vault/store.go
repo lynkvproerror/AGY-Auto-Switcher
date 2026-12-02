@@ -475,6 +475,9 @@ func (m *MultiStore) Inspect() (StoreOverview, error) {
 						if status != "" {
 							cur.Status = status
 						}
+						if tier != "" {
+							cur.Tier = tier
+						}
 					}
 					cur.StoreDirs = append(cur.StoreDirs, dir)
 				}
@@ -774,6 +777,71 @@ func (m *MultiStore) SetAccountStatus(email string, status string) error {
 	if templateGeneric != nil {
 		for _, dir := range missingDirs {
 			_ = writeJSONAtomic(filepath.Join(dir, fname), templateGeneric)
+		}
+	}
+	return nil
+}
+
+// UpdateAccountTierAndProject atomically syncs an account's live subscription tier (e.g. "PRO" -> "FREE" downgrade
+// or "FREE" -> "PRO"/"ULTRA" upgrade) and Cloud Code project_id across all stores ONLY when changed, while
+// strictly preserving the account's existing status ("on" / "off") and OAuth tokens.
+func (m *MultiStore) UpdateAccountTierAndProject(email string, tier string, projectID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	target := strings.ToLower(strings.TrimSpace(email))
+	normTier := strings.ToUpper(strings.TrimSpace(tier))
+	normProj := strings.TrimSpace(projectID)
+	if target == "" || (normTier == "" && normProj == "") {
+		return nil
+	}
+	fname, err := sanitizeEmailFilename(target)
+	if err != nil {
+		return err
+	}
+	nowUnix := float64(time.Now().UnixNano()) / 1e9
+
+	for _, dir := range m.storeDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				continue
+			}
+			p := filepath.Join(dir, ent.Name())
+			raw, readErr := os.ReadFile(p)
+			if readErr != nil {
+				continue
+			}
+			var generic map[string]any
+			if json.Unmarshal(raw, &generic) != nil {
+				continue
+			}
+			emField, _ := generic["email"].(string)
+			if !strings.EqualFold(strings.TrimSpace(emField), target) && !strings.EqualFold(ent.Name(), fname) {
+				continue
+			}
+
+			curTier, _ := generic["tier"].(string)
+			curProj, _ := generic["project_id"].(string)
+			changed := false
+			if normTier != "" && !strings.EqualFold(strings.TrimSpace(curTier), normTier) {
+				generic["tier"] = normTier
+				changed = true
+			}
+			if normProj != "" && strings.TrimSpace(curProj) != normProj {
+				generic["project_id"] = normProj
+				changed = true
+			}
+			if !changed {
+				continue
+			}
+			generic["saved_at"] = nowUnix
+			if err := writeJSONAtomic(p, generic); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

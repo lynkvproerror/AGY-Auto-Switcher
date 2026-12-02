@@ -410,6 +410,31 @@ func BuildAccountViewsForPool(
 	now := time.Now().UTC()
 	out := make([]Candidate, 0, len(creds))
 
+	hasPaidAccount := false
+	for _, c := range creds {
+		em := strings.ToLower(strings.TrimSpace(c.Email))
+		if em == "" {
+			continue
+		}
+		st := strings.ToLower(strings.TrimSpace(c.Status))
+		if st != "" && st != "on" {
+			continue
+		}
+		t := strings.ToUpper(strings.TrimSpace(c.Tier))
+		if q, ok := quotas[em]; ok {
+			if q.IsForbidden || q.TosBlocked {
+				continue
+			}
+			if strings.TrimSpace(q.Tier) != "" {
+				t = strings.ToUpper(strings.TrimSpace(q.Tier))
+			}
+		}
+		if t == "" || tierRank(t) >= 2 {
+			hasPaidAccount = true
+			break
+		}
+	}
+
 	for _, c := range creds {
 		email := strings.ToLower(strings.TrimSpace(c.Email))
 		if email == "" {
@@ -421,7 +446,8 @@ func BuildAccountViewsForPool(
 		}
 		tier := strings.ToUpper(strings.TrimSpace(c.Tier))
 		q, hasQ := quotas[email]
-		if tier == "" && q.Tier != "" {
+		// Always prioritize live Cloud Code tier (q.Tier) over stale stored tier so PRO->FREE downgrades take effect instantaneously!
+		if hasQ && strings.TrimSpace(q.Tier) != "" {
 			tier = strings.ToUpper(strings.TrimSpace(q.Tier))
 		}
 		if tier == "" {
@@ -433,12 +459,19 @@ func BuildAccountViewsForPool(
 		cwk := 1.0
 		cfh := 1.0
 		minMod := 0.50
+		if tier == "FREE" {
+			cwk = 0.0
+			cfh = 0.0
+		}
 		if hasQ {
 			wk = q.WeeklyFraction
 			fh = q.FiveHourFraction
 			if q.HasClaudeQuota || q.ClaudeWeeklyFraction > 0 || q.ClaudeFiveHourFraction > 0 || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "" {
 				cwk = q.ClaudeWeeklyFraction
 				cfh = q.ClaudeFiveHourFraction
+			} else if tier == "FREE" {
+				cwk = 0.0
+				cfh = 0.0
 			}
 			minMod = q.MinModelFraction
 			if minMod <= 0 && (wk > 0 || fh > 0) {
@@ -483,6 +516,9 @@ func BuildAccountViewsForPool(
 		case health != nil && health[email].Status == vault.HealthRevoked:
 			cand.Eligible = false
 			cand.SkipReason = "token_revoked"
+		case tier == "FREE" && hasPaidAccount:
+			cand.Eligible = false
+			cand.SkipReason = "free_tier"
 		case hasQ && isBelowPoolThreshold(wk, fh, cwk, cfh, cfg.QuotaThreshold, pool) && !(cfg.LastMileDrain && isCandidateLastMileEligible(cand, pool, now)):
 			cand.Eligible = false
 			cand.SkipReason = "below_threshold"

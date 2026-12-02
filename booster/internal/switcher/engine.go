@@ -356,6 +356,61 @@ func (e *Engine) EvacuateIfActiveDisabled(ctx context.Context, disabledEmail str
 	return true, res.ToEmail, nil
 }
 
+// EvacuateIfActiveDowngraded evacuates the currently running Antigravity IDE session onto a paid PRO/ULTRA
+// backup account whenever the active account's subscription has downgraded to FREE while paid accounts exist.
+func (e *Engine) EvacuateIfActiveDowngraded(ctx context.Context, downgradedEmail string) (bool, string, error) {
+	target := strings.ToLower(strings.TrimSpace(downgradedEmail))
+	if target == "" || e.deps.Store == nil {
+		return false, "", nil
+	}
+	activeEmail, curPool := e.currentActiveContext()
+	if activeEmail == "" || !strings.EqualFold(activeEmail, target) {
+		return false, "", nil
+	}
+	ranked, err := e.rankCandidates(target, curPool)
+	if err != nil || len(ranked) == 0 {
+		return false, "", nil
+	}
+	hasPaidCand := false
+	for _, r := range ranked {
+		if tierRank(r.Tier) >= 2 {
+			hasPaidCand = true
+			break
+		}
+	}
+	if !hasPaidCand {
+		return false, "", nil
+	}
+
+	e.stateMu.Lock()
+	if strings.EqualFold(e.pinnedEmail, target) {
+		e.pinnedEmail = ""
+		e.pinnedBySwitcher = false
+	}
+	e.stateMu.Unlock()
+
+	if e.deps.HotSwapLS == nil {
+		_ = e.waitAutoIdleIfBusy(ctx, "downgraded_free_evacuation")
+	}
+
+	e.switchMu.Lock()
+	defer e.switchMu.Unlock()
+
+	nowActive, nowPool := e.currentActiveContext()
+	if nowActive != "" && !strings.EqualFold(nowActive, target) {
+		return false, nowActive, nil
+	}
+	cred, prepErr := e.selectAndPrepareCandidate(ctx, target, nowPool)
+	if prepErr != nil {
+		return false, "", prepErr
+	}
+	res, swErr := e.executePreparedSwitchLocked(ctx, target, cred, "auto", "downgraded_free_evacuation")
+	if swErr != nil {
+		return false, "", swErr
+	}
+	return true, res.ToEmail, nil
+}
+
 // AdaptiveSwitchPlan captures concurrency-aware proactive threshold headroom and safe switch timing budgets.
 type AdaptiveSwitchPlan struct {
 	EffectiveThreshold   float64
@@ -817,10 +872,24 @@ func (e *Engine) logTimeline(now time.Time, elapsed time.Duration, tag string, m
 	}
 }
 
+func (e *Engine) syncAccountTierToStore(cred vault.StoredCredential, q AccountQuota) {
+	if e.deps.Store == nil {
+		return
+	}
+	liveTier := strings.ToUpper(strings.TrimSpace(q.Tier))
+	liveProj := strings.TrimSpace(q.ProjectID)
+	if liveTier == "" && liveProj == "" {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(cred.Tier), liveTier) || (liveProj != "" && strings.TrimSpace(cred.ProjectID) != liveProj) {
+		_ = e.deps.Store.UpdateAccountTierAndProject(cred.Email, liveTier, liveProj)
+	}
+}
+
 // RefreshQuotas performs the unified account refresh pipeline:
 // 1) Synchronizes accounts across mirrored stores (when email == ""),
 // 2) Validates/refreshes OAuth tokens (updating HealthMonitor for both ON and OFF accounts, including 401 retry),
-// 3) Fetches live Gemini + Claude·GPT quotas and Google One AI Credits.
+// 3) Fetches live Tier + Gemini/Claude·GPT quotas + AI Credits for ALL accounts (both ON and OFF) and syncs Tier changes to disk.
 func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 	if e.deps.Store == nil {
 		return 0, errors.New("chưa cấu hình kho tài khoản")
@@ -834,13 +903,19 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 			if err == nil && strings.TrimSpace(acc.AccessToken) != "" {
 				*didRefresh = true
 				*latestExpiry = acc.Expiry
+				bestTier := cred.Tier
+				if e.deps.Quotas != nil {
+					if qExisting, ok := e.deps.Quotas.Get(cred.Email); ok && strings.TrimSpace(qExisting.Tier) != "" {
+						bestTier = qExisting.Tier
+					}
+				}
 				_ = e.deps.Store.SaveAuthenticatedAccount(vault.AccountInput{
 					Email:        cred.Email,
 					AccessToken:  acc.AccessToken,
 					RefreshToken: firstNonEmpty(acc.RefreshToken, cred.RefreshToken),
 					ExpiresIn:    acc.ExpiresIn,
 					Expiry:       acc.Expiry,
-					Tier:         cred.Tier,
+					Tier:         bestTier,
 					ProjectID:    cred.ProjectID,
 				})
 				if strings.EqualFold(cred.Status, "off") {
@@ -859,13 +934,14 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 		}
 		didRefresh := false
 		latestExpiry := cred.Expiry
-		_, err = e.deps.Quotas.FetchAccountQuota(ctx, cred, makeRefresher(cred, &didRefresh, &latestExpiry))
+		q, err := e.deps.Quotas.FetchAccountQuota(ctx, cred, makeRefresher(cred, &didRefresh, &latestExpiry))
 		if e.deps.Health != nil {
 			e.deps.Health.RecordOutcome(cred.Email, latestExpiry, didRefresh, err)
 		}
 		if err != nil {
 			return 0, err
 		}
+		e.syncAccountTierToStore(cred, q)
 		return 1, nil
 	}
 
@@ -988,22 +1064,19 @@ func (e *Engine) executeParallelRefreshBatch(
 				if ctx.Err() != nil {
 					return
 				}
-				if strings.EqualFold(c.Status, "off") {
-					if e.deps.Health != nil {
-						e.deps.Health.CheckAccount(ctx, c, false)
-					}
-				} else {
-					didRefresh := false
-					latestExpiry := c.Expiry
-					_, fErr := e.deps.Quotas.FetchAccountQuotaNoSave(ctx, c, makeRefresher(c, &didRefresh, &latestExpiry))
-					if e.deps.Health != nil {
-						e.deps.Health.RecordOutcome(c.Email, latestExpiry, didRefresh, fErr)
-					}
-					if fErr == nil {
-						counterMu.Lock()
-						updated++
-						counterMu.Unlock()
-					}
+				// Refresh live Tier + Quotas + Credits for BOTH enabled ("on") and disabled ("off") accounts,
+				// preserving "off" status while keeping tier downgrades and quota recovery timers 100% up-to-date!
+				didRefresh := false
+				latestExpiry := c.Expiry
+				q, fErr := e.deps.Quotas.FetchAccountQuotaNoSave(ctx, c, makeRefresher(c, &didRefresh, &latestExpiry))
+				if e.deps.Health != nil {
+					e.deps.Health.RecordOutcome(c.Email, latestExpiry, didRefresh, fErr)
+				}
+				if fErr == nil {
+					e.syncAccountTierToStore(c, q)
+					counterMu.Lock()
+					updated++
+					counterMu.Unlock()
 				}
 
 				counterMu.Lock()
@@ -1524,6 +1597,18 @@ func (e *Engine) Run(ctx context.Context) {
 							defer cancelEv()
 							_, _, _ = e.EvacuateIfActiveDisabled(evCtx, em)
 						}(offCopy)
+						continue
+					}
+				}
+				// If the currently running IDE account downgraded to FREE while AutoSwitchEnabled is ON, evacuate to PRO/ULTRA!
+				if e.deps.Config.Get().AutoSwitchEnabled {
+					if actQ, qOK := e.deps.Quotas.Get(sum.Email); qOK && strings.EqualFold(actQ.Tier, "FREE") {
+						freeCopy := sum.Email
+						go func(em string) {
+							evCtx, cancelEv := context.WithTimeout(ctx, 25*time.Second)
+							defer cancelEv()
+							_, _, _ = e.EvacuateIfActiveDowngraded(evCtx, em)
+						}(freeCopy)
 						continue
 					}
 				}

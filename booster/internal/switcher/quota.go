@@ -277,13 +277,19 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 		fh := clampFraction(item.Gemini.FiveHourFraction)
 		cwk := clampFraction(item.Claude.WeeklyFraction)
 		cfh := clampFraction(item.Claude.FiveHourFraction)
-		// Only default to 1.0 when reading older quota logs that had no Claude bucket entry at all;
-		// preserve genuine 0.0 exhausted Claude buckets when ModelID or ResetTime was recorded!
+		tierNorm := strings.ToUpper(strings.TrimSpace(item.Tier))
+		// Only default to 1.0 when reading older PRO/ULTRA quota logs that had no Claude bucket entry at all;
+		// preserve genuine 0.0 exhausted Claude buckets and keep FREE accounts at 0.0 Claude!
 		hasClaude := item.Claude.ModelID != "" || item.Claude.WeeklyReset != "" || item.Claude.FiveHourReset != "" ||
 			item.Claude.WeeklyFraction > 0 || item.Claude.FiveHourFraction > 0
 		if !hasClaude {
-			cwk = 1.0
-			cfh = 1.0
+			if tierNorm == "FREE" {
+				cwk = 0.0
+				cfh = 0.0
+			} else {
+				cwk = 1.0
+				cfh = 1.0
+			}
 		}
 		nowUTC := time.Now().UTC()
 		refGem := item.LastUpdated
@@ -388,7 +394,12 @@ func (qs *QuotaStore) SaveToDisk() error {
 				WeeklyAnchored:    strings.TrimSpace(q.WeeklyReset) != "",
 			},
 			Claude: logBucket{
-				ModelID:           "3p-weekly",
+				ModelID: func() string {
+					if !q.HasClaudeQuota && strings.EqualFold(q.Tier, "FREE") {
+						return ""
+					}
+					return "3p-weekly"
+				}(),
 				RemainingFraction: q.ClaudeWeeklyFraction,
 				FiveHourFraction:  q.ClaudeFiveHourFraction,
 				WeeklyFraction:    q.ClaudeWeeklyFraction,
@@ -800,7 +811,11 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 	} else if !hasFh && hasWk {
 		fh = wk
 	}
-	if !hasCwk && hasCfh {
+	hasClaude := hasCwk || hasCfh
+	if !hasClaude && strings.EqualFold(tier, "FREE") {
+		cwk = 0.0
+		cfh = 0.0
+	} else if !hasCwk && hasCfh {
 		cwk = cfh
 	} else if !hasCfh && hasCwk {
 		cfh = cwk
@@ -808,6 +823,14 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 
 	minGem := math.Min(wk, fh)
 	minClaude := math.Min(cwk, cfh)
+	overallMin := minGem
+	if hasClaude {
+		overallMin = math.Min(minGem, minClaude)
+	}
+	statusClaude := minClaude
+	if !hasClaude && strings.EqualFold(tier, "FREE") {
+		statusClaude = 1.0 // Avoid false "Low Claude" status label on FREE accounts where Claude pool does not exist
+	}
 	out := AccountQuota{
 		Email:                  email,
 		Tier:                   tier,
@@ -815,11 +838,11 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		FiveHourFraction:       fh,
 		ClaudeWeeklyFraction:   cwk,
 		ClaudeFiveHourFraction: cfh,
-		HasClaudeQuota:         hasCwk || hasCfh,
-		MinModelFraction:       math.Min(minGem, minClaude),
+		HasClaudeQuota:         hasClaude,
+		MinModelFraction:       overallMin,
 		AICreditsAmount:        aiCreditsAmt,
 		AICreditsMinUse:        aiCreditsMinUse,
-		Status:                 classifyQuotaStatus(minGem, minClaude),
+		Status:                 classifyQuotaStatus(minGem, statusClaude),
 		ProjectID:              projectID,
 		WeeklyReset:            wkReset,
 		FiveHourReset:          fhReset,
@@ -888,10 +911,11 @@ func normalizeTierName(name string, id string) string {
 	switch {
 	case strings.Contains(comb, "ULTRA"):
 		return "ULTRA"
-	case strings.Contains(comb, "PRO") || strings.Contains(comb, "PLUS") || strings.Contains(comb, "STANDARD"):
-		return "PRO"
-	case strings.Contains(comb, "FREE"):
+	case strings.Contains(comb, "FREE") || strings.Contains(comb, "STARTER") || strings.Contains(comb, "PLUS"):
+		// Google AI Plus ("g1-plus-tier") and Free ("free-tier") both receive "Antigravity Starter Quota" base limits
 		return "FREE"
+	case strings.Contains(comb, "PRO") || strings.Contains(comb, "STANDARD") || strings.Contains(comb, "ENTERPRISE"):
+		return "PRO"
 	default:
 		return "PRO"
 	}

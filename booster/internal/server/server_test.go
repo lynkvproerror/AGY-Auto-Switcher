@@ -562,7 +562,7 @@ func TestServer_PrimeTimersAndConfigPatchEndpoint(t *testing.T) {
 		t.Fatalf("expected 1 Gemini + 1 Claude primed via HTTP endpoint, got %+v", rep)
 	}
 
-	// 3. UI HTML exposes #cfgAutoPrime and #btnPrimeTimers
+	// 3. UI HTML removes manual #btnPrimeTimers button (fully automatic background priming)
 	respUI, err := http.Get(ts.URL + "/")
 	if err != nil || respUI.StatusCode != http.StatusOK {
 		t.Fatalf("GET / failed: %v", err)
@@ -571,8 +571,8 @@ func TestServer_PrimeTimersAndConfigPatchEndpoint(t *testing.T) {
 	_, _ = buf.ReadFrom(respUI.Body)
 	_ = respUI.Body.Close()
 	uiHTML := buf.String()
-	if !strings.Contains(uiHTML, `id="cfgAutoPrime"`) || !strings.Contains(uiHTML, `id="btnPrimeTimers"`) {
-		t.Fatalf("expected #cfgAutoPrime and #btnPrimeTimers in Control Center UI HTML")
+	if strings.Contains(uiHTML, `id="btnPrimeTimers"`) || strings.Contains(uiHTML, "⏱️ Mồi đồng hồ") {
+		t.Fatalf("expected manual #btnPrimeTimers button to be removed from Control Center UI HTML")
 	}
 }
 
@@ -729,5 +729,158 @@ func TestServer_OpenVerifyEndpoint_LaunchesMatchingProfileAndAutoUnlocks(t *test
 	_ = uiResp.Body.Close()
 	if !strings.Contains(uiBuf.String(), "openVerifyAccount") || !strings.Contains(uiBuf.String(), "Mở Verify") {
 		t.Fatalf("expected Control Center HTML to include openVerifyAccount and Mở Verify button")
+	}
+}
+
+func TestServer_AutoPrimeOnLifecycleEvents(t *testing.T) {
+	var mu sync.Mutex
+	primed := map[string]bool{}
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "proj-life",
+				"paidTier":                map[string]any{"id": "PRO", "name": "PRO"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":generateContent"):
+			mu.Lock()
+			primed[tok] = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{}})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			mu.Lock()
+			ok := primed[tok]
+			mu.Unlock()
+			wkRst, desc := "", ""
+			if ok {
+				wkRst = time.Now().UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339)
+				desc = "used"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": wkRst, "description": desc},
+							{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": wkRst, "description": desc},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer cloudSrv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "reenable@example.com", AccessToken: "tok-reenable", RefreshToken: "rt-reenable",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", Status: "off",
+	})
+	_ = vStore.SetAccountStatus("reenable@example.com", "off")
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "singleref@example.com", AccessToken: "tok-singleref", RefreshToken: "rt-singleref",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", Status: "on",
+	})
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), cloudSrv.URL)
+	qs.Set(switcher.AccountQuota{Email: "reenable@example.com", Tier: "PRO", WeeklyFraction: 1.0, FiveHourFraction: 1.0})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             cfgStore,
+		Quotas:             qs,
+		PrimeStepDelay:     1 * time.Millisecond,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Re-enabling a paused PRO account via toggle-account ("status":"on") automatically primes its Weekly timer
+	resp1, err := http.Post(ts.URL+"/api/switcher/toggle-account", "application/json", strings.NewReader(`{"email":"reenable@example.com","status":"on"}`))
+	if err != nil || resp1.StatusCode != http.StatusOK {
+		t.Fatalf("toggle-account failed: %v %v", resp1, err)
+	}
+	_ = resp1.Body.Close()
+
+	// 2. Single-account refresh-quota (e.g. 00:00 countdown expiry) automatically primes untouched Weekly timer
+	resp2, err := http.Post(ts.URL+"/api/switcher/refresh-quota", "application/json", strings.NewReader(`{"email":"singleref@example.com"}`))
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("single refresh-quota failed: %v %v", resp2, err)
+	}
+	_ = resp2.Body.Close()
+
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		q1, ok1 := eng.GetAccountQuota("reenable@example.com")
+		q2, ok2 := eng.GetAccountQuota("singleref@example.com")
+		if ok1 && ok2 && q1.WeeklyReset != "" && q2.WeeklyReset != "" {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	q1, _ := eng.GetAccountQuota("reenable@example.com")
+	q2, _ := eng.GetAccountQuota("singleref@example.com")
+	t.Fatalf("expected both lifecycle events to auto-prime timers: reenable=%+v singleref=%+v", q1, q2)
+}
+
+func TestControlCenterUI_StreamlinedLayoutAndSmartDrawer(t *testing.T) {
+	vStore := vault.NewMultiStore([]string{filepath.Join(t.TempDir(), "store")})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	_ = resp.Body.Close()
+	html := buf.String()
+
+	// 1. Removed cluttered elements (#btnPrimeTimers, #storesBar)
+	for _, removed := range []string{
+		`id="btnPrimeTimers"`,
+		`id="storesBar"`,
+		"Kho lưu trữ chuẩn:",
+		"⏱️ Mồi đồng hồ",
+	} {
+		if strings.Contains(html, removed) {
+			t.Fatalf("expected removed clutter %q to be absent from Control Center HTML", removed)
+		}
+	}
+
+	// 2. Smart Tool Drawer & 3 Onboarding/Scan buttons exist and are positioned ABOVE #accountsTbody (not at page bottom!)
+	idxAccounts := strings.Index(html, `id="accountsTbody"`)
+	if idxAccounts <= 0 {
+		t.Fatal("missing #accountsTbody in HTML")
+	}
+	for _, id := range []string{
+		`id="tabBtnOAuth"`,
+		`id="tabBtnImport"`,
+		`id="tabBtnScan"`,
+		`id="toolDrawer"`,
+		`id="drawerOAuth"`,
+		`id="drawerImport"`,
+		`id="drawerScan"`,
+	} {
+		pos := strings.Index(html, id)
+		if pos <= 0 {
+			t.Fatalf("expected %s in Control Center HTML", id)
+		}
+		if pos > idxAccounts {
+			t.Fatalf("expected %s (pos=%d) to be placed ABOVE #accountsTbody (pos=%d)", id, pos, idxAccounts)
+		}
 	}
 }

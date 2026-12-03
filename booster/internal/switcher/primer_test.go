@@ -498,3 +498,111 @@ func TestPrimeAfterExpiredWeeklyRollover(t *testing.T) {
 		t.Fatalf("expected rollover@example.com new weekly cycle auto-primed, got %+v (primeCount=%d)", qAfter, primeCount)
 	}
 }
+
+func TestTriggerAutoPrimeAsync_CoalescesAndPrimesOnSwitch(t *testing.T) {
+	var mu sync.Mutex
+	primedTokens := map[string]bool{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "proj-auto",
+				"paidTier":                map[string]any{"id": "PRO", "name": "PRO"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":generateContent"):
+			mu.Lock()
+			primedTokens[tok] = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{}})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			mu.Lock()
+			isPrimed := primedTokens[tok]
+			mu.Unlock()
+			now := time.Now().UTC()
+			wkRst := now.Add(6 * 24 * time.Hour).Format(time.RFC3339)
+			fhRst := ""
+			fhFrac := 1.0
+			fhDesc := ""
+			if isPrimed || tok == "tok-cur" || tok == "tok-next" {
+				fhRst = now.Add(4 * time.Hour).Format(time.RFC3339)
+				fhFrac = 0.999998
+				fhDesc = "You have used some of your 5-hour limit."
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.90, "resetTime": wkRst, "description": "You have used some of your weekly limit."},
+							{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": fhFrac, "resetTime": fhRst, "description": fhDesc},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	storeDir := filepath.Join(t.TempDir(), "store")
+	vStore := vault.NewMultiStore([]string{storeDir})
+	for _, item := range []struct{ email, tok string }{
+		{"cur@example.com", "tok-cur"},
+		{"next@example.com", "tok-next"},
+		{"promoted@example.com", "tok-promoted"},
+	} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: item.email, AccessToken: item.tok, RefreshToken: "rt-" + item.tok,
+			Expiry: time.Now().Add(time.Hour), Tier: "PRO", Status: "on",
+		})
+	}
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(t.TempDir(), "cfg.json"))
+	_, _ = cfgStore.Update(switcher.Config{
+		AutoSwitchEnabled: true, QuotaThreshold: 0.20, SmartBurnRate: true,
+		AutoPrimeTimers: true, PreWarm5hCount: 1, PollIntervalSec: 180,
+	})
+	qs := switcher.NewQuotaStore(t.TempDir(), srv.URL)
+	now := time.Now().UTC()
+	qs.Set(switcher.AccountQuota{Email: "cur@example.com", Tier: "PRO", WeeklyFraction: 0.15, FiveHourFraction: 0.15, WeeklyReset: now.Add(48 * time.Hour).Format(time.RFC3339), FiveHourReset: now.Add(2 * time.Hour).Format(time.RFC3339)})
+	qs.Set(switcher.AccountQuota{Email: "next@example.com", Tier: "PRO", WeeklyFraction: 0.90, FiveHourFraction: 0.90, WeeklyReset: now.Add(48 * time.Hour).Format(time.RFC3339), FiveHourReset: now.Add(4 * time.Hour).Format(time.RFC3339)})
+	// promoted@example.com has WeeklyReset anchored, 5h untouched; once we switch from cur -> next, promoted becomes #1 standby!
+	qs.Set(switcher.AccountQuota{Email: "promoted@example.com", Tier: "PRO", WeeklyFraction: 0.88, FiveHourFraction: 1.0, WeeklyReset: now.Add(72 * time.Hour).Format(time.RFC3339)})
+
+	activeEmail := "cur@example.com"
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		PrimeStepDelay:   1 * time.Millisecond,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			activeEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	// Switching to next@example.com promotes promoted@example.com into Top-1 standby -> should auto-prime its 5h clock!
+	if _, err := eng.SwitchManual(context.Background(), "next@example.com"); err != nil {
+		t.Fatalf("SwitchManual failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if q, ok := qs.Get("promoted@example.com"); ok && q.FiveHourReset != "" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	qProm, _ := qs.Get("promoted@example.com")
+	t.Fatalf("expected promoted@example.com 5h clock to auto-prime after switch without manual button, got %+v", qProm)
+}

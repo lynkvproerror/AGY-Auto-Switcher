@@ -254,6 +254,42 @@ type accountPrimePlan struct {
 	clIs5hWarm    bool
 }
 
+// TriggerAutoPrimeAsync schedules a coalesced, non-blocking background pass of PrimeUntouchedTimers
+// whenever AutoPrimeTimers is enabled. Concurrent lifecycle triggers coalesce safely so any newly
+// added, re-enabled, unlocked, refreshed, or promoted standby account gets primed automatically.
+func (e *Engine) TriggerAutoPrimeAsync() {
+	if e == nil || e.deps.Config == nil || !e.deps.Config.Get().AutoPrimeTimers {
+		return
+	}
+	e.primeWorkerMu.Lock()
+	if e.primeRunning {
+		e.primeRerun = true
+		e.primeWorkerMu.Unlock()
+		return
+	}
+	e.primeRunning = true
+	e.primeRerun = false
+	e.primeWorkerMu.Unlock()
+
+	go func() {
+		for {
+			pCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			_, _ = e.PrimeUntouchedTimers(pCtx, false)
+			cancel()
+
+			e.primeWorkerMu.Lock()
+			if !e.primeRerun || !e.deps.Config.Get().AutoPrimeTimers {
+				e.primeRunning = false
+				e.primeRerun = false
+				e.primeWorkerMu.Unlock()
+				return
+			}
+			e.primeRerun = false
+			e.primeWorkerMu.Unlock()
+		}
+	}()
+}
+
 // PrimeUntouchedTimers inspects enabled PRO/ULTRA accounts and safely anchors:
 //  1) All untouched 100% Weekly timers across both Gemini and Claude·GPT pools (locking the 7-day rolling window so 30-day plans yield 5 weekly cycles),
 //  2) Up to Config.PreWarm5hCount top-ranked standby 5h timers when Antigravity is running (enabling Double-Tap 5h throughput without touching idle tail accounts).

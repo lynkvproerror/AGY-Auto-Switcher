@@ -133,11 +133,12 @@ func main() {
 				Expiry:       acc.Expiry,
 				Tier:         acc.Tier,
 			})
-			if err == nil && swEngine != nil && acc.Tier == "" {
+			if err == nil && swEngine != nil {
 				go func(em string) {
 					rCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					defer cancel()
 					_, _ = swEngine.RefreshQuotas(rCtx, em)
+					cancel()
+					swEngine.TriggerAutoPrimeAsync()
 				}(acc.Email)
 			}
 			return err

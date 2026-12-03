@@ -115,11 +115,40 @@
       background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35); display: none;
     }
     .pending-box.active { display: block; }
-    .stores-bar {
-      font-size: 11.8px; color: var(--muted); background: #080d19; border: 1px solid var(--border);
-      border-radius: 8px; padding: 8px 12px; margin-bottom: 14px;
+    .toolbar-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn-tab {
+      padding: 7px 12px; font-size: 12.5px; border-radius: 9px;
+      background: #131d31; border: 1px solid var(--border); color: #cbd5e1;
     }
-    .stores-bar code { color: #7dd3fc; }
+    .btn-tab:hover:not(:disabled) { background: #1d2b45; color: #f8fafc; border-color: #3b5170; }
+    .btn-tab.active {
+      background: rgba(14, 165, 233, 0.16); border-color: rgba(56, 189, 248, 0.65); color: #7dd3fc;
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.18);
+    }
+    .tab-pill {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; line-height: 1.3;
+    }
+    .tab-pill.warn { background: rgba(245, 158, 11, 0.22); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .tab-pill.muted { background: rgba(148, 163, 184, 0.14); color: #94a3b8; }
+    .smart-hint-bar {
+      display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+      padding: 8px 13px; margin-bottom: 12px; border-radius: 10px;
+      background: rgba(245, 158, 11, 0.09); border: 1px solid rgba(245, 158, 11, 0.32);
+      font-size: 12.5px; color: #fde68a;
+    }
+    .smart-hint-bar.visible { display: flex; }
+    .tool-drawer {
+      display: none; background: #080d19; border: 1px solid rgba(56, 189, 248, 0.32);
+      border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
+    }
+    .tool-drawer.open { display: block; }
+    .drawer-head {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+      padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid rgba(38, 52, 73, 0.75);
+    }
+    .drawer-pane { display: none; }
+    .drawer-pane.active { display: block; }
   </style>
 </head>
 <body>
@@ -141,7 +170,6 @@
       </div>
     </header>
 
-    <div class="stores-bar" id="storesBar">Đang kiểm tra kho lưu trữ...</div>
     <div id="toastBox" class="toast"></div>
 
     <div class="hero-grid">
@@ -154,7 +182,6 @@
           </div>
           <div class="row">
             <button class="btn-primary" id="btnSmartSwitch" onclick="switchAccount('')">⚡ Chuyển thông minh ngay</button>
-            <button class="btn-secondary" id="btnPrimeTimers" onclick="primeTimersNow()" title="Gửi ngầm 1 token siêu nhỏ (~0.0005%) kích hoạt đồng hồ đếm ngược Tuần (Gemini + Claude) cho mọi nick PRO/ULTRA đang Bật và mồi trước Top 3 bình 5h dự phòng — 0% rủi ro trừ AI Credits">⏱️ Mồi đồng hồ</button>
             <button class="btn-secondary" id="btnRefreshAllQuota" onclick="refreshQuota('')" title="Đồng bộ kho, kiểm tra/làm mới Token và cập nhật Quota (Gemini, Claude·GPT) &amp; AI Credits">🔄 Cập nhật toàn bộ</button>
           </div>
         </div>
@@ -166,7 +193,7 @@
 
       <div class="card">
         <h2>⚙️ Cấu hình Động (Lưu &amp; Áp dụng Tức thì)</h2>
-        <p class="desc">Tự động nhận diện model đang chạy trong IDE và áp dụng trực tiếp tại runtime.</p>
+        <p class="desc">Tự động nhận diện model đang chạy trong IDE và tự mồi ngầm đồng hồ Reset Tuần &amp; Top 3 bình 5h.</p>
         <div class="cfg-row">
           <label class="toggle-lbl">
             <input type="checkbox" id="cfgAutoSwitch" onchange="saveSwitcherConfig()">
@@ -179,10 +206,6 @@
           <label class="toggle-lbl">
             <input type="checkbox" id="cfgAutoResume" onchange="saveSwitcherConfig()">
             <span><b>Tự khôi phục phiên bị nghẽn quota</b></span>
-          </label>
-          <label class="toggle-lbl" title="Tự động gửi ngầm 1 token (~0.0005%) khóa mốc Reset Tuần 7 ngày cho toàn bộ nick PRO/ULTRA đang Bật (cả Gemini &amp; Claude) + mồi trước bình 5h cho Top 3 nick dự phòng kế tiếp (bỏ qua nick FREE/Tắt, 0% rủi ro trừ AI Credits)">
-            <input type="checkbox" id="cfgAutoPrime" onchange="saveSwitcherConfig()">
-            <span><b>Tự mồi đồng hồ Reset</b> (Tuần + Top 3 5h)</span>
           </label>
         </div>
         <div class="row" style="margin-top:12px;">
@@ -202,10 +225,100 @@
     </div>
 
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
         <div>
           <h2 style="margin:0;">📊 Danh sách Tài khoản &amp; Xếp hạng Ưu tiên (<span id="authCount">0</span>)</h2>
           <p class="desc" style="margin:4px 0 0;" id="rankingDescLabel">Tự động xếp hạng tối ưu: <b style="color:#7dd3fc;">Gói → Áp lực đốt trước giờ Reset Tuần (% / ngày) + Đệm thông thoáng bình 5h</b>.</p>
+        </div>
+        <div class="toolbar-tabs">
+          <button class="btn-tab" id="tabBtnOAuth" onclick="toggleToolDrawer('oauth')" title="Mở nhanh khung ủy quyền Google OAuth 1-Click">
+            <span>➕ Thêm OAuth</span>
+            <span id="oauthPendingBadge" class="tab-pill warn" style="display:none;">⏳ Chờ</span>
+          </button>
+          <button class="btn-tab" id="tabBtnImport" onclick="toggleToolDrawer('import')" title="Nạp danh sách Refresh Token đa định dạng">
+            <span>📥 Nạp Token</span>
+          </button>
+          <button class="btn-tab" id="tabBtnScan" onclick="toggleToolDrawer('scan')" title="Quét &amp; kiểm tra Gmail nghi vấn gói Pro trên các Profile trình duyệt">
+            <span>🔍 Quét Trình duyệt</span>
+            <span id="scanCandidateCount" class="tab-pill muted">0</span>
+          </button>
+          <button class="btn-danger" id="btnCleanup" style="display:none;padding:7px 11px;font-size:12.5px;" onclick="cleanupDrafts()">🧹 Dọn nháp (<span id="draftCount">0</span>)</button>
+        </div>
+      </div>
+
+      <div id="smartScanHint" class="smart-hint-bar">
+        <span>💡 Phát hiện <b id="smartHintProCount">0</b> Gmail nghi vấn gói <b>Pro</b> chưa kết nối trong trình duyệt của bạn.</span>
+        <div class="row" style="gap:6px;">
+          <button class="btn-primary" style="padding:5px 10px;font-size:12px;" onclick="openToolDrawer('scan')">🔎 Mở xem &amp; kiểm tra</button>
+          <button class="btn-secondary" style="padding:5px 9px;font-size:11.5px;" onclick="dismissScanHint()" title="Ẩn gợi ý cho danh sách ứng viên hiện tại">✕</button>
+        </div>
+      </div>
+
+      <div id="toolDrawer" class="tool-drawer">
+        <div class="drawer-head">
+          <div style="font-size:14px;font-weight:700;color:#e2e8f0;" id="drawerTitle">🚀 Thêm Tài khoản OAuth 1-Click</div>
+          <div class="row" style="gap:8px;flex:1;justify-content:flex-end;">
+            <input type="text" id="proxyInput" placeholder="🌐 Proxy tùy chọn: http://127.0.0.1:7890 (trống nếu trực tiếp)" style="width:310px;max-width:100%;padding:6px 10px;font-size:12px;">
+            <button class="btn-secondary" style="padding:6px 11px;font-size:12px;" onclick="closeToolDrawer()">✕ Thu gọn</button>
+          </div>
+        </div>
+
+        <div id="drawerOAuth" class="drawer-pane">
+          <p class="desc" style="margin-bottom:10px;">Ủy quyền Google lấy trực tiếp <code>refresh_token</code> chuẩn Antigravity và tự động mồi đồng hồ chu kỳ ngay khi hoàn tất.</p>
+          <div class="row">
+            <button class="btn-primary" onclick="startOAuth(true)">🚀 Bật trình duyệt đăng nhập</button>
+            <button class="btn-secondary" onclick="startOAuth(false)">📋 Copy Link (Ẩn danh)</button>
+          </div>
+          <div id="pendingBox" class="pending-box">
+            <div style="font-size:12.5px;font-weight:600;color:#7dd3fc;margin-bottom:6px;">⏳ Đang chờ Google phản hồi...</div>
+            <input type="text" id="authUrlDisplay" readonly onclick="this.select()" style="margin-bottom:8px;font-size:12px;">
+            <div class="row">
+              <input type="text" id="manualCallbackInput" placeholder="Dán URL http://127.0.0.1:.../oauth-callback?code=... nếu mở trên máy khác" style="flex:1;min-width:240px;">
+              <button class="btn-primary" onclick="submitManualCallback()">Xác nhận</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="drawerImport" class="drawer-pane">
+          <p class="desc" style="margin-bottom:8px;">Hỗ trợ: dòng <code>1//...</code>, <code>email|pass|1//...</code>, JSON (<code>refresh_token</code> / <code>refreshToken</code>), URL-encoded, Base64, <code>.env</code>.</p>
+          <textarea id="batchInput" placeholder="1//0gxxxxxxxxxxxxxxxxxxxxxxxx&#10;email@gmail.com|pass|1//0gyyyyyyyyyy&#10;{&quot;refreshToken&quot;:&quot;1//0gzzzzzzzzzz&quot;}"></textarea>
+          <div class="row" style="margin-top:8px;gap:12px;">
+            <button class="btn-primary" id="btnImport" onclick="importTokens()">📥 Nạp vào kho</button>
+            <label style="font-size:12px;color:#cbd5e1;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+              <input type="checkbox" id="chkImportProOnly" checked>
+              <span>Chỉ nạp gói <b>PRO / ULTRA</b> (bỏ qua FREE)</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="drawerScan" class="drawer-pane">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <p class="desc" style="margin:0;flex:1;min-width:240px;" id="scanSummaryDesc">Chỉ quét <b>Gmail cá nhân (@gmail.com)</b> trên Chrome / Edge / Cốc Cốc (tự loại bỏ tài khoản Workspace), mở đúng Profile gốc và <b>chỉ lưu gói PRO/ULTRA</b>.</p>
+            <div class="row" style="gap:8px;">
+              <label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="chkHideSkippedFree" checked onchange="lastScanSignature=''; refreshStatus();">
+                <span>Ẩn nick đã xác nhận FREE/403 (<span id="skippedFreeCount">0</span>)</span>
+              </label>
+              <button class="btn-secondary" id="btnScanBrowsers" onclick="scanBrowserProfiles()">🔍 Quét lại Trình duyệt</button>
+              <button class="btn-primary" id="btnProbeCandidates" onclick="probeBrowserProfiles([])">🚀 Mở kiểm tra nhóm nghi vấn Pro</button>
+            </div>
+          </div>
+          <div class="acc-table-wrap">
+            <table class="acc-table">
+              <thead>
+                <tr>
+                  <th>Trình duyệt · Profile</th>
+                  <th>Tài khoản chưa kết nối</th>
+                  <th>Tín hiệu gói Pro</th>
+                  <th>Trạng thái / Kết quả lọc</th>
+                  <th style="text-align:right;">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="browserScanTbody">
+                <tr><td colspan="5" style="color:#64748b;text-align:center;padding:14px;">Đang quét danh sách Profile trình duyệt...</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -229,75 +342,6 @@
         </table>
       </div>
     </div>
-
-    <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
-        <div>
-          <h2 style="margin:0;">🔍 Quét Gmail Pro trong Trình duyệt (<span id="scanCandidateCount">0</span> ứng viên)</h2>
-          <p class="desc" style="margin:4px 0 0;" id="scanSummaryDesc">Chỉ quét <b>Gmail cá nhân (@gmail.com)</b> trên Chrome / Edge / Cốc Cốc (tự loại bỏ tài khoản Workspace), mở đúng Profile gốc và <b>chỉ lưu gói PRO/ULTRA</b>.</p>
-        </div>
-        <div class="row" style="gap:8px;">
-          <label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-            <input type="checkbox" id="chkHideSkippedFree" checked onchange="lastScanSignature=''; refreshStatus();">
-            <span>Ẩn nick đã xác nhận FREE/403 (<span id="skippedFreeCount">0</span>)</span>
-          </label>
-          <button class="btn-secondary" id="btnScanBrowsers" onclick="scanBrowserProfiles()">🔍 Quét lại Trình duyệt</button>
-          <button class="btn-primary" id="btnProbeCandidates" onclick="probeBrowserProfiles([])">🚀 Kiểm tra &amp; Nạp tự động nhóm nghi vấn Pro</button>
-        </div>
-      </div>
-      <div class="acc-table-wrap">
-        <table class="acc-table">
-          <thead>
-            <tr>
-              <th>Trình duyệt · Profile</th>
-              <th>Tài khoản chưa kết nối</th>
-              <th>Tín hiệu gói Pro</th>
-              <th>Trạng thái / Kết quả lọc</th>
-              <th style="text-align:right;">Thao tác</th>
-            </tr>
-          </thead>
-          <tbody id="browserScanTbody">
-            <tr><td colspan="5" style="color:#64748b;text-align:center;padding:14px;">Đang quét danh sách Profile trình duyệt...</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <h2>🚀 Thêm Tài khoản OAuth 1-Click</h2>
-        <p class="desc">Ủy quyền Google lấy trực tiếp <code>refresh_token</code> chuẩn Antigravity.</p>
-        <input type="text" id="proxyInput" placeholder="Proxy tùy chọn: http://127.0.0.1:7890 (để trống nếu mạng trực tiếp)" style="margin-bottom:10px;">
-        <div class="row">
-          <button class="btn-primary" onclick="startOAuth(true)">🚀 Bật trình duyệt đăng nhập</button>
-          <button class="btn-secondary" onclick="startOAuth(false)">📋 Copy Link (Ẩn danh)</button>
-        </div>
-        <div id="pendingBox" class="pending-box">
-          <div style="font-size:12.5px;font-weight:600;color:#7dd3fc;margin-bottom:6px;">⏳ Đang chờ Google phản hồi...</div>
-          <input type="text" id="authUrlDisplay" readonly onclick="this.select()" style="margin-bottom:8px;font-size:12px;">
-          <div class="row">
-            <input type="text" id="manualCallbackInput" placeholder="Dán URL http://127.0.0.1:.../oauth-callback?code=... nếu mở trên máy khác">
-            <button class="btn-primary" onclick="submitManualCallback()">Xác nhận</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>📥 Nạp Hàng loạt Refresh Token (Đa định dạng)</h2>
-        <p class="desc">Hỗ trợ: dòng <code>1//...</code>, <code>email|pass|1//...</code>, JSON (<code>refresh_token</code> / <code>refreshToken</code>), URL-encoded, Base64, <code>.env</code>.</p>
-        <textarea id="batchInput" placeholder="1//0gxxxxxxxxxxxxxxxxxxxxxxxx&#10;email@gmail.com|pass|1//0gyyyyyyyyyy&#10;{&quot;refreshToken&quot;:&quot;1//0gzzzzzzzzzz&quot;}"></textarea>
-        <div class="row" style="margin-top:8px;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-          <div class="row" style="gap:10px;">
-            <button class="btn-primary" id="btnImport" onclick="importTokens()">📥 Nạp vào kho</button>
-            <label style="font-size:12px;color:#cbd5e1;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-              <input type="checkbox" id="chkImportProOnly" checked>
-              <span>Chỉ nạp gói <b>PRO / ULTRA</b> (bỏ qua FREE)</span>
-            </label>
-          </div>
-          <button class="btn-danger" id="btnCleanup" style="display:none;" onclick="cleanupDrafts()">🧹 Dọn nháp (<span id="draftCount">0</span>)</button>
-        </div>
-      </div>
-    </div>
   </div>
 
   <script>
@@ -309,14 +353,73 @@
     let fastPollTimer = null;
     let lastTbodySignature = '';
     let lastScanSignature = '';
+    let latestScanPayload = null;
+    let activeToolTab = '';
+    let wasOAuthPending = false;
+    let dismissedPendingAuthUrl = '';
+    let currentProHintSig = '';
     let pointerDownUntil = 0;
     const autoResetCooldownMap = {};
 
     document.addEventListener('pointerdown', (ev) => {
-      if (ev.target && ev.target.closest && ev.target.closest('button, select, input')) {
+      if (ev.target && ev.target.closest && ev.target.closest('button, select, input, textarea')) {
         pointerDownUntil = Date.now() + 1200;
       }
     }, true);
+
+    function openToolDrawer(tab) {
+      activeToolTab = tab || '';
+      const drawer = document.getElementById('toolDrawer');
+      const titles = {
+        oauth: '🚀 Thêm Tài khoản OAuth 1-Click',
+        import: '📥 Nạp Hàng loạt Refresh Token (Đa định dạng)',
+        scan: '🔍 Quét & Kiểm tra Gmail Pro trong Trình duyệt'
+      };
+      if (!activeToolTab || !titles[activeToolTab]) {
+        closeToolDrawer();
+        return;
+      }
+      drawer.classList.add('open');
+      document.getElementById('drawerTitle').textContent = titles[activeToolTab];
+      document.getElementById('drawerOAuth').classList.toggle('active', activeToolTab === 'oauth');
+      document.getElementById('drawerImport').classList.toggle('active', activeToolTab === 'import');
+      document.getElementById('drawerScan').classList.toggle('active', activeToolTab === 'scan');
+      document.getElementById('tabBtnOAuth').classList.toggle('active', activeToolTab === 'oauth');
+      document.getElementById('tabBtnImport').classList.toggle('active', activeToolTab === 'import');
+      document.getElementById('tabBtnScan').classList.toggle('active', activeToolTab === 'scan');
+      document.getElementById('smartScanHint').classList.remove('visible');
+      if (activeToolTab === 'scan' && latestScanPayload) {
+        lastScanSignature = '';
+        renderBrowserScanSection(latestScanPayload);
+      }
+    }
+
+    function closeToolDrawer() {
+      if (activeToolTab === 'oauth') {
+        const curAuth = (document.getElementById('authUrlDisplay') || {}).value || '';
+        if (curAuth) dismissedPendingAuthUrl = curAuth;
+      }
+      activeToolTab = '';
+      document.getElementById('toolDrawer').classList.remove('open');
+      ['drawerOAuth', 'drawerImport', 'drawerScan'].forEach(id => document.getElementById(id).classList.remove('active'));
+      ['tabBtnOAuth', 'tabBtnImport', 'tabBtnScan'].forEach(id => document.getElementById(id).classList.remove('active'));
+      if (latestScanPayload) renderBrowserScanSection(latestScanPayload);
+    }
+
+    function toggleToolDrawer(tab) {
+      if (activeToolTab === tab) {
+        closeToolDrawer();
+      } else {
+        openToolDrawer(tab);
+      }
+    }
+
+    function dismissScanHint() {
+      if (currentProHintSig) {
+        try { sessionStorage.setItem('agy_dismissed_pro_scan_sig', currentProHintSig); } catch (e) {}
+      }
+      document.getElementById('smartScanHint').classList.remove('visible');
+    }
 
     function ensureFastPoll() {
       if (!fastPollTimer) {
@@ -457,16 +560,6 @@
         const res = await fetch('/api/status');
         const data = await res.json();
 
-        const stores = data.store_dirs || [];
-        if (stores.length === 1) {
-          const shortStore = stores[0].replace(/^.*[\\/]/, 'accounts_store/');
-          document.getElementById('storesBar').innerHTML =
-            '📂 Kho lưu trữ chuẩn: <code title="' + stores[0].replace(/"/g, '&quot;') + '">' + stores[0] + '</code>';
-        } else {
-          document.getElementById('storesBar').innerHTML =
-            '📂 Kho đồng bộ (' + stores.length + '): ' + stores.map(s => '<code>' + s + '</code>').join(' | ');
-        }
-
         const sw = data.switcher || {};
         const cr = data.credits_status || {};
         const g = data.idle_gate || {};
@@ -525,8 +618,6 @@
           document.getElementById('cfgAutoSwitch').checked = !!sw.config.auto_switch_enabled;
           document.getElementById('cfgLastMileDrain').checked = sw.config.last_mile_drain !== false;
           document.getElementById('cfgAutoResume').checked = !!sw.config.auto_resume_stalled;
-          const autoPrimeEl = document.getElementById('cfgAutoPrime');
-          if (autoPrimeEl) autoPrimeEl.checked = sw.config.auto_prime_timers !== false;
           document.getElementById('cfgThresholdPct').value = Math.round((sw.config.quota_threshold || 0.20) * 100);
           const stratEl = document.getElementById('cfgRankStrategy');
           if (stratEl) {
@@ -690,12 +781,26 @@
         renderBrowserScanSection(data.browser_scan);
 
         const pBox = document.getElementById('pendingBox');
-        if (data.pending_session && data.pending_session.auth_url) {
+        const pendingBadge = document.getElementById('oauthPendingBadge');
+        const hasPendingOAuth = !!(data.pending_session && data.pending_session.auth_url);
+        if (pendingBadge) {
+          pendingBadge.style.display = hasPendingOAuth ? 'inline-flex' : 'none';
+        }
+        if (hasPendingOAuth) {
           pBox.classList.add('active');
           document.getElementById('authUrlDisplay').value = data.pending_session.auth_url;
+          if (!activeToolTab && dismissedPendingAuthUrl !== data.pending_session.auth_url) {
+            openToolDrawer('oauth');
+          }
         } else {
           pBox.classList.remove('active');
+          document.getElementById('authUrlDisplay').value = '';
+          dismissedPendingAuthUrl = '';
+          if (wasOAuthPending && activeToolTab === 'oauth') {
+            closeToolDrawer();
+          }
         }
+        wasOAuthPending = hasPendingOAuth;
       } catch (e) {}
     }
 
@@ -709,7 +814,7 @@
         prefer_high_weekly: strat !== 'fiveh_first',
         last_mile_drain: document.getElementById('cfgLastMileDrain').checked,
         auto_resume_stalled: document.getElementById('cfgAutoResume').checked,
-        auto_prime_timers: !!(document.getElementById('cfgAutoPrime') && document.getElementById('cfgAutoPrime').checked),
+        auto_prime_timers: true,
         quota_threshold: Math.max(0.02, Math.min(0.95, pct / 100.0)),
         quota_pool_mode: 'auto'
       };
@@ -724,45 +829,8 @@
         return;
       }
       const modeName = data.smart_burn_rate ? '🔥 Smart Burn-Rate (Tối ưu hạn Reset)' : (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao');
-      showToast('⚙️ Đã áp dụng: ' + modeName + ' · ngưỡng ' + Math.round(data.quota_threshold * 100) + '%' + (data.last_mile_drain ? ' · Vét cạn BẬT' : '') + (data.auto_prime_timers ? ' · Tự mồi đồng hồ BẬT' : ' · Tự mồi đồng hồ TẮT') + '.', false);
+      showToast('⚙️ Đã áp dụng: ' + modeName + ' · ngưỡng ' + Math.round(data.quota_threshold * 100) + '%' + (data.last_mile_drain ? ' · Vét cạn BẬT' : '') + '.', false);
       refreshStatus();
-    }
-
-    async function primeTimersNow() {
-      const btn = document.getElementById('btnPrimeTimers');
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = '⏳ Đang mồi...';
-      }
-      showToast('⏱️ Đang kiểm tra và mồi đồng hồ Reset (Gemini & Claude) cho các tài khoản PRO/ULTRA đang Bật...', false);
-      try {
-        const res = await fetch('/api/switcher/prime-timers', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({})
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          showToast('❌ ' + (data.error || 'Mồi đồng hồ thất bại'), true);
-          return;
-        }
-        const gem = data.primed_gemini || 0;
-        const cl = data.primed_claude || 0;
-        const warm5h = data.pre_warmed_5h || 0;
-        if (gem === 0 && cl === 0) {
-          showToast('✅ Tất cả đồng hồ Tuần & nhóm Top dự phòng 5h của các nick PRO đang Bật đều đã mở sẵn!', false);
-        } else {
-          const extra5h = warm5h > 0 ? (' (gồm ' + warm5h + ' bình 5h dự phòng)') : '';
-          showToast('✅ Đã mở đồng hồ thành công: ' + gem + ' nhánh Gemini · ' + cl + ' nhánh Claude' + extra5h + ' (' + ((data.duration_ms || 0) / 1000).toFixed(1) + 's)!', false);
-        }
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = '⏱️ Mồi đồng hồ';
-        }
-        lastTbodySignature = '';
-        refreshStatus();
-      }
     }
 
     async function openVerifyAccount(email, btnEl) {
@@ -935,6 +1003,7 @@
         return;
       }
       document.getElementById('manualCallbackInput').value = '';
+      closeToolDrawer();
       showToast('✅ Đã thêm tài khoản: ' + data.account.email, false);
       refreshStatus();
     }
@@ -949,21 +1018,22 @@
         const res = await fetch('/api/import/tokens', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          raw_input: raw,
-          proxy_url: proxy,
-          pro_only: !!(document.getElementById('chkImportProOnly') && document.getElementById('chkImportProOnly').checked)
-        })
-      });
-      const data = await res.json();
-      const okCount = (data.imported || []).length;
-      const skipCount = (data.skipped || []).length;
-      const failCount = (data.failed || []).length;
-      if (okCount > 0 || skipCount > 0) document.getElementById('batchInput').value = '';
-      const parts = [okCount + ' đã nạp'];
-      if (skipCount > 0) parts.push(skipCount + ' bỏ qua (FREE/403)');
-      if (failCount > 0) parts.push(failCount + ' lỗi token');
-      showToast('📥 Hoàn tất: ' + parts.join(', ') + '.', okCount === 0 && skipCount === 0);
+          body: JSON.stringify({
+            raw_input: raw,
+            proxy_url: proxy,
+            pro_only: !!(document.getElementById('chkImportProOnly') && document.getElementById('chkImportProOnly').checked)
+          })
+        });
+        const data = await res.json();
+        const okCount = (data.imported || []).length;
+        const skipCount = (data.skipped || []).length;
+        const failCount = (data.failed || []).length;
+        if (okCount > 0 || skipCount > 0) document.getElementById('batchInput').value = '';
+        if (okCount > 0 && failCount === 0) closeToolDrawer();
+        const parts = [okCount + ' đã nạp'];
+        if (skipCount > 0) parts.push(skipCount + ' bỏ qua (FREE/403)');
+        if (failCount > 0) parts.push(failCount + ' lỗi token');
+        showToast('📥 Hoàn tất: ' + parts.join(', ') + '.', okCount === 0 && skipCount === 0);
         refreshStatus();
       } finally {
         btn.disabled = false;
@@ -986,17 +1056,33 @@
     function renderBrowserScanSection(bs) {
       const tbody = document.getElementById('browserScanTbody');
       if (!tbody || !bs) return;
+      latestScanPayload = bs;
       const allCands = bs.candidates || [];
       const hideFree = !!(document.getElementById('chkHideSkippedFree') && document.getElementById('chkHideSkippedFree').checked);
       const skippedCnt = allCands.filter(c => c.verdict === 'skipped_free' || c.verdict === 'skipped_forbidden').length;
-      const actionableProCnt = allCands.filter(c =>
+      const actionableCands = allCands.filter(c =>
         (c.signal_level === 'high' || c.signal_level === 'medium') &&
         c.verdict !== 'added_pro' && c.verdict !== 'auto_imported_pro' &&
         c.verdict !== 'skipped_free' && c.verdict !== 'skipped_forbidden'
-      ).length;
+      );
+      const actionableProCnt = actionableCands.length;
 
       document.getElementById('skippedFreeCount').textContent = skippedCnt;
-      document.getElementById('scanCandidateCount').textContent = actionableProCnt;
+      const candBadge = document.getElementById('scanCandidateCount');
+      if (candBadge) {
+        candBadge.textContent = actionableProCnt;
+        candBadge.className = 'tab-pill ' + (actionableProCnt > 0 ? 'warn' : 'muted');
+      }
+      currentProHintSig = actionableCands.map(c => (c.email || '').toLowerCase()).sort().join(',');
+      let dismissedSig = '';
+      try { dismissedSig = sessionStorage.getItem('agy_dismissed_pro_scan_sig') || ''; } catch (e) {}
+      const hintBar = document.getElementById('smartScanHint');
+      if (hintBar) {
+        document.getElementById('smartHintProCount').textContent = actionableProCnt;
+        const shouldShowHint = !activeToolTab && actionableProCnt > 0 && currentProHintSig !== '' && dismissedSig !== currentProHintSig;
+        hintBar.classList.toggle('visible', shouldShowHint);
+      }
+
       const probeBtn = document.getElementById('btnProbeCandidates');
       if (probeBtn) {
         probeBtn.disabled = actionableProCnt === 0;
@@ -1011,6 +1097,8 @@
           'Phát hiện <b>' + bs.total_emails_found + '</b> Gmail cá nhân (<b>' + bs.already_connected + '</b> đã kết nối, <b>' + allCands.length + '</b> chưa kết nối · ' +
           '<b style="color:#f59e0b;">' + actionableProCnt + ' ứng viên nghi vấn Pro</b> · đã tự loại bỏ tài khoản Workspace).';
       }
+
+      if (activeToolTab !== 'scan') return;
 
       const visible = hideFree
         ? allCands.filter(c => c.verdict !== 'skipped_free' && c.verdict !== 'skipped_forbidden')

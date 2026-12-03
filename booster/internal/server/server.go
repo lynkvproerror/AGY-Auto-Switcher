@@ -293,6 +293,16 @@ func (s *Server) Handler() http.Handler {
 			} else {
 				_, _, _ = s.switcherEngine.EvacuateIfActiveDisabled(r.Context(), req.Email)
 			}
+		} else if strings.EqualFold(strings.TrimSpace(req.Status), "on") && s.switcherEngine != nil {
+			targetOn := strings.TrimSpace(req.Email)
+			go func() {
+				if _, ok := s.switcherEngine.GetAccountQuota(targetOn); !ok {
+					rCtx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
+					_, _ = s.switcherEngine.RefreshQuotas(rCtx, targetOn)
+					cancel()
+				}
+				s.switcherEngine.TriggerAutoPrimeAsync()
+			}()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"email":             req.Email,
@@ -321,9 +331,7 @@ func (s *Server) Handler() http.Handler {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 				defer cancel()
 				_, _ = s.switcherEngine.RefreshQuotas(ctx, "")
-				if s.switcherConfig != nil && s.switcherConfig.Get().AutoPrimeTimers {
-					_, _ = s.switcherEngine.PrimeUntouchedTimers(ctx, false)
-				}
+				s.switcherEngine.TriggerAutoPrimeAsync()
 			}()
 			writeJSON(w, http.StatusOK, map[string]any{"started": true, "mode": "all_staggered"})
 			return
@@ -335,6 +343,7 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		s.switcherEngine.TriggerAutoPrimeAsync()
 		writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "email": email})
 	})
 
@@ -382,13 +391,7 @@ func (s *Server) Handler() http.Handler {
 
 		q, hasQ := s.switcherEngine.GetAccountQuota(email)
 		if hasQ && !q.IsForbidden {
-			if s.switcherConfig != nil && s.switcherConfig.Get().AutoPrimeTimers {
-				go func() {
-					pCtx, cancelP := context.WithTimeout(context.Background(), 60*time.Second)
-					defer cancelP()
-					_, _ = s.switcherEngine.PrimeUntouchedTimers(pCtx, false)
-				}()
-			}
+			s.switcherEngine.TriggerAutoPrimeAsync()
 			writeJSON(w, http.StatusOK, map[string]any{
 				"opened":           false,
 				"already_verified": true,
@@ -430,11 +433,7 @@ func (s *Server) Handler() http.Handler {
 				cancelP()
 				if err == nil {
 					if qNow, ok := s.switcherEngine.GetAccountQuota(targetEmail); ok && !qNow.IsForbidden {
-						if s.switcherConfig != nil && s.switcherConfig.Get().AutoPrimeTimers {
-							prCtx, cancelPr := context.WithTimeout(context.Background(), 60*time.Second)
-							_, _ = s.switcherEngine.PrimeUntouchedTimers(prCtx, false)
-							cancelPr()
-						}
+						s.switcherEngine.TriggerAutoPrimeAsync()
 						return
 					}
 				}

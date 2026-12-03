@@ -24,6 +24,7 @@ type Config struct {
 	QuotaThreshold      float64 `json:"quota_threshold"`
 	LowCreditsThreshold int     `json:"low_credits_threshold"`
 	PreferHighWeekly    bool    `json:"prefer_high_weekly"`
+	PreferUltra         bool    `json:"prefer_ultra"`
 	SmartBurnRate       bool    `json:"smart_burn_rate"`
 	LastMileDrain       bool    `json:"last_mile_drain"`
 	QuotaPoolMode       string  `json:"quota_pool_mode"`
@@ -40,6 +41,7 @@ func DefaultConfig() Config {
 		QuotaThreshold:      0.20,
 		LowCreditsThreshold: 50,
 		PreferHighWeekly:    true,
+		PreferUltra:         true,
 		SmartBurnRate:       true,
 		LastMileDrain:       true,
 		QuotaPoolMode:       PoolModeAuto,

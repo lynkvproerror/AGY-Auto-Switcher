@@ -1399,13 +1399,13 @@ func (e *Engine) FindProactiveLastMileRescueCandidate(
 		reqModels = e.deps.QueryActiveModels()
 	}
 	qSnap := e.deps.Quotas.Snapshot()
-	activeTier := tierRank(activeQuota.Tier)
+	activeTier := effectiveTierRank(activeQuota.Tier, cfg.PreferUltra)
 	if activeTier <= 1 && strings.TrimSpace(activeQuota.Tier) == "" {
-		activeTier = tierRank("PRO")
+		activeTier = effectiveTierRank("PRO", cfg.PreferUltra)
 	}
 
 	for _, cand := range ranked {
-		if tierRank(cand.Tier) < activeTier {
+		if effectiveTierRank(cand.Tier, cfg.PreferUltra) < activeTier {
 			continue
 		}
 		if len(reqModels) > 0 {
@@ -1428,6 +1428,125 @@ func (e *Engine) FindProactiveLastMileRescueCandidate(
 		}
 	}
 	return Candidate{}, false
+}
+
+// FindProactiveUltraCandidate checks whether PreferUltra is enabled while the currently running session sits on a
+// lower tier (PRO / PRO_TRIAL / FREE) and an eligible, model-compatible ULTRA account is available with comfortable
+// hysteresis headroom (+8% above effective threshold, accounting for multi-agent load and large prompt contexts).
+func (e *Engine) FindProactiveUltraCandidate(
+	activeEmail string,
+	activePool string,
+	activeQuota AccountQuota,
+	activeAgents int,
+	activeSubs int,
+	maxCtxTokens int,
+) (Candidate, bool) {
+	cfg := e.deps.Config.Get()
+	if !cfg.AutoSwitchEnabled || !cfg.PreferUltra {
+		return Candidate{}, false
+	}
+	actNorm := strings.ToLower(strings.TrimSpace(activeEmail))
+	if actNorm == "" {
+		return Candidate{}, false
+	}
+	activeTier := strings.TrimSpace(activeQuota.Tier)
+	if activeTier == "" && e.deps.Store != nil {
+		if cred, err := e.deps.Store.GetAccountCredential(actNorm); err == nil {
+			activeTier = cred.Tier
+		}
+	}
+	if isUltraTier(activeTier) {
+		return Candidate{}, false
+	}
+
+	plan := ComputeAdaptiveSwitchPlan(cfg, activeAgents, activeSubs, 1.0)
+	extraHeadroom, minThr, _ := ComputeContextTokenHeadroom(maxCtxTokens)
+	reqThr := math.Max(plan.EffectiveThreshold+extraHeadroom, minThr)
+	minUltraRunway := math.Min(0.95, reqThr+0.08)
+
+	effPool := ResolveEffectivePool(cfg.QuotaPoolMode, activePool)
+	ranked, err := e.rankCandidates(actNorm, activePool)
+	if err != nil || len(ranked) == 0 {
+		return Candidate{}, false
+	}
+
+	for _, cand := range ranked {
+		if !isUltraTier(cand.Tier) {
+			continue
+		}
+		var okRunway bool
+		switch effPool {
+		case PoolModeClaude:
+			okRunway = cand.ClaudeWeeklyFraction >= minUltraRunway && cand.ClaudeFiveHourFraction >= minUltraRunway
+		case PoolModeBoth:
+			okRunway = cand.WeeklyFraction >= minUltraRunway && cand.FiveHourFraction >= minUltraRunway &&
+				cand.ClaudeWeeklyFraction >= minUltraRunway && cand.ClaudeFiveHourFraction >= minUltraRunway
+		default:
+			okRunway = cand.WeeklyFraction >= minUltraRunway && cand.FiveHourFraction >= minUltraRunway
+		}
+		if okRunway {
+			return cand, true
+		}
+	}
+	return Candidate{}, false
+}
+
+// PromoteToUltraIfPreferred proactively upgrades the active Antigravity session onto the #1 eligible ULTRA account
+// whenever Config.AutoSwitchEnabled and Config.PreferUltra are enabled and an ULTRA account clears anti-ping-pong headroom.
+func (e *Engine) PromoteToUltraIfPreferred(ctx context.Context) (bool, string, error) {
+	if e == nil {
+		return false, "", nil
+	}
+	cfg := e.deps.Config.Get()
+	if !cfg.AutoSwitchEnabled || !cfg.PreferUltra {
+		return false, "", nil
+	}
+	activeEmail, activePool := e.currentActiveContext()
+	if activeEmail == "" {
+		return false, "", nil
+	}
+	activeAgents, activeSubs := 1, 0
+	if e.deps.IdleGate != nil {
+		gst := e.deps.IdleGate.Status()
+		activeAgents = gst.ActiveAgentCount
+		activeSubs = gst.ActiveSubagentCount
+	}
+	maxCtxTokens := 0
+	if e.deps.QueryMaxContextTokens != nil {
+		maxCtxTokens = e.deps.QueryMaxContextTokens()
+	}
+	actQ, _ := e.deps.Quotas.Get(activeEmail)
+	cand, ok := e.FindProactiveUltraCandidate(activeEmail, activePool, actQ, activeAgents, activeSubs, maxCtxTokens)
+	if !ok {
+		return false, "", nil
+	}
+
+	if e.deps.HotSwapLS == nil {
+		_ = e.waitAutoIdleIfBusy(ctx, "prefer_ultra_upgrade")
+	}
+
+	e.switchMu.Lock()
+	defer e.switchMu.Unlock()
+
+	curActive, curPool := e.currentActiveContext()
+	if curActive == "" {
+		return false, "", nil
+	}
+	curQ, _ := e.deps.Quotas.Get(curActive)
+	cand2, ok2 := e.FindProactiveUltraCandidate(curActive, curPool, curQ, activeAgents, activeSubs, maxCtxTokens)
+	if !ok2 {
+		return false, curActive, nil
+	}
+	_ = cand
+	cred, prepErr := e.prepareCredential(ctx, cand2.Email)
+	if prepErr != nil {
+		return false, "", prepErr
+	}
+	res, swErr := e.executePreparedSwitchLocked(ctx, curActive, cred, "auto", "prefer_ultra_upgrade")
+	if swErr != nil {
+		return false, "", swErr
+	}
+	return true, res.ToEmail, nil
 }
 
 // ReconcilePinnedAccount detects when a stale in-memory token refresh callback (AuthClient.onTokenRefreshed)
@@ -1573,6 +1692,7 @@ func (e *Engine) Run(ctx context.Context) {
 	var lastActivePollEmail string
 	var lastExpiredBucketCheck time.Time
 	var lastPreemptCheck time.Time
+	var lastUltraCheck time.Time
 
 	if initSum := e.deps.QueryActiveSummary(); initSum != nil && strings.TrimSpace(initSum.Email) != "" {
 		e.syncOnboardingState(initSum.Email, true)
@@ -1684,6 +1804,18 @@ func (e *Engine) Run(ctx context.Context) {
 					_, _ = e.TriggerAutoSwitch(ctx, r)
 				}(reason)
 				continue
+			}
+
+			if cfg.PreferUltra && time.Since(lastUltraCheck) >= 12*time.Second {
+				lastUltraCheck = time.Now()
+				if _, okUltra := e.FindProactiveUltraCandidate(sum.Email, sum.ActiveModelPool, accQuota, activeAgents, activeSubs, maxCtxTokens); okUltra {
+					go func() {
+						uCtx, cancelU := context.WithTimeout(ctx, 25*time.Second)
+						defer cancelU()
+						_, _, _ = e.PromoteToUltraIfPreferred(uCtx)
+					}()
+					continue
+				}
 			}
 
 			if idleNow && (lastSw.IsZero() || time.Since(lastSw) >= 5*time.Minute) && time.Since(lastPreemptCheck) >= 3*time.Minute {

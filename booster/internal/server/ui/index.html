@@ -207,6 +207,10 @@
             <input type="checkbox" id="cfgAutoResume" onchange="saveSwitcherConfig()">
             <span><b>Tự khôi phục phiên bị nghẽn quota</b></span>
           </label>
+          <label class="toggle-lbl" title="BẬT: Luôn ưu tiên dùng hết tài khoản gói ULTRA trước mọi gói PRO và tự chuyển lên ULTRA ngay khi sẵn sàng. TẮT: Xếp ULTRA ngang hàng với PRO để luân chuyển công bằng theo hạn Reset (Smart Burn-Rate).">
+            <input type="checkbox" id="cfgPreferUltra" onchange="saveSwitcherConfig()">
+            <span><b style="color:#e9d5ff;">💎 Ưu tiên gói Ultra</b></span>
+          </label>
         </div>
         <div class="row" style="margin-top:12px;">
           <label style="font-size:12.5px;color:#cbd5e1;display:inline-flex;align-items:center;gap:6px;">Chiến lược ưu tiên:
@@ -618,6 +622,8 @@
           document.getElementById('cfgAutoSwitch').checked = !!sw.config.auto_switch_enabled;
           document.getElementById('cfgLastMileDrain').checked = sw.config.last_mile_drain !== false;
           document.getElementById('cfgAutoResume').checked = !!sw.config.auto_resume_stalled;
+          const prefUltraEl = document.getElementById('cfgPreferUltra');
+          if (prefUltraEl) prefUltraEl.checked = sw.config.prefer_ultra !== false;
           document.getElementById('cfgThresholdPct').value = Math.round((sw.config.quota_threshold || 0.20) * 100);
           const stratEl = document.getElementById('cfgRankStrategy');
           if (stratEl) {
@@ -626,28 +632,36 @@
         }
         const descEl = document.getElementById('rankingDescLabel');
         if (descEl && sw.config) {
+          const ultraTag = sw.config.prefer_ultra !== false
+            ? ' · <b style="color:#d8b4fe;">💎 Ưu tiên ULTRA</b>'
+            : ' · <span style="color:#94a3b8;">ULTRA = PRO theo hạn Reset</span>';
           if (sw.config.smart_burn_rate) {
-            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#38bdf8;">🔥 Smart Burn-Rate</b> (Ưu tiên đốt tài khoản sắp đến hạn Reset Tuần + Đệm bình 5h chống gián đoạn' + (sw.config.last_mile_drain ? ' + Vét cạn phút chót ~6%' : '') + ').';
+            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#38bdf8;">🔥 Smart Burn-Rate</b> (Ưu tiên đốt tài khoản sắp đến hạn Reset Tuần + Đệm bình 5h' + (sw.config.last_mile_drain ? ' + Vét cạn ~6%' : '') + ')' + ultraTag + '.';
           } else if (sw.config.prefer_high_weekly) {
-            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#7dd3fc;">📊 Cổ điển (Gói → Quota Tuần cao → Quota 5h cao)</b>.';
+            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#7dd3fc;">📊 Cổ điển (Gói → Quota Tuần cao → Quota 5h cao)</b>' + ultraTag + '.';
           } else {
-            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#7dd3fc;">⚡ Cổ điển (Gói → Quota 5h cao → Quota Tuần cao)</b>.';
+            descEl.innerHTML = 'Chế độ đang chạy: <b style="color:#7dd3fc;">⚡ Cổ điển (Gói → Quota 5h cao → Quota Tuần cao)</b>' + ultraTag + '.';
           }
         }
 
         const list = sw.accounts || [];
         document.getElementById('authCount').textContent = list.length;
         document.getElementById('draftCount').textContent = drafts.length;
+        const ultraCnt = list.filter(a => {
+          const t = (a.tier || 'PRO').toUpperCase();
+          return t === 'ULTRA' || t === 'ENTERPRISE';
+        }).length;
         const freeCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'FREE').length;
         const trialCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'PRO_TRIAL').length;
         const verifyCnt = list.filter(a => a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required').length;
-        const fullPaidCnt = list.length - freeCnt - trialCnt;
+        const proCnt = Math.max(0, list.length - ultraCnt - freeCnt - trialCnt);
         let tierParts = [];
-        if (fullPaidCnt > 0 || list.length === 0) tierParts.push(fullPaidCnt + ' PRO');
+        if (ultraCnt > 0) tierParts.push('💎 ' + ultraCnt + ' ULTRA');
+        if (proCnt > 0 || (list.length === 0 && ultraCnt === 0)) tierParts.push(proCnt + ' PRO');
         if (verifyCnt > 0) tierParts.push(verifyCnt + ' Cần Verify');
         if (trialCnt > 0) tierParts.push(trialCnt + ' TRIAL');
         if (freeCnt > 0) tierParts.push(freeCnt + ' FREE');
-        const tierLabel = (trialCnt === 0 && freeCnt === 0 && verifyCnt === 0)
+        const tierLabel = (ultraCnt === 0 && trialCnt === 0 && freeCnt === 0 && verifyCnt === 0)
           ? (list.length + ' Tài khoản PRO')
           : tierParts.join(' · ');
         document.getElementById('summaryBadge').textContent = drafts.length > 0
@@ -744,8 +758,8 @@
                 ? '<span class="badge badge-danger" title="Antigravity Starter Quota (Gói Free / hết hạn Pro)">FREE ⬇️</span>'
                 : (isProTrial
                     ? '<span class="badge badge-warn" title="Google AI Pro · Trial (Jio / Dùng thử): chỉ mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">PRO · TRIAL</span>'
-                    : (tierNorm === 'ULTRA'
-                        ? '<span class="badge" style="background:rgba(168,85,247,0.18);border-color:rgba(168,85,247,0.45);color:#e9d5ff;">ULTRA</span>'
+                    : ((tierNorm === 'ULTRA' || tierNorm === 'ENTERPRISE')
+                        ? '<span class="badge" style="background:rgba(168,85,247,0.20);border-color:rgba(192,132,252,0.55);color:#f3e8ff;">💎 ' + tierNorm + '</span>'
                         : '<b style="color:#38bdf8;">' + tierNorm + '</b>'));
               const gemCellHtml = isVerifyReq
                 ? '<span style="color:#fbbf24;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Gói Pro còn nguyên 100% nhưng đang chờ bấm Verify Google 1 lần">🔐 Bấm &quot;Mở Verify&quot; để mở 100%</span>'
@@ -810,6 +824,7 @@
       const strat = (document.getElementById('cfgRankStrategy') || {}).value || 'smart_burn';
       const payload = {
         auto_switch_enabled: document.getElementById('cfgAutoSwitch').checked,
+        prefer_ultra: !!(document.getElementById('cfgPreferUltra') && document.getElementById('cfgPreferUltra').checked),
         smart_burn_rate: strat === 'smart_burn',
         prefer_high_weekly: strat !== 'fiveh_first',
         last_mile_drain: document.getElementById('cfgLastMileDrain').checked,
@@ -829,7 +844,12 @@
         return;
       }
       const modeName = data.smart_burn_rate ? '🔥 Smart Burn-Rate (Tối ưu hạn Reset)' : (data.prefer_high_weekly ? 'Tuần cao → 5h cao' : '5h cao → Tuần cao');
-      showToast('⚙️ Đã áp dụng: ' + modeName + ' · ngưỡng ' + Math.round(data.quota_threshold * 100) + '%' + (data.last_mile_drain ? ' · Vét cạn BẬT' : '') + '.', false);
+      const ultraNote = data.prefer_ultra ? ' · 💎 Ưu tiên ULTRA' : ' · ULTRA = PRO';
+      showToast('⚙️ Đã áp dụng: ' + modeName + ' · ngưỡng ' + Math.round(data.quota_threshold * 100) + '%' + (data.last_mile_drain ? ' · Vét cạn BẬT' : '') + ultraNote + '.', false);
+      if (data.prefer_ultra && data.auto_switch_enabled) {
+        ensureFastPoll();
+        setTimeout(stopFastPoll, 4500);
+      }
       refreshStatus();
     }
 

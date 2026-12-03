@@ -884,3 +884,98 @@ func TestControlCenterUI_StreamlinedLayoutAndSmartDrawer(t *testing.T) {
 		}
 	}
 }
+
+func TestServer_PreferUltraConfigAndUI(t *testing.T) {
+	var mu sync.Mutex
+	activeEmail := "pro@example.com"
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "pro@example.com", AccessToken: "tok-pro", RefreshToken: "rt-pro",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", Status: "on",
+	})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "ultra@example.com", AccessToken: "tok-ultra", RefreshToken: "rt-ultra",
+		Expiry: time.Now().Add(time.Hour), Tier: "ULTRA", Status: "on",
+	})
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "pro@example.com", Tier: "PRO", WeeklyFraction: 0.85, FiveHourFraction: 0.80})
+	qs.Set(switcher.AccountQuota{Email: "ultra@example.com", Tier: "ULTRA", WeeklyFraction: 1.0, FiveHourFraction: 1.0})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			activeEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. UI HTML includes #cfgPreferUltra and Ultra priority label
+	respUI, err := http.Get(ts.URL + "/")
+	if err != nil || respUI.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(respUI.Body)
+	_ = respUI.Body.Close()
+	html := buf.String()
+	if !strings.Contains(html, `id="cfgPreferUltra"`) || !strings.Contains(html, "Ưu tiên gói Ultra") {
+		t.Fatalf("expected #cfgPreferUltra and 'Ưu tiên gói Ultra' in Control Center HTML")
+	}
+
+	// 2. Patching prefer_ultra=false keeps active session on pro@example.com
+	respOff, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"prefer_ultra":false}`))
+	if err != nil || respOff.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/config (false) failed: %v %v", respOff, err)
+	}
+	var gotCfg switcher.Config
+	_ = json.NewDecoder(respOff.Body).Decode(&gotCfg)
+	_ = respOff.Body.Close()
+	if gotCfg.PreferUltra {
+		t.Fatalf("expected PreferUltra=false, got true")
+	}
+
+	// 3. Patching prefer_ultra=true immediately triggers background promotion onto ultra@example.com!
+	respOn, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"prefer_ultra":true}`))
+	if err != nil || respOn.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/config (true) failed: %v %v", respOn, err)
+	}
+	_ = json.NewDecoder(respOn.Body).Decode(&gotCfg)
+	_ = respOn.Body.Close()
+	if !gotCfg.PreferUltra {
+		t.Fatalf("expected PreferUltra=true, got false")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		cur := activeEmail
+		mu.Unlock()
+		if cur == "ultra@example.com" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected enabling prefer_ultra=true to auto-promote session onto ultra@example.com")
+}

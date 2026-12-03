@@ -142,10 +142,26 @@ func ResolveEffectivePool(mode string, activeModelPool string) string {
 	}
 }
 
-func tierRank(tier string) int {
+func isUltraTier(tier string) bool {
 	switch strings.ToUpper(strings.TrimSpace(tier)) {
 	case "ULTRA", "ENTERPRISE":
-		return 4
+		return true
+	default:
+		return false
+	}
+}
+
+func tierRank(tier string) int {
+	return effectiveTierRank(tier, true)
+}
+
+func effectiveTierRank(tier string, preferUltra bool) int {
+	switch strings.ToUpper(strings.TrimSpace(tier)) {
+	case "ULTRA", "ENTERPRISE":
+		if preferUltra {
+			return 4
+		}
+		return 3
 	case "PRO", "PLUS", "STANDARD":
 		return 3
 	case "PRO_TRIAL":
@@ -365,7 +381,7 @@ func isCandidateLastMileEligible(c Candidate, pool string, now time.Time) bool {
 }
 
 func compareCandidatesForPoolWithConfig(a, b Candidate, cfg Config, pool string) bool {
-	ta, tb := tierRank(a.Tier), tierRank(b.Tier)
+	ta, tb := effectiveTierRank(a.Tier, cfg.PreferUltra), effectiveTierRank(b.Tier, cfg.PreferUltra)
 	if ta != tb {
 		return ta > tb
 	}

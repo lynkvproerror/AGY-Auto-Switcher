@@ -187,6 +187,7 @@ func (s *Server) Handler() http.Handler {
 			QuotaThreshold      *float64 `json:"quota_threshold"`
 			LowCreditsThreshold *int     `json:"low_credits_threshold"`
 			PreferHighWeekly    *bool    `json:"prefer_high_weekly"`
+			PreferUltra         *bool    `json:"prefer_ultra"`
 			SmartBurnRate       *bool    `json:"smart_burn_rate"`
 			LastMileDrain       *bool    `json:"last_mile_drain"`
 			QuotaPoolMode       *string  `json:"quota_pool_mode"`
@@ -210,6 +211,9 @@ func (s *Server) Handler() http.Handler {
 		}
 		if patch.PreferHighWeekly != nil {
 			cur.PreferHighWeekly = *patch.PreferHighWeekly
+		}
+		if patch.PreferUltra != nil {
+			cur.PreferUltra = *patch.PreferUltra
 		}
 		if patch.SmartBurnRate != nil {
 			cur.SmartBurnRate = *patch.SmartBurnRate
@@ -236,6 +240,13 @@ func (s *Server) Handler() http.Handler {
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
+		}
+		if updated.AutoSwitchEnabled && updated.PreferUltra && s.switcherEngine != nil {
+			go func() {
+				uCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				defer cancel()
+				_, _, _ = s.switcherEngine.PromoteToUltraIfPreferred(uCtx)
+			}()
 		}
 		writeJSON(w, http.StatusOK, updated)
 	})

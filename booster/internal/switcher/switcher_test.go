@@ -71,6 +71,7 @@ func TestRankCandidates_WeeklyThen5hAndDynamicToggle(t *testing.T) {
 	rankedWeekly := switcher.RankCandidates(creds, quotas, nil, "active@example.com", switcher.Config{
 		QuotaThreshold:   0.20,
 		PreferHighWeekly: true,
+		PreferUltra:      true,
 	})
 	if len(rankedWeekly) != 4 {
 		t.Fatalf("expected 4 eligible candidates, got %d (%+v)", len(rankedWeekly), rankedWeekly)
@@ -90,6 +91,7 @@ func TestRankCandidates_WeeklyThen5hAndDynamicToggle(t *testing.T) {
 	ranked5h := switcher.RankCandidates(creds, quotas, nil, "active@example.com", switcher.Config{
 		QuotaThreshold:   0.20,
 		PreferHighWeekly: false,
+		PreferUltra:      true,
 	})
 	wantOrder5h := []string{
 		"ultra@example.com",

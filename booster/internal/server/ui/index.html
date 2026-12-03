@@ -26,43 +26,67 @@
       background: radial-gradient(circle at top, #132347 0%, var(--bg) 48%);
       color: var(--text);
       min-height: 100vh;
-      padding: 22px 18px 44px;
+      padding: 8px 12px 10px;
     }
-    .wrap { max-width: 1260px; margin: 0 auto; }
+    .wrap { width: 100%; max-width: none; margin: 0; }
     header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 14px; margin-bottom: 18px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+      gap: 10px; margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--border);
     }
-    .brand h1 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: -0.3px; }
-    .brand p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -0.3px; line-height: 1.2; }
+    .brand p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
     .badge {
       display: inline-flex; align-items: center; justify-content: center; gap: 5px;
       white-space: nowrap; line-height: 1.2;
-      padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
       border: 1px solid rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.12); color: #7dd3fc;
     }
     .badge-ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border-color: rgba(34, 197, 94, 0.42); }
     .badge-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(245, 158, 11, 0.45); }
     .badge-danger { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-color: rgba(239, 68, 68, 0.42); }
     .badge-muted { background: rgba(148, 163, 184, 0.12); color: #94a3b8; border-color: rgba(148, 163, 184, 0.28); }
-    .card {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
-      padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 10px 28px rgba(0,0,0,0.3);
+    .tier-badge {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      min-width: 68px; height: 22px; padding: 0 9px; border-radius: 6px;
+      font-size: 11px; font-weight: 800; letter-spacing: 0.35px; white-space: nowrap;
+      font-variant-numeric: tabular-nums;
     }
-    .card h2 { margin: 0 0 6px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
-    .card p.desc { margin: 0 0 12px; color: var(--muted); font-size: 13px; line-height: 1.45; }
-    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .tier-ultra {
+      background: linear-gradient(135deg, rgba(168, 85, 247, 0.24), rgba(99, 102, 241, 0.20));
+      border: 1px solid rgba(192, 132, 252, 0.58); color: #f3e8ff;
+      box-shadow: 0 0 12px rgba(168, 85, 247, 0.16);
+    }
+    .tier-pro {
+      background: rgba(14, 165, 233, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.46); color: #7dd3fc;
+    }
+    .tier-trial {
+      background: rgba(245, 158, 11, 0.15);
+      border: 1px solid rgba(251, 191, 36, 0.45); color: #fde68a;
+    }
+    .tier-free {
+      background: rgba(100, 116, 139, 0.14);
+      border: 1px solid rgba(148, 163, 184, 0.28); color: #94a3b8;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 11px;
+      padding: 11px 14px; margin-bottom: 10px; box-shadow: 0 6px 20px rgba(0,0,0,0.26);
+    }
+    .card:last-child { margin-bottom: 0; }
+    .card h2 { margin: 0 0 4px; font-size: 14.5px; display: flex; align-items: center; gap: 7px; }
+    .card p.desc { margin: 0 0 8px; color: var(--muted); font-size: 12px; line-height: 1.4; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     input[type="text"], input[type="number"], select, textarea {
       background: #080d19; color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 8px 11px; font-size: 13px; font-family: inherit; outline: none;
+      border-radius: 7px; padding: 6px 10px; font-size: 12.5px; font-family: inherit; outline: none;
     }
     input[type="text"] { width: 100%; }
     input:focus, select:focus, textarea:focus { border-color: var(--accent); }
-    textarea { width: 100%; min-height: 84px; resize: vertical; font-family: Consolas, monospace; font-size: 12.5px; }
+    textarea { width: 100%; min-height: 76px; resize: vertical; font-family: Consolas, monospace; font-size: 12px; }
     button {
-      cursor: pointer; border: none; border-radius: 8px; padding: 8px 14px;
-      font-size: 13px; font-weight: 600; transition: all 0.14s; display: inline-flex;
-      align-items: center; gap: 6px; color: #fff;
+      cursor: pointer; border: none; border-radius: 7px; padding: 6px 12px;
+      font-size: 12.5px; font-weight: 600; transition: all 0.14s; display: inline-flex;
+      align-items: center; gap: 5px; color: #fff; white-space: nowrap;
     }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .btn-primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); }
@@ -73,40 +97,41 @@
     .btn-secondary:hover:not(:disabled) { background: #28374e; }
     .btn-danger { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.42); color: #fca5a5; }
     .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
-    .hero-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; }
+    .hero-grid { display: grid; grid-template-columns: 1.08fr 1.22fr; gap: 10px; margin-bottom: 10px; }
+    .hero-grid > .card { margin-bottom: 0; }
     @media (max-width: 900px) { .hero-grid { grid-template-columns: 1fr; } }
-    .stat-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .stat-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .pill {
-      background: #080d19; border: 1px solid var(--border); border-radius: 9px;
-      padding: 7px 11px; font-size: 12.5px; color: #cbd5e1;
+      background: #080d19; border: 1px solid var(--border); border-radius: 8px;
+      padding: 5px 10px; font-size: 12px; color: #cbd5e1;
     }
     .pill b { color: #f8fafc; }
-    .cfg-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-top: 8px; }
-    .toggle-lbl { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; user-select: none; }
-    .toggle-lbl input { width: 16px; height: 16px; accent-color: #0ea5e9; cursor: pointer; }
-    .acc-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 11px; background: #080d19; }
-    table.acc-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .cfg-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 6px; }
+    .toggle-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; user-select: none; }
+    .toggle-lbl input { width: 15px; height: 15px; accent-color: #0ea5e9; cursor: pointer; }
+    .acc-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; background: #080d19; }
+    table.acc-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     table.acc-table th {
-      text-align: left; padding: 10px 12px; color: var(--muted); font-weight: 600;
-      border-bottom: 1px solid var(--border); background: rgba(30, 41, 59, 0.55); font-size: 12px;
+      text-align: left; padding: 7px 10px; color: var(--muted); font-weight: 600;
+      border-bottom: 1px solid var(--border); background: rgba(30, 41, 59, 0.55); font-size: 11.5px;
       white-space: nowrap;
     }
-    table.acc-table td { padding: 9px 12px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
+    table.acc-table td { padding: 6px 10px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
     table.acc-table tr:last-child td { border-bottom: none; }
     table.acc-table tr.active-row { background: rgba(14, 165, 233, 0.10); }
-    table.acc-table tr.disabled-row { opacity: 0.56; }
-    .qbar-wrap { width: 168px; min-width: 158px; }
-    .qbar-row + .qbar-row { margin-top: 6px; }
-    .qbar-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.5px; font-weight: 700; margin-bottom: 3px; white-space: nowrap; }
-    .q-rst { font-size: 10.8px; font-weight: 600; color: #94a3b8; font-variant-numeric: tabular-nums; }
+    table.acc-table tr.disabled-row { opacity: 0.58; }
+    .qbar-wrap { width: 100%; min-width: 136px; max-width: 260px; }
+    .qbar-row + .qbar-row { margin-top: 4px; }
+    .qbar-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.2px; font-weight: 700; margin-bottom: 2px; white-space: nowrap; }
+    .q-rst { font-size: 10.6px; font-weight: 600; color: #94a3b8; font-variant-numeric: tabular-nums; }
     .q-rst.soon { color: #38bdf8; }
     .q-rst.idle { color: #475569; font-weight: 500; }
-    .qbar-bg { height: 5.5px; background: #1e293b; border-radius: 99px; overflow: hidden; }
+    .qbar-bg { height: 5px; background: #1e293b; border-radius: 99px; overflow: hidden; }
     .qbar-fill { height: 100%; border-radius: 99px; transition: width 0.25s; }
     .toast {
-      padding: 11px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; line-height: 1.45; display: none;
+      padding: 8px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 12.5px; line-height: 1.4; display: none;
     }
     .toast.ok { display: block; background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.4); color: #86efac; }
     .toast.err { display: block; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; }
@@ -154,8 +179,8 @@
 <body>
   <div class="wrap">
     <header>
-      <div class="brand" style="display:flex;align-items:center;gap:12px;">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="44" height="44" style="flex-shrink:0;border-radius:11px;">
+      <div class="brand" style="display:flex;align-items:center;gap:10px;">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="36" height="36" style="flex-shrink:0;border-radius:9px;">
           <rect x="8" y="8" width="240" height="240" rx="54" fill="#0B1226" stroke="#38BDF8" stroke-width="10"/>
           <text x="128" y="152" text-anchor="middle" font-family="Segoe UI, sans-serif" font-weight="900" font-size="68" fill="#F8FAFC">AGY</text>
         </svg>
@@ -174,20 +199,26 @@
 
     <div class="hero-grid">
       <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
           <div>
             <h2>🎯 Tài khoản Antigravity đang chạy</h2>
-            <div style="font-size:18px;font-weight:800;color:#38bdf8;margin-top:6px;" id="activeEmailLabel">Đang dò...</div>
-            <div style="font-size:12.5px;color:var(--muted);margin-top:5px;" id="engineStatusMsg">Sẵn sàng</div>
+            <div style="font-size:16.5px;font-weight:800;color:#38bdf8;margin-top:3px;" id="activeEmailLabel">Đang dò...</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:3px;" id="engineStatusMsg">Sẵn sàng</div>
           </div>
           <div class="row">
             <button class="btn-primary" id="btnSmartSwitch" onclick="switchAccount('')">⚡ Chuyển thông minh ngay</button>
             <button class="btn-secondary" id="btnRefreshAllQuota" onclick="refreshQuota('')" title="Đồng bộ kho, kiểm tra/làm mới Token và cập nhật Quota (Gemini, Claude·GPT) &amp; AI Credits">🔄 Cập nhật toàn bộ</button>
           </div>
         </div>
-        <div style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(38,52,73,0.65);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span style="font-size:12.5px;color:var(--muted);" id="idleGateReasonText"></span>
-          <button class="btn-secondary" style="padding:5px 10px;font-size:12px;" id="btnToggleIdleGate" onclick="toggleIdleGate()">⏸️ Tạm tắt Idle-Gate</button>
+        <div style="margin-top:9px;padding-top:8px;border-top:1px solid rgba(38,52,73,0.65);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <span style="font-size:12.5px;color:var(--muted);" id="idleGateReasonText"></span>
+            <span style="font-size:11.8px;color:#94a3b8;" id="uiSyncStatusText"></span>
+          </div>
+          <div class="row" style="gap:6px;">
+            <button class="btn-primary" style="display:none;padding:5px 10px;font-size:11.8px;" id="btnActivateUiSync" onclick="activateUiSyncNow()" title="Chỉ khởi động lại nhẹ cửa sổ giao diện khi Idle-Gate hoàn toàn rảnh (0 Agent · 0 lệnh con) để nạp cầu nối UI Live-Sync lần đầu">⚡ Kích hoạt UI Live-Sync</button>
+            <button class="btn-secondary" style="padding:5px 10px;font-size:12px;" id="btnToggleIdleGate" onclick="toggleIdleGate()">⏸️ Tạm tắt Idle-Gate</button>
+          </div>
         </div>
       </div>
 
@@ -579,6 +610,27 @@
         const gatePrefix = !idleGateEnabled ? '⚪ Idle-Gate đã tắt' : (g.gate_locked ? '🔒 Idle-Gate đang bảo vệ' + loadTag : '🟢 Idle-Gate rảnh' + loadTag);
         document.getElementById('idleGateReasonText').textContent = g.reason ? (gatePrefix + ' — ' + g.reason) : gatePrefix;
 
+        const us = data.ui_sync || {};
+        const usEl = document.getElementById('uiSyncStatusText');
+        const actBtn = document.getElementById('btnActivateUiSync');
+        const isCompletelyIdle = !g.busy && agCnt === 0 && subCnt === 0 && ranCnt === 0;
+        if (usEl) {
+          if (us.state === 'connected') {
+            usEl.innerHTML = '⚡ <b style="color:#4ade80;">UI Live-Sync đang kết nối</b> — Tên &amp; Model trên Antigravity tự đổi tức thì (&lt;0.3s · 0 Reload)';
+            if (actBtn) actBtn.style.display = 'none';
+          } else if (us.state === 'staged_pending_restart' || us.state === 'patched_awaiting_window') {
+            usEl.innerHTML = '⏳ <b style="color:#fbbf24;">UI Live-Sync đã chuẩn bị sẵn</b> — Tự kích hoạt ở lần mở lại Antigravity kế tiếp (đang giữ nguyên Agent đang chạy)';
+            if (actBtn) {
+              actBtn.style.display = 'inline-flex';
+              actBtn.disabled = !isCompletelyIdle;
+              actBtn.textContent = isCompletelyIdle ? '⚡ Kích hoạt UI Live-Sync ngay' : '🔒 Chờ Agent rảnh để kích hoạt';
+            }
+          } else {
+            usEl.textContent = '';
+            if (actBtn) actBtn.style.display = 'none';
+          }
+        }
+
         const activeEmail = sw.active_email || cr.email || '(Chưa phát hiện phiên Antigravity)';
         document.getElementById('activeEmailLabel').textContent = activeEmail;
         document.getElementById('engineStatusMsg').textContent = sw.status_message || '';
@@ -701,6 +753,7 @@
               const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
               const th = healthMap[(a.email || '').toLowerCase()] || {};
               const tierNorm = (a.tier || 'PRO').toUpperCase();
+              const isUltraTier = tierNorm === 'ULTRA' || tierNorm === 'ENTERPRISE';
               const isFreeTier = tierNorm === 'FREE';
               const isProTrial = tierNorm === 'PRO_TRIAL';
               const isVerifyReq = a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required';
@@ -708,19 +761,19 @@
               if (a.is_active && a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-warn">⏳ Đã tắt · Đang sơ tán...</span>';
               } else if (a.is_active && isFreeTier) {
-                stBadgeHtml = '<span class="badge badge-danger">⬇️ Rớt FREE · Đang sơ tán...</span>';
+                stBadgeHtml = '<span class="badge badge-danger">⏳ Đang sơ tán khỏi Free...</span>';
               } else if (a.is_active) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
               } else if (th.status === 'revoked') {
                 stBadgeHtml = '<span class="badge badge-danger">⚠️ Cần Re-OAuth</span>';
-              } else if (a.status === 'off') {
-                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>' +
-                  (isFreeTier ? ' <span class="badge badge-danger" style="margin-left:3px;" title="Tài khoản đã rớt xuống gói Free (Starter Quota)">⬇️ FREE</span>' : '') +
-                  (isProTrial ? ' <span class="badge badge-warn" style="margin-left:3px;" title="Gói Pro Trial / Jio — chỉ mở Hydrogen &amp; Flash">Jio/Trial</span>' : '');
+              } else if (isVerifyReq && a.status === 'off') {
+                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span> <span class="badge badge-warn" style="margin-left:3px;">🔐 Cần Verify</span>';
               } else if (isVerifyReq) {
-                stBadgeHtml = '<span class="badge badge-warn" title="Mở trình duyệt đăng nhập tài khoản này bấm Verify your account 1 lần để mở lại quota Pro">🔐 Cần Verify Google</span>';
+                stBadgeHtml = '<span class="badge badge-warn" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
+              } else if (a.status === 'off') {
+                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>';
               } else if (isFreeTier) {
-                stBadgeHtml = '<span class="badge badge-danger" title="Đã hết hạn gói Pro — tự động loại khỏi luân chuyển">⬇️ Rớt FREE</span>';
+                stBadgeHtml = '<span class="badge badge-muted" title="Tự động bỏ qua khi trong kho còn tài khoản trả phí">⚪ Bỏ qua (Free)</span>';
               } else if (a.eligible) {
                 stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
               } else if (a.skip_reason === 'no_claude_on_trial') {
@@ -728,41 +781,44 @@
               } else {
                 stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
               }
-              if (a.priority_hint && a.status !== 'off' && th.status !== 'revoked') {
+              if (a.priority_hint && a.status !== 'off' && th.status !== 'revoked' && !isVerifyReq && !isFreeTier) {
                 const isSmartActive = !!(sw.config && sw.config.smart_burn_rate);
                 const hintColor = !isSmartActive
                   ? '#64748b'
                   : (a.priority_hint.startsWith('🔥') ? '#fb923c' : (a.priority_hint.startsWith('⚡') ? '#38bdf8' : '#94a3b8'));
                 const displayHint = isSmartActive ? a.priority_hint : ('(' + (a.burn_rate_pct_per_day || 0) + '%/ngày)');
                 const hintTitle = 'Áp lực cần đốt khả dụng trước giờ Reset Tuần: ' + (a.burn_rate_pct_per_day || 0) + '%/ngày · Điểm ưu tiên Smart: ' + (a.smart_score || 0);
-                stBadgeHtml += '<div style="font-size:11px;font-weight:600;color:' + hintColor + ';margin-top:3px;" title="' + hintTitle + '">' + displayHint + '</div>';
+                stBadgeHtml += '<div style="font-size:10.8px;font-weight:600;color:' + hintColor + ';margin-top:2px;" title="' + hintTitle + '">' + displayHint + '</div>';
               }
 
               const aiCr = a.ai_credits_amount || 0;
               const minUse = a.ai_credits_min_use || 50;
               const aiCrHtml = aiCr > 0
                 ? '<span class="badge badge-ok" title="Tối thiểu ' + minUse + ' credits để chạy vượt gói">' + aiCr.toLocaleString() + '</span>'
-                : '<span style="color:#64748b;font-size:12px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 · Theo gói</span>';
+                : '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 · Theo gói</span>';
 
               const nextStatus = a.status === 'off' ? 'on' : 'off';
               const toggleLabel = a.status === 'off' ? '▶️ Bật' : '⏸️ Tắt';
               const swBtn = a.is_active
-                ? '<button class="btn-success" disabled style="padding:5px 10px;font-size:12px;">' + (a.status === 'off' ? 'Đang sơ tán' : 'Đang dùng') + '</button>'
+                ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">' + (a.status === 'off' ? 'Đang sơ tán' : 'Đang dùng') + '</button>'
                 : (isVerifyReq
-                    ? '<button class="btn-primary" style="padding:5px 10px;font-size:12px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="openVerifyAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc vào thẳng trang Verify của Google &amp; tự động mở khóa 100% Quota">🔐 Mở Verify</button>'
+                    ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="openVerifyAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc vào thẳng trang Verify của Google">🔐 Mở Verify</button>'
                     : (a.status === 'off'
-                        ? '<button class="btn-secondary" disabled style="padding:5px 10px;font-size:12px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
-                        : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:5px 10px;font-size:12px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'));
+                        ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
+                        : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'));
 
-              const tierHtml = isFreeTier
-                ? '<span class="badge badge-danger" title="Antigravity Starter Quota (Gói Free / hết hạn Pro)">FREE ⬇️</span>'
+              const tierHtml = isUltraTier
+                ? '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>'
                 : (isProTrial
-                    ? '<span class="badge badge-warn" title="Google AI Pro · Trial (Jio / Dùng thử): chỉ mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">PRO · TRIAL</span>'
-                    : ((tierNorm === 'ULTRA' || tierNorm === 'ENTERPRISE')
-                        ? '<span class="badge" style="background:rgba(168,85,247,0.20);border-color:rgba(192,132,252,0.55);color:#f3e8ff;">💎 ' + tierNorm + '</span>'
-                        : '<b style="color:#38bdf8;">' + tierNorm + '</b>'));
+                    ? '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>'
+                    : (isFreeTier
+                        ? '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — tự động bỏ qua khi kho còn gói trả phí)">○ FREE</span>'
+                        : '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>'));
+              const verifyActionMsg = isFreeTier
+                ? '🔐 Bấm &quot;Mở Verify&quot; để xác minh'
+                : '🔐 Bấm &quot;Mở Verify&quot; để mở 100%';
               const gemCellHtml = isVerifyReq
-                ? '<span style="color:#fbbf24;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Gói Pro còn nguyên 100% nhưng đang chờ bấm Verify Google 1 lần">🔐 Bấm &quot;Mở Verify&quot; để mở 100%</span>'
+                ? '<span style="color:#fbbf24;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Đang chờ bấm Verify Google 1 lần trên trình duyệt">' + verifyActionMsg + '</span>'
                 : renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status);
               const claudeCellHtml = isVerifyReq
                 ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;">Chờ mở khóa Verify</span>'
@@ -773,19 +829,19 @@
                         : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status)));
               const rowClass = a.is_active ? 'active-row' : (a.status === 'off' ? 'disabled-row' : '');
               return '<tr class="' + rowClass + '">' +
-                '<td style="color:#64748b;font-weight:700;white-space:nowrap;">' + (idx + 1) + '</td>' +
+                '<td style="color:#64748b;font-weight:700;white-space:nowrap;width:32px;">' + (idx + 1) + '</td>' +
                 '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
-                '<td style="white-space:nowrap;">' + tierHtml + '</td>' +
+                '<td style="white-space:nowrap;width:86px;">' + tierHtml + '</td>' +
                 '<td>' + gemCellHtml + '</td>' +
                 '<td>' + claudeCellHtml + '</td>' +
                 '<td style="white-space:nowrap;">' + aiCrHtml + '</td>' +
                 '<td style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
                 '<td style="text-align:right;white-space:nowrap;">' +
-                  '<div style="display:inline-flex;gap:5px;align-items:center;">' +
+                  '<div style="display:inline-flex;gap:4px;align-items:center;">' +
                     swBtn +
-                    '<button class="btn-secondary" style="padding:5px 8px;font-size:11.5px;" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\')">' + toggleLabel + '</button>' +
-                    '<button class="btn-secondary" style="padding:5px 8px;font-size:11.5px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota">🔄</button>' +
-                    '<button class="btn-danger" style="padding:5px 8px;font-size:11.5px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá">🗑️</button>' +
+                    '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\')">' + toggleLabel + '</button>' +
+                    '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota">🔄</button>' +
+                    '<button class="btn-danger" style="padding:4px 7px;font-size:11px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá">🗑️</button>' +
                   '</div>' +
                 '</td></tr>';
             }).join('');
@@ -985,6 +1041,22 @@
         body: JSON.stringify({ enabled: !idleGateEnabled })
       });
       if (res.ok) refreshStatus();
+    }
+
+    async function activateUiSyncNow() {
+      if (!confirm('Xác nhận tất cả Agent đã rảnh và khởi động lại nhanh cửa sổ giao diện Antigravity 1 lần để nạp cầu nối UI Live-Sync (<0.3s)?')) return;
+      const res = await fetch('/api/ui-sync/activate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: '{}'
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('🛡️ ' + (data.error || 'Chưa thể kích hoạt ngay'), true);
+        return;
+      }
+      showToast('✅ Đã kích hoạt cầu nối UI Live-Sync thành công! Từ giờ mỗi lần đổi tài khoản nhãn trên Antigravity sẽ tự nhảy tức thì.', false);
+      refreshStatus();
     }
 
     async function startOAuth(openBrowser, loginHint) {

@@ -22,6 +22,7 @@ import (
 	"as-oauth-booster/internal/pecred"
 	"as-oauth-booster/internal/server"
 	"as-oauth-booster/internal/switcher"
+	"as-oauth-booster/internal/uisync"
 	"as-oauth-booster/internal/vault"
 )
 
@@ -212,6 +213,8 @@ func main() {
 	})
 	go healthMon.Run(watchCtx, 15*time.Minute)
 
+	uiSyncHub := uisync.NewHub()
+
 	swEngine = switcher.NewEngine(switcher.EngineDeps{
 		Store:        vStore,
 		Config:       cfgStore,
@@ -231,6 +234,7 @@ func main() {
 		OnHotSwitched: func(targetEmail string) {
 			go continuityCoord.HandleHotSwapTransition(watchCtx, targetEmail)
 		},
+		OnUISync: uiSyncHub.Notify,
 	})
 	go swEngine.Run(watchCtx)
 
@@ -260,6 +264,12 @@ func main() {
 	}()
 
 	uiURL := fmt.Sprintf("http://%s", ln.Addr().String())
+	uiBridgeMgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:   uisync.DefaultAntigravityAsarPath(),
+		BoosterURL: uiURL,
+	})
+	go uiBridgeMgr.RunAutoApplyWatcher(watchCtx)
+
 	appSrv := server.New(vStore, flowMgr, openBrowserURL)
 	appSrv.SetIdleGate(idleGate)
 	appSrv.SetDeleteTracker(delTracker)
@@ -267,6 +277,7 @@ func main() {
 	appSrv.SetHealthMonitor(healthMon)
 	appSrv.SetSwitcherEngine(swEngine, cfgStore)
 	appSrv.SetBrowserScanner(browserScanner)
+	appSrv.SetUISync(uiSyncHub, uiBridgeMgr)
 	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 
 	httpSrv := &http.Server{

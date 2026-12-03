@@ -20,6 +20,7 @@ import (
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/server"
 	"as-oauth-booster/internal/switcher"
+	"as-oauth-booster/internal/uisync"
 	"as-oauth-booster/internal/vault"
 )
 
@@ -978,4 +979,183 @@ func TestServer_PreferUltraConfigAndUI(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("expected enabling prefer_ultra=true to auto-promote session onto ultra@example.com")
+}
+
+func TestServer_UISyncLongPollAndIdleProtectedActivate(t *testing.T) {
+	var mu sync.Mutex
+	activeEmail := "pro@example.com"
+	busyRan := true
+	restartedUI := false
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "pro@example.com", AccessToken: "tok-pro", RefreshToken: "rt-pro",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", Status: "on",
+	})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "ultra@example.com", AccessToken: "tok-ultra", RefreshToken: "rt-ultra",
+		Expiry: time.Now().Add(time.Hour), Tier: "ULTRA", Status: "on",
+	})
+
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) {
+			mu.Lock()
+			busy := busyRan
+			mu.Unlock()
+			if busy {
+				return []idlegate.ProcessInfo{
+					{PID: 100, PPID: 1, ExeName: "language_server.exe"},
+					{PID: 101, PPID: 100, ExeName: "pwsh.exe"},
+				}, nil
+			}
+			return []idlegate.ProcessInfo{
+				{PID: 100, PPID: 1, ExeName: "language_server.exe"},
+			}, nil
+		}),
+		idlegate.WithTurnQuerier(func(time.Time) (int, error) { return 0, nil }),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName: fmt.Sprintf(`Local\ASUISyncTest_%d`, time.Now().UnixNano()),
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewGate: %v", err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce()
+
+	uiHub := uisync.NewHub()
+	bridgeMgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:   filepath.Join(tmp, "nonexistent", "app.asar"),
+		BoosterURL: "http://127.0.0.1:18990",
+		RestartUIWindow: func(_ context.Context) error {
+			mu.Lock()
+			restartedUI = true
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "pro@example.com", Tier: "PRO", WeeklyFraction: 0.80, FiveHourFraction: 0.80})
+	qs.Set(switcher.AccountQuota{Email: "ultra@example.com", Tier: "ULTRA", WeeklyFraction: 1.0, FiveHourFraction: 1.0})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		OnUISync:         uiHub.Notify,
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			activeEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetIdleGate(gate)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetUISync(uiHub, bridgeMgr)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Long-poll GET /api/ui-sync/wait?since=0 wakes instantaneously with CORS header when SwitchManual runs!
+	waitDone := make(chan uisync.SyncEvent, 1)
+	var corsHdr string
+	go func() {
+		r, gErr := http.Get(ts.URL + "/api/ui-sync/wait?since=0&timeout_ms=4000")
+		if gErr == nil {
+			corsHdr = r.Header.Get("Access-Control-Allow-Origin")
+			var ev uisync.SyncEvent
+			_ = json.NewDecoder(r.Body).Decode(&ev)
+			_ = r.Body.Close()
+			waitDone <- ev
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	swResp, err := http.Post(ts.URL+"/api/switcher/switch", "application/json", strings.NewReader(`{"email":"ultra@example.com"}`))
+	if err != nil || swResp.StatusCode != http.StatusOK {
+		t.Fatalf("switch failed: %v %v", swResp, err)
+	}
+	_ = swResp.Body.Close()
+
+	select {
+	case ev := <-waitDone:
+		if corsHdr != "*" || ev.Seq < 1 || ev.Email != "ultra@example.com" {
+			t.Fatalf("unexpected UI sync event: cors=%q ev=%+v", corsHdr, ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("GET /api/ui-sync/wait did not wake up on account switch")
+	}
+
+	// 2. POST /api/ui-sync/activate MUST refuse with 409 Conflict while agents / child RAN processes are running!
+	actBusy, err := http.Post(ts.URL+"/api/ui-sync/activate", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST /api/ui-sync/activate request failed: %v", err)
+	}
+	_ = actBusy.Body.Close()
+	if actBusy.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when IdleGate is busy, got %d", actBusy.StatusCode)
+	}
+
+	// 3. Once IdleGate is completely idle, POST /api/ui-sync/activate succeeds (200 OK)
+	mu.Lock()
+	busyRan = false
+	mu.Unlock()
+	gate.EvaluateOnce()
+
+	actIdle, err := http.Post(ts.URL+"/api/ui-sync/activate", "application/json", strings.NewReader(`{}`))
+	if err != nil || actIdle.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK when IdleGate is idle, got %v %v", actIdle, err)
+	}
+	_ = actIdle.Body.Close()
+	mu.Lock()
+	didRestart := restartedUI
+	mu.Unlock()
+	if !didRestart {
+		t.Fatal("expected RestartUIWindow callback to fire when idle")
+	}
+}
+
+func TestControlCenterUI_FullWidthAndUnifiedTierBadges(t *testing.T) {
+	vStore := vault.NewMultiStore([]string{filepath.Join(t.TempDir(), "store")})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	_ = resp.Body.Close()
+	html := buf.String()
+
+	if strings.Contains(html, "max-width: 1260px") {
+		t.Fatal("expected cramped max-width: 1260px constraint to be removed")
+	}
+	if strings.Contains(html, "FREE ⬇️") || strings.Contains(html, "⬇️ Rớt FREE") {
+		t.Fatal("expected clashing emoji 'FREE ⬇️' / duplicate '⬇️ Rớt FREE' to be replaced with unified tier-badge system")
+	}
+	for _, cls := range []string{"tier-badge", "tier-ultra", "tier-pro", "tier-trial", "tier-free"} {
+		if !strings.Contains(html, cls) {
+			t.Fatalf("expected unified tier badge class %q in Control Center HTML", cls)
+		}
+	}
 }

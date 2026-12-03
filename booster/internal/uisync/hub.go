@@ -1,0 +1,123 @@
+package uisync
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+)
+
+// SyncEvent represents the latest account switch notification sequence for live UI refresh.
+type SyncEvent struct {
+	Seq       uint64    `json:"seq"`
+	Email     string    `json:"email"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Hub coordinates zero-CPU long-poll wakeups whenever the active IDE account changes.
+type Hub struct {
+	mu            sync.Mutex
+	seq           uint64
+	lastEmail     string
+	updatedAt     time.Time
+	notifyCh      chan struct{}
+	activeWaiters int
+	lastSeenAt    time.Time
+}
+
+// NewHub constructs a ready-to-use UI synchronization Hub.
+func NewHub() *Hub {
+	return &Hub{
+		notifyCh: make(chan struct{}),
+	}
+}
+
+// Notify increments the sequence counter and immediately wakes all waiting UI listeners.
+func (h *Hub) Notify(email string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.seq++
+	h.lastEmail = strings.ToLower(strings.TrimSpace(email))
+	h.updatedAt = time.Now().UTC()
+	oldCh := h.notifyCh
+	h.notifyCh = make(chan struct{})
+	h.mu.Unlock()
+	close(oldCh)
+}
+
+// Current returns the current SyncEvent without blocking.
+func (h *Hub) Current() SyncEvent {
+	if h == nil {
+		return SyncEvent{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return SyncEvent{
+		Seq:       h.seq,
+		Email:     h.lastEmail,
+		UpdatedAt: h.updatedAt,
+	}
+}
+
+// ConnectedClients returns the count of currently parked long-poll requests.
+func (h *Hub) ConnectedClients() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.activeWaiters
+}
+
+// IsClientConnected reports whether an Antigravity UI listener is currently connected or polled recently.
+func (h *Hub) IsClientConnected() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.activeWaiters > 0 {
+		return true
+	}
+	return !h.lastSeenAt.IsZero() && time.Since(h.lastSeenAt) < 35*time.Second
+}
+
+// Wait blocks until Seq > sinceSeq, timeout elapses, or ctx is canceled.
+func (h *Hub) Wait(ctx context.Context, sinceSeq uint64, timeout time.Duration) SyncEvent {
+	if h == nil {
+		return SyncEvent{}
+	}
+	if timeout <= 0 || timeout > 30*time.Second {
+		timeout = 25 * time.Second
+	}
+
+	h.mu.Lock()
+	h.lastSeenAt = time.Now().UTC()
+	if h.seq > sinceSeq {
+		ev := SyncEvent{Seq: h.seq, Email: h.lastEmail, UpdatedAt: h.updatedAt}
+		h.mu.Unlock()
+		return ev
+	}
+	ch := h.notifyCh
+	h.activeWaiters++
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		h.activeWaiters--
+		h.lastSeenAt = time.Now().UTC()
+		h.mu.Unlock()
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-ch:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return h.Current()
+}

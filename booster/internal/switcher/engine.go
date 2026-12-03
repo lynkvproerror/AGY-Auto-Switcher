@@ -89,6 +89,7 @@ type EngineDeps struct {
 	CapturePreSwitch      func(ctx context.Context) int
 	OnSwitched            func(targetEmail string)
 	OnHotSwitched         func(targetEmail string)
+	OnUISync              func(targetEmail string)
 	AppStoragePath        string
 	DismissOnboarding     func(ctx context.Context) (int, error)
 	PrimeStepDelay        time.Duration
@@ -818,6 +819,10 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		} else if e.deps.OnSwitched != nil {
 			e.deps.OnSwitched(targetEmail)
 		}
+	}
+
+	if e.deps.OnUISync != nil {
+		e.deps.OnUISync(targetEmail)
 	}
 
 	// Automatically pre-warm any newly promoted Top-N standby 5h candidate in the background
@@ -1651,6 +1656,9 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 		e.logTimeline(now, 0, "RAM_DRIFT_HEAL", fmt.Sprintf("Đã khôi phục phiên RAM bị trôi từ %s về %s", live, pinned))
 		if e.deps.Config.Get().AutoResumeStalled && e.deps.OnHotSwitched != nil {
 			e.deps.OnHotSwitched(pinned)
+		}
+		if e.deps.OnUISync != nil {
+			e.deps.OnUISync(pinned)
 		}
 		return true
 	}

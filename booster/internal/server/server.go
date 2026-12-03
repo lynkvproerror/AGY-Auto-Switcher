@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/switcher"
+	"as-oauth-booster/internal/uisync"
 	"as-oauth-booster/internal/vault"
 )
 
@@ -35,6 +37,8 @@ type Server struct {
 	switcherEngine *switcher.Engine
 	switcherConfig *switcher.ConfigStore
 	browserScanner *browserscan.Scanner
+	uiSyncHub      *uisync.Hub
+	uiBridgeMgr    *uisync.BridgeManager
 	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
 	openBrowser    BrowserOpener
 }
@@ -82,6 +86,12 @@ func (s *Server) SetCreditsQuerier(fn func() *idlegate.UserQuotaCreditsSummary) 
 // SetBrowserScanner attaches the browser profile discovery and Pro-only onboarding scanner.
 func (s *Server) SetBrowserScanner(sc *browserscan.Scanner) {
 	s.browserScanner = sc
+}
+
+// SetUISync attaches the zero-reload UI status sync hub and archive bridge manager.
+func (s *Server) SetUISync(hub *uisync.Hub, mgr *uisync.BridgeManager) {
+	s.uiSyncHub = hub
+	s.uiBridgeMgr = mgr
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -152,6 +162,34 @@ func (s *Server) Handler() http.Handler {
 			bsSt := s.browserScanner.Status()
 			browserScanStatus = &bsSt
 		}
+		var uiSyncInfo any
+		if s.uiSyncHub != nil || s.uiBridgeMgr != nil {
+			var bSt uisync.BridgeStatus
+			if s.uiBridgeMgr != nil {
+				bSt = s.uiBridgeMgr.Status()
+			}
+			conn := s.uiSyncHub != nil && s.uiSyncHub.IsClientConnected()
+			clients := 0
+			if s.uiSyncHub != nil {
+				clients = s.uiSyncHub.ConnectedClients()
+			}
+			mode := "unavailable"
+			switch {
+			case conn:
+				mode = "connected"
+			case bSt.AsarPatched:
+				mode = "patched_awaiting_window"
+			case bSt.StagedReady:
+				mode = "staged_pending_restart"
+			}
+			uiSyncInfo = map[string]any{
+				"state":             mode,
+				"connected_clients": clients,
+				"asar_patched":      bSt.AsarPatched,
+				"staged_ready":      bSt.StagedReady,
+				"backup_ready":      bSt.BackupReady,
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -165,6 +203,7 @@ func (s *Server) Handler() http.Handler {
 			"credits_status":  creditsStatus,
 			"switcher":        switcherStatus,
 			"browser_scan":    browserScanStatus,
+			"ui_sync":         uiSyncInfo,
 		})
 	})
 
@@ -707,6 +746,64 @@ func (s *Server) Handler() http.Handler {
 			"launched": launched,
 			"status":   s.browserScanner.Status(),
 		})
+	})
+
+	mux.HandleFunc("/api/ui-sync/wait", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if s.uiSyncHub == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "UI Sync Hub chưa khởi tạo"})
+			return
+		}
+		var since uint64
+		if rawSince := strings.TrimSpace(r.URL.Query().Get("since")); rawSince != "" {
+			if parsed, err := strconv.ParseUint(rawSince, 10, 64); err == nil {
+				since = parsed
+			}
+		}
+		timeout := 24 * time.Second
+		if rawMs := strings.TrimSpace(r.URL.Query().Get("timeout_ms")); rawMs != "" {
+			if ms, err := strconv.Atoi(rawMs); err == nil && ms >= 100 && ms <= 30000 {
+				timeout = time.Duration(ms) * time.Millisecond
+			}
+		}
+		ev := s.uiSyncHub.Wait(r.Context(), since, timeout)
+		if ev.Email == "" && s.switcherEngine != nil {
+			ev.Email = s.switcherEngine.Status().ActiveEmail
+		}
+		writeJSON(w, http.StatusOK, ev)
+	})
+
+	mux.HandleFunc("/api/ui-sync/activate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.uiBridgeMgr == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "BridgeManager chưa khởi tạo"})
+			return
+		}
+		if s.idleGate != nil {
+			gst := s.idleGate.Status()
+			if gst.Busy || gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveRanCount > 0 {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error": fmt.Sprintf("Đang bảo vệ tiến trình hoạt động (%s) — cầu nối sẽ tự kích hoạt ngay khi rảnh hoặc lần mở lại kế tiếp!", gst.Reason),
+				})
+				return
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		st, err := s.uiBridgeMgr.ActivateNow(ctx)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	return mux

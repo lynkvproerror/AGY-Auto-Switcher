@@ -284,3 +284,50 @@ func TestVerifyRequired_ExtractsValidationURL(t *testing.T) {
 		t.Fatalf("expected Candidate.ValidationURL=%q, got %+v", wantURL, st.Accounts)
 	}
 }
+
+func TestVerifyRequired_PreservesPaidTierFromIneligibleTiers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"currentTier":             map[string]any{"id": "free-tier", "name": "Free"},
+				"ineligibleTiers": []map[string]any{
+					{
+						"reasonCode":    "VALIDATION_REQUIRED",
+						"tierId":        "g1-pro-tier",
+						"tierName":      "Google AI Pro",
+						"validationUrl": "https://accounts.google.com/v3/signin/continue?plt=tok123",
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": 403, "message": "Verify your account to continue."},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "locked.pro@example.com", AccessToken: "tok", RefreshToken: "rt",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", Status: "on",
+	})
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), srv.URL)
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             switcher.NewConfigStore(filepath.Join(tmp, "cfg.json")),
+		Quotas:             qs,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+
+	_, _ = eng.RefreshQuotas(context.Background(), "")
+	q, ok := eng.GetAccountQuota("locked.pro@example.com")
+	if !ok || q.Tier != "PRO" || q.Status != "VerifyRequired" {
+		t.Fatalf("expected locked PRO account to keep Tier=PRO & VerifyRequired, got %+v", q)
+	}
+}

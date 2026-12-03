@@ -520,8 +520,11 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		CurrentTier     *rawTier  `json:"currentTier"`
 		PaidTier        *rawTier  `json:"paidTier"`
 		IneligibleTiers []struct {
-			ReasonCode    string `json:"reasonCode"`
-			ValidationURL string `json:"validationUrl"`
+			ReasonCode    string   `json:"reasonCode"`
+			TierID        string   `json:"tierId"`
+			TierName      string   `json:"tierName"`
+			Tier          *rawTier `json:"tier"`
+			ValidationURL string   `json:"validationUrl"`
 		} `json:"ineligibleTiers"`
 	}
 	caReq := map[string]any{
@@ -615,8 +618,31 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			if tier == "PRO" && strings.Contains(strings.ToUpper(caResp.PaidTier.UpgradeSubscriptionText), "TRIAL") {
 				tier = "PRO_TRIAL"
 			}
-		} else if caResp.CurrentTier != nil && (caResp.CurrentTier.Name != "" || caResp.CurrentTier.ID != "") {
-			tier = normalizeTierName(caResp.CurrentTier.Name, caResp.CurrentTier.ID)
+		} else {
+			// When VALIDATION_REQUIRED blocks paidTier, check ineligibleTiers for pending paid tier before falling back to currentTier
+			for _, inel := range caResp.IneligibleTiers {
+				if strings.EqualFold(strings.TrimSpace(inel.ReasonCode), "VALIDATION_REQUIRED") {
+					tName, tID := inel.TierName, inel.TierID
+					if inel.Tier != nil {
+						if tName == "" {
+							tName = inel.Tier.Name
+						}
+						if tID == "" {
+							tID = inel.Tier.ID
+						}
+					}
+					if tName != "" || tID != "" {
+						candTier := normalizeTierName(tName, tID)
+						if candTier == "PRO" || candTier == "ULTRA" {
+							tier = candTier
+							break
+						}
+					}
+				}
+			}
+			if tier == "" && caResp.CurrentTier != nil && (caResp.CurrentTier.Name != "" || caResp.CurrentTier.ID != "") {
+				tier = normalizeTierName(caResp.CurrentTier.Name, caResp.CurrentTier.ID)
+			}
 		}
 		for _, t := range []*rawTier{caResp.PaidTier, caResp.CurrentTier} {
 			if t == nil || len(t.AvailableCredits) == 0 {

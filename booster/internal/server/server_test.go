@@ -1159,3 +1159,63 @@ func TestControlCenterUI_FullWidthAndUnifiedTierBadges(t *testing.T) {
 		}
 	}
 }
+
+func TestControlCenterUI_IntuitiveHeroCardsAndAutoSave(t *testing.T) {
+	vStore := vault.NewMultiStore([]string{filepath.Join(t.TempDir(), "store")})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	_ = resp.Body.Close()
+	html := buf.String()
+
+	// AC-1 & AC-2: Interactive 2x2 switch tiles, active account tier/quota summary, contextual system rows, stepper + presets, auto-save badge
+	for _, required := range []string{
+		`id="activeTierBadge"`,
+		`id="activeQuotaPills"`,
+		`id="idleGateRow"`,
+		`id="uiSyncRow"`,
+		`id="cfgSaveStateBadge"`,
+		`class="cfg-switch-grid"`,
+		`class="switch-tile"`,
+		`id="btnThrDec"`,
+		`id="btnThrInc"`,
+		`setThresholdPreset(`,
+		`:focus-visible`,
+	} {
+		if !strings.Contains(html, required) {
+			t.Fatalf("expected intuitive hero UI element/pattern %q in Control Center HTML", required)
+		}
+	}
+
+	// Ensure manual save button trap & confusing internal jargon are gone from UI HTML
+	for _, forbidden := range []string{
+		">💾 Lưu</button>",
+		"lệnh RAN",
+		"Sẵn sàng chuyển đổi tài khoản Pure-Go",
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("expected legacy/jargon UI string %q to be removed from Control Center HTML", forbidden)
+		}
+	}
+
+	// Verify #idleGateReasonText and #btnToggleIdleGate live inside #idleGateRow BEFORE #uiSyncRow (paired contextually, not separated)
+	idxGateRow := strings.Index(html, `id="idleGateRow"`)
+	idxGateText := strings.Index(html, `id="idleGateReasonText"`)
+	idxGateBtn := strings.Index(html, `id="btnToggleIdleGate"`)
+	idxSyncRow := strings.Index(html, `id="uiSyncRow"`)
+	idxSyncText := strings.Index(html, `id="uiSyncStatusText"`)
+	idxSyncBtn := strings.Index(html, `id="btnActivateUiSync"`)
+	if !(idxGateRow > 0 && idxGateRow < idxGateText && idxGateText < idxGateBtn && idxGateBtn < idxSyncRow && idxSyncRow < idxSyncText && idxSyncText < idxSyncBtn) {
+		t.Fatalf("expected contextual pairing inside #idleGateRow (%d < %d < %d) followed by #uiSyncRow (%d < %d < %d)",
+			idxGateRow, idxGateText, idxGateBtn, idxSyncRow, idxSyncText, idxSyncBtn)
+	}
+}

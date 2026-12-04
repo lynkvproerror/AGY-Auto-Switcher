@@ -187,7 +187,7 @@ func NewEngine(deps EngineDeps) *Engine {
 	return &Engine{
 		deps:             deps,
 		state:            StateIdle,
-		statusMsg:        "Sẵn sàng chuyển đổi tài khoản Pure-Go",
+		statusMsg:        "Sẵn sàng tự động luân chuyển",
 		lastResetRefresh: make(map[string]time.Time),
 	}
 }

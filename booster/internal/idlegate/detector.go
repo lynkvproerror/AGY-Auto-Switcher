@@ -206,13 +206,13 @@ func (d *Detector) Probe() State {
 	switch {
 	case state.ActiveRanCount > 0 && state.ActiveSubagentCount > 0:
 		state.Busy = true
-		state.Reason = fmt.Sprintf("Đang chạy %d Agent, %d Subagent và %d lệnh con", state.ActiveAgentCount, state.ActiveSubagentCount, state.ActiveRanCount)
+		state.Reason = fmt.Sprintf("Đang chạy %d Agent, %d Subagent và %d tiến trình con", state.ActiveAgentCount, state.ActiveSubagentCount, state.ActiveRanCount)
 	case state.ActiveRanCount > 0 && state.ActiveTurnCount > 0:
 		state.Busy = true
-		state.Reason = fmt.Sprintf("Đang chạy %d Agent và %d lệnh RAN", state.ActiveAgentCount, state.ActiveRanCount)
+		state.Reason = fmt.Sprintf("Đang chạy %d Agent và %d tiến trình con", state.ActiveAgentCount, state.ActiveRanCount)
 	case state.ActiveRanCount > 0:
 		state.Busy = true
-		state.Reason = "Đang chạy lệnh RAN trong Antigravity"
+		state.Reason = fmt.Sprintf("Đang chạy %d tiến trình con trong Antigravity", state.ActiveRanCount)
 	case state.ActiveSubagentCount > 0:
 		state.Busy = true
 		state.Reason = fmt.Sprintf("Đang chạy %d Agent và %d Subagent", state.ActiveAgentCount, state.ActiveSubagentCount)
@@ -221,10 +221,10 @@ func (d *Detector) Probe() State {
 		state.Reason = "Phiên Antigravity đang chuyển tiếp giữa các bước"
 	case state.ActiveTurnCount > 0:
 		state.Busy = true
-		state.Reason = fmt.Sprintf("Đang chạy %d phiên Agent (RUNNING)", state.ActiveAgentCount)
+		state.Reason = fmt.Sprintf("Đang chạy %d phiên Agent", state.ActiveAgentCount)
 	default:
 		state.Busy = false
-		state.Reason = "IDLE (sẵn sàng chuyển an toàn)"
+		state.Reason = "Rảnh — sẵn sàng chuyển an toàn"
 	}
 
 	return state

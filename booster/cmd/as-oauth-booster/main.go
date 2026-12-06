@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"as-oauth-booster/internal/autostart"
 	"as-oauth-booster/internal/browserscan"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
@@ -81,15 +82,44 @@ func main() {
 		appWindow     = flag.Bool("app-window", true, "Mở cửa sổ Desktop gọn (--app) thay vì tab trình duyệt")
 		preparePro    = flag.Bool("prepare-pro", false, "Cờ tương thích cũ (đồng bộ kho rồi thoát — không cần binary patch)")
 		production    = flag.Bool("production", false, "Chế độ chạy thật 100% (chỉ dùng kho thật, bỏ qua sandbox_runtime)")
-		cleanupDrafts = flag.Bool("cleanup-drafts", false, "Dọn ngay toàn bộ thẻ nháp [Cần OAuth] rồi thoát")
-		importFile    = flag.String("import-file", "", "Đường dẫn tệp chứa refresh_token / JSON cần nạp hàng loạt")
-		proxyURL      = flag.String("proxy", "", "Proxy HTTP/HTTPS tùy chọn (VD: http://127.0.0.1:7890)")
+		cleanupDrafts    = flag.Bool("cleanup-drafts", false, "Dọn ngay toàn bộ thẻ nháp [Cần OAuth] rồi thoát")
+		enableAutostart  = flag.Bool("enable-autostart", false, "Đăng ký tự khởi động ngầm cùng Windows rồi thoát")
+		disableAutostart = flag.Bool("disable-autostart", false, "Gỡ bỏ tự khởi động cùng Windows rồi thoát")
+		importFile       = flag.String("import-file", "", "Đường dẫn tệp chứa refresh_token / JSON cần nạp hàng loạt")
+		proxyURL         = flag.String("proxy", "", "Proxy HTTP/HTTPS tùy chọn (VD: http://127.0.0.1:7890)")
 	)
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Printf("AGY Auto Switcher Pure-Go v%s\n", boosterVersion)
 		return
+	}
+
+	selfExe, _ := os.Executable()
+	autostartMgr := autostart.NewManager(autostart.Config{
+		ExePath: selfExe,
+		WorkDir: *repoRoot,
+		Args:    []string{"--production", "--no-browser"},
+	})
+	if *enableAutostart {
+		st, err := autostartMgr.SetEnabled(true)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[LỖI] Không thể bật tự khởi động cùng Windows: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("[OK] Đã bật tự khởi động ngầm cùng Windows (%s).\n", st.LauncherName)
+		return
+	}
+	if *disableAutostart {
+		if _, err := autostartMgr.SetEnabled(false); err != nil {
+			fmt.Fprintf(os.Stderr, "[LỖI] Không thể tắt tự khởi động cùng Windows: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("[OK] Đã gỡ bỏ tự khởi động cùng Windows.")
+		return
+	}
+	if *production {
+		_, _ = autostartMgr.RepairIfOutdated()
 	}
 
 	stores := vault.DiscoverDefaultStores(*repoRoot)
@@ -278,6 +308,7 @@ func main() {
 	appSrv.SetSwitcherEngine(swEngine, cfgStore)
 	appSrv.SetBrowserScanner(browserScanner)
 	appSrv.SetUISync(uiSyncHub, uiBridgeMgr)
+	appSrv.SetAutostartManager(autostartMgr)
 	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 
 	httpSrv := &http.Server{

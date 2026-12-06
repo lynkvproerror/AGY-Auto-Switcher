@@ -268,6 +268,7 @@
         </div>
       </div>
       <div class="row">
+        <button type="button" class="badge badge-muted" style="padding:4px 10px;font-size:11.5px;font-weight:700;" id="btnToggleAutostart" onclick="toggleAutostart()" title="Tự động khởi chạy ngầm AGY Auto Switcher (cổng 18990) ngay khi mở máy tính, không hiện cửa sổ đen">⚪ Khởi động cùng Windows: TẮT</button>
         <span class="badge badge-ok" id="engineStateBadge">🟢 Đang trực</span>
         <span class="badge" id="summaryBadge">Đang tải...</span>
       </div>
@@ -842,8 +843,21 @@
         const sw = data.switcher || {};
         const cr = data.credits_status || {};
         const g = data.idle_gate || {};
+        const au = data.autostart || {};
         const healthMap = data.token_health || {};
         const drafts = data.unauth_drafts || [];
+
+        window.autostartEnabled = !!au.enabled;
+        const autoBtn = document.getElementById('btnToggleAutostart');
+        if (autoBtn) {
+          if (au.supported === false) {
+            autoBtn.style.display = 'none';
+          } else {
+            autoBtn.style.display = 'inline-flex';
+            autoBtn.className = 'badge ' + (window.autostartEnabled ? 'badge-ok' : 'badge-muted');
+            autoBtn.textContent = window.autostartEnabled ? '🚀 Khởi động cùng Windows: BẬT' : '⚪ Khởi động cùng Windows: TẮT';
+          }
+        }
 
         idleGateEnabled = !!g.enabled;
         const gateBtn = document.getElementById('btnToggleIdleGate');
@@ -1349,6 +1363,24 @@
         body: JSON.stringify({ enabled: !idleGateEnabled })
       });
       if (res.ok) refreshStatus();
+    }
+
+    async function toggleAutostart() {
+      const nextVal = !window.autostartEnabled;
+      const res = await fetch('/api/autostart', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ enabled: nextVal })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('❌ ' + (data.error || 'Không thể cập nhật chế độ khởi động cùng Windows'), true);
+        return;
+      }
+      showToast(data.enabled
+        ? '🚀 Đã BẬT tự động chạy ngầm cùng Windows (luôn trực sẵn cổng 18990 khi mở máy)!'
+        : '⚪ Đã TẮT chế độ tự khởi động cùng Windows.', false);
+      refreshStatus();
     }
 
     async function activateUiSyncNow() {

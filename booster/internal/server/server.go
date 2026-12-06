@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"as-oauth-booster/internal/autostart"
 	"as-oauth-booster/internal/browserscan"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
@@ -39,6 +40,7 @@ type Server struct {
 	browserScanner *browserscan.Scanner
 	uiSyncHub      *uisync.Hub
 	uiBridgeMgr    *uisync.BridgeManager
+	autostartMgr   *autostart.Manager
 	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
 	openBrowser    BrowserOpener
 }
@@ -92,6 +94,11 @@ func (s *Server) SetBrowserScanner(sc *browserscan.Scanner) {
 func (s *Server) SetUISync(hub *uisync.Hub, mgr *uisync.BridgeManager) {
 	s.uiSyncHub = hub
 	s.uiBridgeMgr = mgr
+}
+
+// SetAutostartManager attaches the Windows Startup manager for live Control Center toggling.
+func (s *Server) SetAutostartManager(mgr *autostart.Manager) {
+	s.autostartMgr = mgr
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -190,6 +197,11 @@ func (s *Server) Handler() http.Handler {
 				"backup_ready":      bSt.BackupReady,
 			}
 		}
+		var autostartInfo *autostart.Status
+		if s.autostartMgr != nil {
+			aSt := s.autostartMgr.Status()
+			autostartInfo = &aSt
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -204,7 +216,32 @@ func (s *Server) Handler() http.Handler {
 			"switcher":        switcherStatus,
 			"browser_scan":    browserScanStatus,
 			"ui_sync":         uiSyncInfo,
+			"autostart":       autostartInfo,
 		})
+	})
+
+	mux.HandleFunc("/api/autostart", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.autostartMgr == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Autostart Manager chưa khởi tạo"})
+			return
+		}
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dữ liệu JSON không hợp lệ"})
+			return
+		}
+		st, err := s.autostartMgr.SetEnabled(req.Enabled)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	mux.HandleFunc("/api/switcher/config", func(w http.ResponseWriter, r *http.Request) {

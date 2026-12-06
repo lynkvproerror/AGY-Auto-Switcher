@@ -1,0 +1,226 @@
+package autostart
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"unicode/utf16"
+)
+
+// DefaultLauncherName is the filename created in the user's Windows Startup directory.
+const DefaultLauncherName = "AGY-Auto-Switcher.vbs"
+
+// Config defines target paths and launch flags for the Windows Startup manager.
+type Config struct {
+	StartupDir   string
+	LauncherName string
+	ExePath      string
+	WorkDir      string
+	Args         []string
+}
+
+// Status reports the current state of the Windows Startup launcher.
+type Status struct {
+	Enabled       bool   `json:"enabled"`
+	Supported     bool   `json:"supported"`
+	Exists        bool   `json:"exists"`
+	TargetMatches bool   `json:"target_matches"`
+	LauncherName  string `json:"launcher_name"`
+	LauncherPath  string `json:"-"`
+}
+
+// Manager manages the windowless Startup launcher for AGY Auto Switcher.
+type Manager struct {
+	mu           sync.Mutex
+	startupDir   string
+	launcherName string
+	exePath      string
+	workDir      string
+	args         []string
+}
+
+// DefaultWindowsStartupDir resolves %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup.
+func DefaultWindowsStartupDir() string {
+	appData := strings.TrimSpace(os.Getenv("APPDATA"))
+	if appData == "" {
+		if cfgDir, err := os.UserConfigDir(); err == nil {
+			appData = cfgDir
+		}
+	}
+	if appData == "" {
+		return ""
+	}
+	return filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+}
+
+// NewManager constructs an autostart Manager with sensible production defaults.
+func NewManager(cfg Config) *Manager {
+	startupDir := strings.TrimSpace(cfg.StartupDir)
+	if startupDir == "" {
+		startupDir = DefaultWindowsStartupDir()
+	}
+	name := strings.TrimSpace(cfg.LauncherName)
+	if name == "" {
+		name = DefaultLauncherName
+	}
+	exePath := strings.TrimSpace(cfg.ExePath)
+	if exePath == "" {
+		if self, err := os.Executable(); err == nil {
+			exePath = self
+		}
+	}
+	workDir := strings.TrimSpace(cfg.WorkDir)
+	if workDir == "" && exePath != "" {
+		workDir = filepath.Dir(exePath)
+	}
+	args := cfg.Args
+	if len(args) == 0 {
+		args = []string{"--production", "--no-browser"}
+	}
+	return &Manager{
+		startupDir:   startupDir,
+		launcherName: name,
+		exePath:      exePath,
+		workDir:      workDir,
+		args:         append([]string(nil), args...),
+	}
+}
+
+func escapeVBSString(s string) string {
+	return strings.ReplaceAll(s, `"`, `""`)
+}
+
+func (m *Manager) expectedVBSContent() string {
+	argTail := ""
+	if len(m.args) > 0 {
+		escapedArgs := make([]string, 0, len(m.args))
+		for _, a := range m.args {
+			if strings.ContainsAny(a, " \t") {
+				escapedArgs = append(escapedArgs, `""`+escapeVBSString(a)+`""`)
+			} else {
+				escapedArgs = append(escapedArgs, escapeVBSString(a))
+			}
+		}
+		argTail = " " + strings.Join(escapedArgs, " ")
+	}
+	lines := []string{
+		`Set WshShell = CreateObject("WScript.Shell")`,
+		fmt.Sprintf(`WshShell.CurrentDirectory = "%s"`, escapeVBSString(m.workDir)),
+		fmt.Sprintf(`WshShell.Run """%s""%s", 0, False`, escapeVBSString(m.exePath), argTail),
+	}
+	return strings.Join(lines, "\r\n") + "\r\n"
+}
+
+// EncodeUTF16LEWithBOM encodes text as UTF-16LE prefixed by BOM (0xFF 0xFE) for native Windows Script Host Unicode support.
+func EncodeUTF16LEWithBOM(s string) []byte {
+	u16 := utf16.Encode([]rune(s))
+	buf := make([]byte, 2+len(u16)*2)
+	buf[0] = 0xFF
+	buf[1] = 0xFE
+	for i, code := range u16 {
+		binary.LittleEndian.PutUint16(buf[2+i*2:], code)
+	}
+	return buf
+}
+
+// DecodeVBSContent decodes UTF-16LE BOM (or UTF-8 fallback) VBS file bytes into a Go string.
+func DecodeVBSContent(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		payload := raw[2:]
+		n := len(payload) / 2
+		u16 := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			u16[i] = binary.LittleEndian.Uint16(payload[i*2:])
+		}
+		return string(utf16.Decode(u16))
+	}
+	return string(raw)
+}
+
+func (m *Manager) launcherPathLocked() string {
+	if m.startupDir == "" || m.launcherName == "" {
+		return ""
+	}
+	return filepath.Join(m.startupDir, m.launcherName)
+}
+
+func (m *Manager) statusLocked() Status {
+	lPath := m.launcherPathLocked()
+	supported := lPath != "" && m.exePath != ""
+	st := Status{
+		Supported:    supported,
+		LauncherName: m.launcherName,
+		LauncherPath: lPath,
+	}
+	if !supported {
+		return st
+	}
+	raw, err := os.ReadFile(lPath)
+	if err != nil {
+		return st
+	}
+	st.Exists = true
+	decoded := strings.ReplaceAll(DecodeVBSContent(raw), "\r\n", "\n")
+	expected := strings.ReplaceAll(m.expectedVBSContent(), "\r\n", "\n")
+	st.TargetMatches = strings.TrimSpace(decoded) == strings.TrimSpace(expected)
+	st.Enabled = st.Exists && st.TargetMatches
+	return st
+}
+
+// Status returns the current startup registration state.
+func (m *Manager) Status() Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.statusLocked()
+}
+
+// SetEnabled atomically writes or removes the windowless Startup VBS launcher.
+func (m *Manager) SetEnabled(enabled bool) (Status, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	lPath := m.launcherPathLocked()
+	if lPath == "" || m.exePath == "" {
+		return m.statusLocked(), errors.New("không xác định được thư mục Windows Startup hoặc đường dẫn thực thi")
+	}
+
+	if !enabled {
+		if err := os.Remove(lPath); err != nil && !os.IsNotExist(err) {
+			return m.statusLocked(), err
+		}
+		return m.statusLocked(), nil
+	}
+
+	if err := os.MkdirAll(m.startupDir, 0o755); err != nil {
+		return m.statusLocked(), err
+	}
+	encoded := EncodeUTF16LEWithBOM(m.expectedVBSContent())
+	tmpPath := lPath + ".tmp"
+	if err := os.WriteFile(tmpPath, encoded, 0o644); err != nil {
+		return m.statusLocked(), err
+	}
+	if err := os.Rename(tmpPath, lPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return m.statusLocked(), err
+	}
+	return m.statusLocked(), nil
+}
+
+// RepairIfOutdated refreshes an existing Startup VBS file if the application directory moved.
+func (m *Manager) RepairIfOutdated() (bool, error) {
+	m.mu.Lock()
+	st := m.statusLocked()
+	m.mu.Unlock()
+	if !st.Exists || st.TargetMatches {
+		return false, nil
+	}
+	_, err := m.SetEnabled(true)
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}

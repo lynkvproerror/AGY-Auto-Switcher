@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"as-oauth-booster/internal/autostart"
 	"as-oauth-booster/internal/browserscan"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
@@ -1217,5 +1218,79 @@ func TestControlCenterUI_IntuitiveHeroCardsAndAutoSave(t *testing.T) {
 	if !(idxGateRow > 0 && idxGateRow < idxGateText && idxGateText < idxGateBtn && idxGateBtn < idxSyncRow && idxSyncRow < idxSyncText && idxSyncText < idxSyncBtn) {
 		t.Fatalf("expected contextual pairing inside #idleGateRow (%d < %d < %d) followed by #uiSyncRow (%d < %d < %d)",
 			idxGateRow, idxGateText, idxGateBtn, idxSyncRow, idxSyncText, idxSyncBtn)
+	}
+}
+
+func TestServer_AutostartToggleAndUI(t *testing.T) {
+	tmp := t.TempDir()
+	startupDir := filepath.Join(tmp, "Startup")
+	exePath := filepath.Join(tmp, "AGY-OAuth-Booster.exe")
+	_ = os.WriteFile(exePath, []byte("MZ"), 0o644)
+
+	autoMgr := autostart.NewManager(autostart.Config{
+		StartupDir: startupDir,
+		ExePath:    exePath,
+		WorkDir:    tmp,
+	})
+
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetAutostartManager(autoMgr)
+
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. UI HTML includes #btnToggleAutostart
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil || uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var uiBuf bytes.Buffer
+	_, _ = uiBuf.ReadFrom(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if !strings.Contains(uiBuf.String(), `id="btnToggleAutostart"`) {
+		t.Fatal("expected #btnToggleAutostart in Control Center HTML")
+	}
+
+	// 2. GET /api/status initially reports autostart.enabled = false (without leaking local user path)
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %v", err)
+	}
+	var stDoc struct {
+		Autostart struct {
+			Enabled      bool   `json:"enabled"`
+			Supported    bool   `json:"supported"`
+			LauncherName string `json:"launcher_name"`
+		} `json:"autostart"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&stDoc); err != nil {
+		t.Fatal(err)
+	}
+	_ = stResp.Body.Close()
+	if stDoc.Autostart.Enabled || !stDoc.Autostart.Supported || stDoc.Autostart.LauncherName != autostart.DefaultLauncherName {
+		t.Fatalf("unexpected initial autostart status: %+v", stDoc.Autostart)
+	}
+
+	// 3. POST /api/autostart {"enabled": true} enables startup launcher
+	enResp, err := http.Post(ts.URL+"/api/autostart", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil || enResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/autostart enable failed: %v", err)
+	}
+	_ = enResp.Body.Close()
+	if !autoMgr.Status().Enabled {
+		t.Fatal("expected autostart manager to be enabled after POST /api/autostart")
+	}
+
+	// 4. POST /api/autostart {"enabled": false} removes startup launcher
+	disResp, err := http.Post(ts.URL+"/api/autostart", "application/json", strings.NewReader(`{"enabled":false}`))
+	if err != nil || disResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/autostart disable failed: %v", err)
+	}
+	_ = disResp.Body.Close()
+	if autoMgr.Status().Enabled {
+		t.Fatal("expected autostart manager to be disabled after POST /api/autostart false")
 	}
 }

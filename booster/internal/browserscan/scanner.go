@@ -270,6 +270,35 @@ func inspectHistorySignals(historyPath string) (string, string) {
 	return "low", "Chưa thấy dấu hiệu gói Google AI Pro"
 }
 
+func detectHistoryFamilyRole(historyPath string) string {
+	f, err := os.Open(historyPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	const maxBytes = 64 * 1024 * 1024
+	buf, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil || len(buf) == 0 {
+		return ""
+	}
+
+	hasOwner := bytes.Contains(buf, []byte("/family/createconfirmation")) ||
+		bytes.Contains(buf, []byte("/family/invitemembers")) ||
+		bytes.Contains(buf, []byte("/family/invitationcomplete")) ||
+		bytes.Contains(buf, []byte("family-educational-confirmation-page"))
+	hasMember := bytes.Contains(buf, []byte("/family/join/success")) ||
+		bytes.Contains(buf, []byte("/family/join/"))
+
+	if hasOwner {
+		return "owner"
+	}
+	if hasMember {
+		return "member"
+	}
+	return ""
+}
+
 func (sc *Scanner) loadAuxRefreshTokens(skipEmails map[string]bool) map[string]string {
 	out := make(map[string]string)
 	for _, dir := range sc.cfg.AuxDirs {
@@ -567,6 +596,11 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 		sc.profByEm[em] = found.profileDir
 		if connected[em] {
 			alreadyConnCount++
+			if sc.cfg.Store != nil && found.isPrimary {
+				if famRole := detectHistoryFamilyRole(filepath.Join(found.spec.UserDataDir, found.profileDir, "History")); famRole != "" {
+					_, _ = sc.cfg.Store.SetAccountFamilyInfo(em, famRole, "", "", false)
+				}
+			}
 			continue
 		}
 

@@ -198,3 +198,67 @@ func TestDiscoverProductionStores_SingleCanonicalRepoStore(t *testing.T) {
 		t.Fatalf("expected %s, got %s", want, stores[0])
 	}
 }
+
+func TestFamilyRolePersistenceAndPreservationAcrossRefresh(t *testing.T) {
+	tmp := t.TempDir()
+	s1 := filepath.Join(tmp, "store1")
+	s2 := filepath.Join(tmp, "store2")
+	mgr := vault.NewMultiStore([]string{s1, s2})
+
+	if err := mgr.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "member.pro@example.com",
+		AccessToken:  "ya29.initial",
+		RefreshToken: "1//rt_member",
+		ExpiresIn:    3600,
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Set verified family info via SetAccountFamilyInfo (overwrite=true)
+	changed, err := mgr.SetAccountFamilyInfo("member.pro@example.com", "member", "owner.fam@example.com", "Hưởng share từ Chủ Fam", true)
+	if err != nil || !changed {
+		t.Fatalf("SetAccountFamilyInfo failed: changed=%v err=%v", changed, err)
+	}
+
+	// 2. Non-overwriting call (e.g. background browser history heuristic) MUST NOT clobber existing family_role!
+	changed2, err := mgr.SetAccountFamilyInfo("member.pro@example.com", "owner", "", "Heuristic", false)
+	if err != nil || changed2 {
+		t.Fatalf("expected overwrite=false not to clobber existing family_role, got changed=%v err=%v", changed2, err)
+	}
+
+	// 3. Token refresh (SaveAuthenticatedAccount with empty FamilyRole/FamilyOwner) + SetAccountStatus + UpdateAccountTierAndProject MUST preserve family metadata!
+	if err := mgr.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "member.pro@example.com",
+		AccessToken:  "ya29.refreshed",
+		RefreshToken: "1//rt_member",
+		ExpiresIn:    3600,
+		Expiry:       time.Now().Add(2 * time.Hour),
+		Tier:         "PRO",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetAccountStatus("member.pro@example.com", "off"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.UpdateAccountTierAndProject("member.pro@example.com", "PRO", "proj-fam"); err != nil {
+		t.Fatal(err)
+	}
+
+	cred, err := mgr.GetAccountCredential("member.pro@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cred.FamilyRole != "member" || cred.FamilyOwner != "owner.fam@example.com" || cred.FamilyNote != "Hưởng share từ Chủ Fam" {
+		t.Fatalf("expected family metadata preserved across refresh/status/tier updates, got %+v", cred)
+	}
+
+	ov, err := mgr.Inspect()
+	if err != nil || len(ov.Accounts) != 1 {
+		t.Fatalf("Inspect failed: %v %+v", err, ov)
+	}
+	if ov.Accounts[0].FamilyRole != "member" || ov.Accounts[0].FamilyOwner != "owner.fam@example.com" {
+		t.Fatalf("expected Inspect summary to expose family_role and family_owner, got %+v", ov.Accounts[0])
+	}
+}

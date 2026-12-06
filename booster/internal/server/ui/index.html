@@ -68,6 +68,39 @@
       background: rgba(100, 116, 139, 0.14);
       border: 1px solid rgba(148, 163, 184, 0.28); color: #94a3b8;
     }
+    .tier-cell-wrap {
+      display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    }
+    .fam-badge {
+      display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+      height: 22px; padding: 0 7px; border-radius: 6px; font-size: 10.6px; font-weight: 700;
+      white-space: nowrap; cursor: pointer; transition: filter 0.14s, border-color 0.14s;
+      user-select: none;
+    }
+    .fam-badge:hover { filter: brightness(1.15); }
+    .fam-owner {
+      background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(251, 191, 36, 0.5); color: #fde68a;
+    }
+    .fam-member {
+      background: rgba(20, 184, 166, 0.15); border: 1px solid rgba(45, 212, 191, 0.45); color: #99f6e4;
+    }
+    .fam-solo {
+      background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.28); color: #cbd5e1;
+    }
+    .fam-unset {
+      background: transparent; border: 1px dashed rgba(100, 116, 139, 0.35); color: #64748b;
+      padding: 0 5px; font-size: 10px; opacity: 0.65;
+    }
+    .fam-unset:hover { opacity: 1; border-color: #38bdf8; color: #7dd3fc; }
+    .fam-modal-backdrop {
+      position: fixed; inset: 0; background: rgba(4, 8, 18, 0.72); z-index: 999;
+      display: none; align-items: center; justify-content: center; padding: 14px;
+    }
+    .fam-modal-backdrop.open { display: flex; }
+    .fam-modal {
+      width: 100%; max-width: 430px; background: var(--panel); border: 1px solid rgba(56, 189, 248, 0.42);
+      border-radius: 12px; padding: 15px 16px; box-shadow: 0 18px 42px rgba(0,0,0,0.55);
+    }
     .card {
       background: var(--panel); border: 1px solid var(--border); border-radius: 11px;
       padding: 11px 14px; margin-bottom: 10px; box-shadow: 0 6px 20px rgba(0,0,0,0.26);
@@ -704,18 +737,48 @@
       scheduleSaveSwitcherConfig(0);
     }
 
-    function renderTierBadgeHtml(tierRaw) {
+    function escAttr(str) {
+      return String(str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function renderFamilyBadgeHtml(acc, interactive) {
+      if (!acc) return '';
+      const tierNorm = (acc.tier || 'PRO').toUpperCase();
+      if (tierNorm === 'FREE') return '';
+      const role = (acc.family_role || '').toLowerCase();
+      const owner = acc.family_owner || '';
+      const note = acc.family_note || '';
+      const clickAttr = interactive
+        ? ' onclick="openFamilyModal(\'' + escAttr(acc.email) + '\')"'
+        : '';
+      if (role === 'owner') {
+        const tip = 'Chủ nhóm Family (Chính chủ)' + (note ? (' · ' + note) : '') + (interactive ? ' — Bấm để chỉnh sửa' : '');
+        return '<span class="fam-badge fam-owner" title="' + escAttr(tip) + '"' + clickAttr + '>👑 Chủ Fam</span>';
+      }
+      if (role === 'member') {
+        const tip = 'Thành viên nhận chia sẻ gói Pro' + (owner ? (' từ Chủ Fam: ' + owner) : '') + (note ? (' · ' + note) : '') + (interactive ? ' — Bấm để chỉnh sửa' : '');
+        return '<span class="fam-badge fam-member" title="' + escAttr(tip) + '"' + clickAttr + '>👨‍👩‍👧 Fam</span>';
+      }
+      if (role === 'individual') {
+        const tip = 'Tài khoản Chính chủ độc lập' + (note ? (' · ' + note) : '') + (interactive ? ' — Bấm để chỉnh sửa' : '');
+        return '<span class="fam-badge fam-solo" title="' + escAttr(tip) + '"' + clickAttr + '>👤 Cá nhân</span>';
+      }
+      if (!interactive) return '';
+      return '<span class="fam-badge fam-unset" title="Gán vai trò Family (Chủ Fam / Thành viên / Cá nhân)"' + clickAttr + '>+Fam</span>';
+    }
+
+    function renderTierBadgeHtml(tierRaw, acc) {
       const t = (tierRaw || 'PRO').toUpperCase();
+      let base = '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>';
       if (t === 'ULTRA' || t === 'ENTERPRISE') {
-        return '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>';
+        base = '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>';
+      } else if (t === 'PRO_TRIAL') {
+        base = '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>';
+      } else if (t === 'FREE') {
+        base = '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — tự động bỏ qua khi kho còn gói trả phí)">○ FREE</span>';
       }
-      if (t === 'PRO_TRIAL') {
-        return '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>';
-      }
-      if (t === 'FREE') {
-        return '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — tự động bỏ qua khi kho còn gói trả phí)">○ FREE</span>';
-      }
-      return '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>';
+      const famHtml = acc ? renderFamilyBadgeHtml(acc, false) : '';
+      return famHtml ? ('<span class="tier-cell-wrap">' + base + famHtml + '</span>') : base;
     }
 
     function humanizeEngineStatus(rawMsg) {
@@ -915,12 +978,16 @@
         }
 
         const list = sw.accounts || [];
+        window.latestAccountsByEmail = {};
+        list.forEach(a => {
+          if (a.email) window.latestAccountsByEmail[a.email.toLowerCase()] = a;
+        });
         const activeEmail = sw.active_email || cr.email || '(Chưa phát hiện phiên Antigravity)';
         document.getElementById('activeEmailLabel').textContent = activeEmail;
         const activeAcc = list.find(a => a.is_active || (a.email && a.email.toLowerCase() === activeEmail.toLowerCase()));
         const tierBadgeWrap = document.getElementById('activeTierBadge');
         if (tierBadgeWrap) {
-          tierBadgeWrap.innerHTML = activeAcc ? renderTierBadgeHtml(activeAcc.tier) : '';
+          tierBadgeWrap.innerHTML = activeAcc ? renderTierBadgeHtml(activeAcc.tier, activeAcc) : '';
         }
         const stMsgEl = document.getElementById('engineStatusMsg');
         if (stMsgEl) {
@@ -1023,10 +1090,21 @@
         const freeCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'FREE').length;
         const trialCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'PRO_TRIAL').length;
         const verifyCnt = list.filter(a => a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required').length;
+        const famOwnerCnt = list.filter(a => (a.family_role || '').toLowerCase() === 'owner').length;
+        const famMemberCnt = list.filter(a => (a.family_role || '').toLowerCase() === 'member').length;
         const proCnt = Math.max(0, list.length - ultraCnt - freeCnt - trialCnt);
         let tierParts = [];
         if (ultraCnt > 0) tierParts.push('💎 ' + ultraCnt + ' ULTRA');
-        if (proCnt > 0 || (list.length === 0 && ultraCnt === 0)) tierParts.push(proCnt + ' PRO');
+        if (proCnt > 0 || (list.length === 0 && ultraCnt === 0)) {
+          let proBreakdown = proCnt + ' PRO';
+          if (famOwnerCnt > 0 || famMemberCnt > 0) {
+            const subParts = [];
+            if (famOwnerCnt > 0) subParts.push('👑' + famOwnerCnt);
+            if (famMemberCnt > 0) subParts.push('👨‍👩‍👧' + famMemberCnt);
+            proBreakdown += ' (' + subParts.join(' · ') + ')';
+          }
+          tierParts.push(proBreakdown);
+        }
         if (verifyCnt > 0) tierParts.push(verifyCnt + ' Cần Verify');
         if (trialCnt > 0) tierParts.push(trialCnt + ' TRIAL');
         if (freeCnt > 0) tierParts.push(freeCnt + ' FREE');
@@ -1049,6 +1127,7 @@
           smart: !!(sw.config && sw.config.smart_burn_rate),
           rows: list.map(a => [
             a.email, a.tier, a.status, a.is_active, a.eligible,
+            a.family_role || '', a.family_owner || '', a.family_note || '',
             Math.round((a.weekly_fraction ?? 0) * 100),
             Math.round((a.five_hour_fraction ?? 0) * 100),
             Math.round((a.claude_weekly_fraction ?? 1) * 100),
@@ -1124,13 +1203,15 @@
                         ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
                         : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'));
 
-              const tierHtml = isUltraTier
+              const baseTierHtml = isUltraTier
                 ? '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>'
                 : (isProTrial
                     ? '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>'
                     : (isFreeTier
                         ? '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — tự động bỏ qua khi kho còn gói trả phí)">○ FREE</span>'
                         : '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>'));
+              const famBadgeHtml = renderFamilyBadgeHtml(a, true);
+              const tierHtml = famBadgeHtml ? ('<span class="tier-cell-wrap">' + baseTierHtml + famBadgeHtml + '</span>') : baseTierHtml;
               const verifyActionMsg = isFreeTier
                 ? '🔐 Bấm &quot;Mở Verify&quot; để xác minh'
                 : '🔐 Bấm &quot;Mở Verify&quot; để mở 100%';
@@ -1642,9 +1723,90 @@
       }
     }
 
+    function openFamilyModal(email) {
+      const key = String(email || '').toLowerCase();
+      const acc = (window.latestAccountsByEmail || {})[key] || { email };
+      document.getElementById('famModalEmail').value = acc.email || email;
+      document.getElementById('famModalEmailLabel').textContent = acc.email || email;
+      document.getElementById('famModalRole').value = acc.family_role || '';
+      document.getElementById('famModalOwner').value = acc.family_owner || '';
+      document.getElementById('famModalNote').value = acc.family_note || '';
+      syncFamModalFields();
+      document.getElementById('famEditorBackdrop').classList.add('open');
+    }
+
+    function closeFamilyModal() {
+      document.getElementById('famEditorBackdrop').classList.remove('open');
+    }
+
+    function syncFamModalFields() {
+      const role = document.getElementById('famModalRole').value;
+      const ownerRow = document.getElementById('famOwnerFieldWrap');
+      if (ownerRow) {
+        ownerRow.style.display = role === 'member' ? 'block' : 'none';
+      }
+    }
+
+    async function saveFamilyModal() {
+      const email = document.getElementById('famModalEmail').value.trim();
+      const role = document.getElementById('famModalRole').value;
+      const owner = role === 'member' ? document.getElementById('famModalOwner').value.trim() : '';
+      const note = document.getElementById('famModalNote').value.trim();
+      try {
+        const res = await fetch('/api/accounts/family', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ email, family_role: role, family_owner: owner, family_note: note })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Không thể lưu vai trò Family'), true);
+          return;
+        }
+        closeFamilyModal();
+        lastTbodySignature = '';
+        showToast('✅ Đã lưu phân loại Family cho ' + email, false);
+        refreshStatus();
+      } catch (e) {
+        showToast('❌ Mất kết nối máy chủ khi lưu Family', true);
+      }
+    }
+
     refreshStatus();
     setInterval(refreshStatus, 2000);
     setInterval(tickQuotaCountdowns, 1000);
   </script>
+
+  <div id="famEditorBackdrop" class="fam-modal-backdrop" onclick="if(event.target===this)closeFamilyModal();">
+    <div class="fam-modal">
+      <div class="card-head-between" style="margin-bottom:10px;">
+        <h2 style="font-size:15px;">👨‍👩‍👧 Phân loại Vai trò Gói &amp; Family</h2>
+        <button type="button" class="btn-secondary" style="padding:3px 9px;font-size:11.5px;" onclick="closeFamilyModal()">✕</button>
+      </div>
+      <div style="font-size:12.5px;color:#38bdf8;font-weight:700;margin-bottom:10px;" id="famModalEmailLabel"></div>
+      <input type="hidden" id="famModalEmail">
+      <div style="margin-bottom:9px;">
+        <label style="display:block;font-size:11.8px;color:#cbd5e1;margin-bottom:4px;">Vai trò gói hiện tại:</label>
+        <select id="famModalRole" onchange="syncFamModalFields()" style="width:100%;">
+          <option value="owner">👑 Chủ Fam (Quản lý nhóm gia đình)</option>
+          <option value="member">👨‍👩‍👧 Thành viên (Nhận chia sẻ từ Chủ Fam)</option>
+          <option value="individual">👤 Cá nhân (Chính chủ độc lập)</option>
+          <option value="">— Chưa phân loại —</option>
+        </select>
+      </div>
+      <div id="famOwnerFieldWrap" style="margin-bottom:9px;">
+        <label style="display:block;font-size:11.8px;color:#cbd5e1;margin-bottom:4px;">Email Chủ Fam chia sẻ gói:</label>
+        <input type="text" id="famModalOwner" placeholder="Ví dụ: owner.family@gmail.com">
+      </div>
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:11.8px;color:#cbd5e1;margin-bottom:4px;">Ghi chú nhanh (số thành viên / slot trống / HSD):</label>
+        <input type="text" id="famModalNote" placeholder="Ví dụ: Đang share 2/6 thành viên (còn 4 slot)">
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button type="button" class="btn-secondary" onclick="closeFamilyModal()">Hủy</button>
+        <button type="button" class="btn-primary" onclick="saveFamilyModal()">💾 Lưu vai trò</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

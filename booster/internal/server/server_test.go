@@ -1294,3 +1294,74 @@ func TestServer_AutostartToggleAndUI(t *testing.T) {
 		t.Fatal("expected autostart manager to be disabled after POST /api/autostart false")
 	}
 }
+
+func TestServer_FamilyRoleEndpointAndCandidateExposure(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "member.ui@example.com",
+		AccessToken:  "tok-m",
+		RefreshToken: "rt-m",
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO",
+		Status:       "on",
+	})
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "")
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             cfgStore,
+		Quotas:             qs,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Update family role via POST /api/accounts/family
+	resp, err := http.Post(
+		ts.URL+"/api/accounts/family",
+		"application/json",
+		strings.NewReader(`{"email":"member.ui@example.com","family_role":"member","family_owner":"boss.fam@example.com","family_note":"Nhận share Pro"}`),
+	)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/accounts/family failed: %v %v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 2. Verify GET /api/status exposes family_role & family_owner inside switcher.accounts AND UI HTML has family badge renderer
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %v", err)
+	}
+	var stDoc struct {
+		Switcher struct {
+			Accounts []switcher.Candidate `json:"accounts"`
+		} `json:"switcher"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&stDoc); err != nil {
+		t.Fatal(err)
+	}
+	_ = stResp.Body.Close()
+	if len(stDoc.Switcher.Accounts) != 1 {
+		t.Fatalf("expected 1 switcher candidate, got %d", len(stDoc.Switcher.Accounts))
+	}
+	got := stDoc.Switcher.Accounts[0]
+	if got.FamilyRole != "member" || got.FamilyOwner != "boss.fam@example.com" || got.FamilyNote != "Nhận share Pro" {
+		t.Fatalf("expected candidate family fields populated, got %+v", got)
+	}
+
+	uiResp, _ := http.Get(ts.URL + "/")
+	var uiBuf bytes.Buffer
+	_, _ = uiBuf.ReadFrom(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if !strings.Contains(uiBuf.String(), "/api/accounts/family") || !strings.Contains(uiBuf.String(), "Chủ Fam") {
+		t.Fatal("expected Control Center UI HTML to include /api/accounts/family and Chủ Fam badge UI")
+	}
+}

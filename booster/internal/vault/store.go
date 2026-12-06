@@ -26,15 +26,21 @@ type AccountInput struct {
 	Tier         string
 	ProjectID    string
 	Status       string
+	FamilyRole   string
+	FamilyOwner  string
+	FamilyNote   string
 }
 
 // StoredSummary represents an authenticated account present in the store.
 type StoredSummary struct {
-	Email     string   `json:"email"`
-	Tier      string   `json:"tier,omitempty"`
-	Status    string   `json:"status"`
-	SavedAt   float64  `json:"saved_at"`
-	StoreDirs []string `json:"store_dirs"`
+	Email       string   `json:"email"`
+	Tier        string   `json:"tier,omitempty"`
+	Status      string   `json:"status"`
+	FamilyRole  string   `json:"family_role,omitempty"`
+	FamilyOwner string   `json:"family_owner,omitempty"`
+	FamilyNote  string   `json:"family_note,omitempty"`
+	SavedAt     float64  `json:"saved_at"`
+	StoreDirs   []string `json:"store_dirs"`
 }
 
 // DraftSummary represents an unauthenticated [Cần OAuth] placeholder in discovered_accounts/.
@@ -73,12 +79,29 @@ type tokenDataJSON struct {
 }
 
 type storedEnvelopeJSON struct {
-	Email     string         `json:"email"`
-	Tier      string         `json:"tier,omitempty"`
-	ProjectID string         `json:"project_id,omitempty"`
-	Status    string         `json:"status"`
-	SavedAt   float64        `json:"saved_at"`
-	TokenData *tokenDataJSON `json:"token_data"`
+	Email       string         `json:"email"`
+	Tier        string         `json:"tier,omitempty"`
+	ProjectID   string         `json:"project_id,omitempty"`
+	Status      string         `json:"status"`
+	FamilyRole  string         `json:"family_role,omitempty"`
+	FamilyOwner string         `json:"family_owner,omitempty"`
+	FamilyNote  string         `json:"family_note,omitempty"`
+	SavedAt     float64        `json:"saved_at"`
+	TokenData   *tokenDataJSON `json:"token_data"`
+}
+
+// NormalizeFamilyRole standardizes family role codes to "owner", "member", "individual", or "".
+func NormalizeFamilyRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "owner", "manager", "chu_fam", "chủ fam":
+		return "owner"
+	case "member", "shared", "thanh_vien", "thành viên":
+		return "member"
+	case "individual", "solo", "personal", "ca_nhan", "cá nhân":
+		return "individual"
+	default:
+		return ""
+	}
 }
 
 type discoveredEnvelopeJSON struct {
@@ -277,32 +300,46 @@ func (m *MultiStore) SaveAuthenticatedAccount(in AccountInput) error {
 		initialStatus = "off"
 	}
 
-	// Check across all stores first so if ANY store previously recorded this account as "off" (and caller didn't explicitly request "on"), we preserve "off"!
-	if explicitStatus == "" {
-		for _, dir := range m.storeDirs {
-			if prevBytes, readErr := os.ReadFile(filepath.Join(dir, fname)); readErr == nil {
-				var prev storedEnvelopeJSON
-				if json.Unmarshal(prevBytes, &prev) == nil {
-					if strings.EqualFold(strings.TrimSpace(prev.Status), "off") {
-						initialStatus = "off"
-					}
-					if strings.TrimSpace(in.Tier) == "" && prev.Tier != "" {
-						in.Tier = prev.Tier
-					}
-					if strings.TrimSpace(in.ProjectID) == "" && prev.ProjectID != "" {
-						in.ProjectID = prev.ProjectID
-					}
+	famRole := NormalizeFamilyRole(in.FamilyRole)
+	famOwner := strings.ToLower(strings.TrimSpace(in.FamilyOwner))
+	famNote := strings.TrimSpace(in.FamilyNote)
+
+	// Check across all stores first so existing status ("off"), tier, project_id, and family metadata are preserved across token refreshes!
+	for _, dir := range m.storeDirs {
+		if prevBytes, readErr := os.ReadFile(filepath.Join(dir, fname)); readErr == nil {
+			var prev storedEnvelopeJSON
+			if json.Unmarshal(prevBytes, &prev) == nil {
+				if explicitStatus == "" && strings.EqualFold(strings.TrimSpace(prev.Status), "off") {
+					initialStatus = "off"
+				}
+				if strings.TrimSpace(in.Tier) == "" && prev.Tier != "" {
+					in.Tier = prev.Tier
+				}
+				if strings.TrimSpace(in.ProjectID) == "" && prev.ProjectID != "" {
+					in.ProjectID = prev.ProjectID
+				}
+				if famRole == "" && prev.FamilyRole != "" {
+					famRole = NormalizeFamilyRole(prev.FamilyRole)
+				}
+				if famOwner == "" && prev.FamilyOwner != "" {
+					famOwner = strings.ToLower(strings.TrimSpace(prev.FamilyOwner))
+				}
+				if famNote == "" && prev.FamilyNote != "" {
+					famNote = strings.TrimSpace(prev.FamilyNote)
 				}
 			}
 		}
 	}
 
 	env := storedEnvelopeJSON{
-		Email:     email,
-		Tier:      strings.TrimSpace(in.Tier),
-		ProjectID: strings.TrimSpace(in.ProjectID),
-		Status:    initialStatus,
-		SavedAt:   nowUnix,
+		Email:       email,
+		Tier:        strings.TrimSpace(in.Tier),
+		ProjectID:   strings.TrimSpace(in.ProjectID),
+		Status:      initialStatus,
+		FamilyRole:  famRole,
+		FamilyOwner: famOwner,
+		FamilyNote:  famNote,
+		SavedAt:     nowUnix,
 		TokenData: &tokenDataJSON{
 			Token: &nestedTokenJSON{
 				AccessToken:  strings.TrimSpace(in.AccessToken),
@@ -342,6 +379,9 @@ type StoredCredential struct {
 	Tier         string
 	ProjectID    string
 	Status       string
+	FamilyRole   string
+	FamilyOwner  string
+	FamilyNote   string
 	SavedAt      float64
 	AccessToken  string
 	RefreshToken string
@@ -359,6 +399,15 @@ func parseStoredCredentialRaw(raw []byte) (StoredCredential, bool) {
 	out.Tier, _ = generic["tier"].(string)
 	out.ProjectID, _ = generic["project_id"].(string)
 	out.Status, _ = generic["status"].(string)
+	if fr, ok := generic["family_role"].(string); ok {
+		out.FamilyRole = NormalizeFamilyRole(fr)
+	}
+	if fo, ok := generic["family_owner"].(string); ok {
+		out.FamilyOwner = strings.ToLower(strings.TrimSpace(fo))
+	}
+	if fn, ok := generic["family_note"].(string); ok {
+		out.FamilyNote = strings.TrimSpace(fn)
+	}
 	out.SavedAt, _ = generic["saved_at"].(float64)
 
 	td, _ := generic["token_data"].(map[string]any)
@@ -428,6 +477,15 @@ func (m *MultiStore) ListAccountCredentials() ([]StoredCredential, error) {
 				if cred.ProjectID == "" && exists {
 					cred.ProjectID = prev.ProjectID
 				}
+				if cred.FamilyRole == "" && exists {
+					cred.FamilyRole = prev.FamilyRole
+				}
+				if cred.FamilyOwner == "" && exists {
+					cred.FamilyOwner = prev.FamilyOwner
+				}
+				if cred.FamilyNote == "" && exists {
+					cred.FamilyNote = prev.FamilyNote
+				}
 				byEmail[cred.Email] = cred
 			}
 		}
@@ -460,23 +518,49 @@ func (m *MultiStore) Inspect() (StoreOverview, error) {
 				if readErr != nil {
 					continue
 				}
-				email, tier, status, savedAt, hasRefresh := extractRefreshTokenFromRaw(raw)
-				if email != "" && hasRefresh {
-					cur, ok := accMap[email]
+				cred, hasRefresh := parseStoredCredentialRaw(raw)
+				if cred.Email != "" && hasRefresh {
+					cur, ok := accMap[cred.Email]
 					if !ok {
-						cur = &StoredSummary{Email: email, Tier: tier, Status: status, SavedAt: savedAt}
-						accMap[email] = cur
-					}
-					if cur.Tier == "" && tier != "" {
-						cur.Tier = tier
-					}
-					if savedAt > cur.SavedAt {
-						cur.SavedAt = savedAt
-						if status != "" {
-							cur.Status = status
+						cur = &StoredSummary{
+							Email:       cred.Email,
+							Tier:        cred.Tier,
+							Status:      cred.Status,
+							FamilyRole:  cred.FamilyRole,
+							FamilyOwner: cred.FamilyOwner,
+							FamilyNote:  cred.FamilyNote,
+							SavedAt:     cred.SavedAt,
 						}
-						if tier != "" {
-							cur.Tier = tier
+						accMap[cred.Email] = cur
+					}
+					if cur.Tier == "" && cred.Tier != "" {
+						cur.Tier = cred.Tier
+					}
+					if cur.FamilyRole == "" && cred.FamilyRole != "" {
+						cur.FamilyRole = cred.FamilyRole
+					}
+					if cur.FamilyOwner == "" && cred.FamilyOwner != "" {
+						cur.FamilyOwner = cred.FamilyOwner
+					}
+					if cur.FamilyNote == "" && cred.FamilyNote != "" {
+						cur.FamilyNote = cred.FamilyNote
+					}
+					if cred.SavedAt > cur.SavedAt {
+						cur.SavedAt = cred.SavedAt
+						if cred.Status != "" {
+							cur.Status = cred.Status
+						}
+						if cred.Tier != "" {
+							cur.Tier = cred.Tier
+						}
+						if cred.FamilyRole != "" {
+							cur.FamilyRole = cred.FamilyRole
+						}
+						if cred.FamilyOwner != "" {
+							cur.FamilyOwner = cred.FamilyOwner
+						}
+						if cred.FamilyNote != "" {
+							cur.FamilyNote = cred.FamilyNote
 						}
 					}
 					cur.StoreDirs = append(cur.StoreDirs, dir)
@@ -845,4 +929,96 @@ func (m *MultiStore) UpdateAccountTierAndProject(email string, tier string, proj
 		}
 	}
 	return nil
+}
+
+// SetAccountFamilyInfo updates family_role ("owner" | "member" | "individual" | ""), family_owner, and family_note
+// across all configured stores while preserving tokens, tier, and status. When overwrite is false, existing
+// non-empty family_role records are never overwritten.
+func (m *MultiStore) SetAccountFamilyInfo(email string, role string, owner string, note string, overwrite bool) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	target := strings.ToLower(strings.TrimSpace(email))
+	if target == "" {
+		return false, errors.New("thiếu địa chỉ email tài khoản")
+	}
+	normRole := NormalizeFamilyRole(role)
+	if strings.TrimSpace(role) != "" && normRole == "" {
+		return false, fmt.Errorf("vai trò Family không hợp lệ: %s", role)
+	}
+	normOwner := strings.ToLower(strings.TrimSpace(owner))
+	normNote := strings.TrimSpace(note)
+	if normRole != "member" && normOwner == target {
+		normOwner = ""
+	}
+
+	fname, err := sanitizeEmailFilename(target)
+	if err != nil {
+		return false, err
+	}
+	nowUnix := float64(time.Now().UnixNano()) / 1e9
+	foundAny := false
+	changedAny := false
+
+	for _, dir := range m.storeDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				continue
+			}
+			p := filepath.Join(dir, ent.Name())
+			raw, readErr := os.ReadFile(p)
+			if readErr != nil {
+				continue
+			}
+			var generic map[string]any
+			if json.Unmarshal(raw, &generic) != nil {
+				continue
+			}
+			emField, _ := generic["email"].(string)
+			if !strings.EqualFold(strings.TrimSpace(emField), target) && !strings.EqualFold(ent.Name(), fname) {
+				continue
+			}
+			foundAny = true
+			curRoleRaw, _ := generic["family_role"].(string)
+			curRole := NormalizeFamilyRole(curRoleRaw)
+			curOwner, _ := generic["family_owner"].(string)
+			curNote, _ := generic["family_note"].(string)
+
+			if !overwrite && curRole != "" {
+				continue
+			}
+			if curRole == normRole && strings.EqualFold(strings.TrimSpace(curOwner), normOwner) && strings.TrimSpace(curNote) == normNote {
+				continue
+			}
+
+			if normRole == "" {
+				delete(generic, "family_role")
+			} else {
+				generic["family_role"] = normRole
+			}
+			if normOwner == "" {
+				delete(generic, "family_owner")
+			} else {
+				generic["family_owner"] = normOwner
+			}
+			if normNote == "" {
+				delete(generic, "family_note")
+			} else {
+				generic["family_note"] = normNote
+			}
+			generic["saved_at"] = nowUnix
+			if err := writeJSONAtomic(p, generic); err != nil {
+				return changedAny, err
+			}
+			changedAny = true
+		}
+	}
+	if !foundAny {
+		return false, fmt.Errorf("không tìm thấy tài khoản %s trong kho lưu trữ", target)
+	}
+	return changedAny, nil
 }

@@ -341,3 +341,64 @@ func TestOpenURLForEmail_MatchesConnectedAccountProfile(t *testing.T) {
 		t.Fatalf("unexpected profile launch: matched=%v bName=%q pDir=%q got=(%q, %q, %q)", matched, bName, pDir, gotBrowser, gotProfile, gotURL)
 	}
 }
+
+func TestScanner_AutoDetectsFamilyRoleWithoutClobberingVerifiedRole(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+
+	for _, em := range []string{"fam.owner@gmail.com", "fam.member@gmail.com", "locked.role@gmail.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29." + em,
+			RefreshToken: "1//rt_" + em,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         "PRO",
+		})
+	}
+	// Pre-lock locked.role@gmail.com as "individual" so scanner must NOT overwrite it
+	_, _ = vStore.SetAccountFamilyInfo("locked.role@gmail.com", "individual", "", "Đã xác thực cá nhân", true)
+
+	chromeUD := filepath.Join(tmp, "ChromeUD")
+	writeJSONFile(t, filepath.Join(chromeUD, "Local State"), map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 1": map[string]any{"name": "P1", "user_name": "fam.owner@gmail.com"},
+				"Profile 2": map[string]any{"name": "P2", "user_name": "fam.member@gmail.com"},
+				"Profile 3": map[string]any{"name": "P3", "user_name": "locked.role@gmail.com"},
+			},
+		},
+	})
+	for pdir, histContent := range map[string]string{
+		"Profile 1": "https://myaccount.google.com/family/createconfirmation https://myaccount.google.com/family/invitemembers",
+		"Profile 2": "https://myaccount.google.com/family/join/token123 https://myaccount.google.com/family/join/success/",
+		"Profile 3": "https://myaccount.google.com/family/createconfirmation",
+	} {
+		_ = os.MkdirAll(filepath.Join(chromeUD, pdir), 0o755)
+		_ = os.WriteFile(filepath.Join(chromeUD, pdir, "History"), []byte(histContent), 0o644)
+	}
+
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:      vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: true},
+		},
+	})
+	if _, err := sc.Scan(context.Background()); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+
+	cOwner, _ := vStore.GetAccountCredential("fam.owner@gmail.com")
+	cMember, _ := vStore.GetAccountCredential("fam.member@gmail.com")
+	cLocked, _ := vStore.GetAccountCredential("locked.role@gmail.com")
+
+	if cOwner.FamilyRole != "owner" {
+		t.Fatalf("expected fam.owner@gmail.com FamilyRole=owner, got %q", cOwner.FamilyRole)
+	}
+	if cMember.FamilyRole != "member" {
+		t.Fatalf("expected fam.member@gmail.com FamilyRole=member, got %q", cMember.FamilyRole)
+	}
+	if cLocked.FamilyRole != "individual" {
+		t.Fatalf("expected locked.role@gmail.com FamilyRole=individual preserved, got %q", cLocked.FamilyRole)
+	}
+}

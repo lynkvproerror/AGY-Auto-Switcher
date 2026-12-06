@@ -101,6 +101,9 @@ type Candidate struct {
 	Email                  string    `json:"email"`
 	Tier                   string    `json:"tier"`
 	Status                 string    `json:"status"`
+	FamilyRole             string    `json:"family_role,omitempty"`
+	FamilyOwner            string    `json:"family_owner,omitempty"`
+	FamilyNote             string    `json:"family_note,omitempty"`
 	WeeklyFraction         float64   `json:"weekly_fraction"`
 	FiveHourFraction       float64   `json:"five_hour_fraction"`
 	ClaudeWeeklyFraction   float64   `json:"claude_weekly_fraction"`
@@ -527,6 +530,9 @@ func BuildAccountViewsForPool(
 			Email:                  email,
 			Tier:                   tier,
 			Status:                 st,
+			FamilyRole:             c.FamilyRole,
+			FamilyOwner:            c.FamilyOwner,
+			FamilyNote:             c.FamilyNote,
 			WeeklyFraction:         wk,
 			FiveHourFraction:       fh,
 			ClaudeWeeklyFraction:   cwk,

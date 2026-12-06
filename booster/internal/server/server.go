@@ -843,5 +843,38 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, st)
 	})
 
+	mux.HandleFunc("/api/accounts/family", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.store == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Store chưa khởi tạo"})
+			return
+		}
+		var req struct {
+			Email       string `json:"email"`
+			FamilyRole  string `json:"family_role"`
+			FamilyOwner string `json:"family_owner"`
+			FamilyNote  string `json:"family_note"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dữ liệu JSON không hợp lệ"})
+			return
+		}
+		changed, err := s.store.SetAccountFamilyInfo(req.Email, req.FamilyRole, req.FamilyOwner, req.FamilyNote, true)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"email":        strings.ToLower(strings.TrimSpace(req.Email)),
+			"family_role":  vault.NormalizeFamilyRole(req.FamilyRole),
+			"family_owner": strings.ToLower(strings.TrimSpace(req.FamilyOwner)),
+			"family_note":  strings.TrimSpace(req.FamilyNote),
+			"changed":      changed,
+		})
+	})
+
 	return mux
 }

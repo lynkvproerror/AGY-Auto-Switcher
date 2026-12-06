@@ -85,13 +85,17 @@ func IsPersonalGmail(email string) bool {
 
 // Scanner coordinates local browser profile scanning and tier-gated account onboarding.
 type Scanner struct {
-	cfg      ScannerConfig
-	mu       sync.RWMutex
-	verdicts map[string]cachedVerdict
-	probing  map[string]time.Time
-	lastSnap ScanSummary
-	specByEm map[string]BrowserSpec
-	profByEm map[string]string
+	cfg          ScannerConfig
+	mu           sync.RWMutex
+	famSyncMu    sync.Mutex
+	cdpConn      *cdpClient
+	lastFamSync  FamilySyncSummary
+	customOpener bool
+	verdicts     map[string]cachedVerdict
+	probing      map[string]time.Time
+	lastSnap     ScanSummary
+	specByEm     map[string]BrowserSpec
+	profByEm     map[string]string
 }
 
 // NewScanner initializes a Scanner and loads any persisted check verdicts from disk.
@@ -105,15 +109,17 @@ func NewScanner(cfg ScannerConfig) *Scanner {
 			}
 		}
 	}
+	hasCustomOpener := cfg.OpenProfileURL != nil
 	if cfg.OpenProfileURL == nil {
 		cfg.OpenProfileURL = defaultOpenProfileURL
 	}
 	sc := &Scanner{
-		cfg:      cfg,
-		verdicts: make(map[string]cachedVerdict),
-		probing:  make(map[string]time.Time),
-		specByEm: make(map[string]BrowserSpec),
-		profByEm: make(map[string]string),
+		cfg:          cfg,
+		customOpener: hasCustomOpener,
+		verdicts:     make(map[string]cachedVerdict),
+		probing:      make(map[string]time.Time),
+		specByEm:     make(map[string]BrowserSpec),
+		profByEm:     make(map[string]string),
 	}
 	sc.loadVerdicts()
 	return sc

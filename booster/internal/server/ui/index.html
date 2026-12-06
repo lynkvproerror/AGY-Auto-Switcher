@@ -1023,13 +1023,16 @@
         stBadge.title = 'Trạng thái bộ điều phối: ' + rawState;
         stBadge.className = 'badge ' + (rawState === 'WAITING_IDLE' || rawState === 'SWITCHING' ? 'badge-warn' : 'badge-ok');
         const btnRefAll = document.getElementById('btnRefreshAllQuota');
-        const isRefreshing = rawState === 'REFRESHING_QUOTA';
+        const famSync = data.family_sync || {};
+        const isRefreshing = rawState === 'REFRESHING_QUOTA' || !!famSync.running;
         if (btnRefAll) {
           btnRefAll.disabled = isRefreshing;
-          if (isRefreshing) {
+          if (rawState === 'REFRESHING_QUOTA') {
             const doneCnt = sw.refresh_done || 0;
             const totCnt = sw.refresh_total || 0;
             btnRefAll.textContent = totCnt > 0 ? ('⏳ Đang cập nhật (' + doneCnt + '/' + totCnt + ')...') : '⏳ Đang cập nhật...';
+          } else if (famSync.running) {
+            btnRefAll.textContent = '⏳ Đang đồng bộ Family...';
           } else {
             btnRefAll.textContent = '🔄 Cập nhật toàn bộ';
           }
@@ -1041,7 +1044,10 @@
           const elapsedMs = Date.now() - manualRefreshStartedAt;
           if (manualRefreshSawActive || elapsedMs > 650) {
             const accCnt = list.length;
-            showToast('✅ Đã cập nhật toàn bộ ' + accCnt + ' tài khoản (' + (elapsedMs / 1000).toFixed(1) + 's)!', false);
+            const famExtra = famSync.available
+              ? (' · Family: đã quét ' + (famSync.profiles_checked || 0) + ' Profile')
+              : '';
+            showToast('✅ Đã cập nhật toàn bộ ' + accCnt + ' tài khoản' + famExtra + ' (' + (elapsedMs / 1000).toFixed(1) + 's)!', false);
             manualRefreshStartedAt = 0;
             manualRefreshSawActive = false;
             stopFastPoll();

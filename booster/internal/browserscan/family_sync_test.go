@@ -1,0 +1,399 @@
+package browserscan_test
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"as-oauth-booster/internal/browserscan"
+	"as-oauth-booster/internal/vault"
+)
+
+func TestParseGoogleFamilyPage_OwnerMemberSoloAndExMemberRevocation(t *testing.T) {
+	// 1. Owner page (Vietnamese + AF_initDataCallback member emails)
+	ownerText := strings.Join([]string{
+		"Gia đình của bạn trên Google",
+		"Chủ Nhóm (Bạn)",
+		"manager.boss@gmail.com",
+		"Người quản lý gia đình",
+		"Thành Viên 1",
+		"Thành viên",
+		"Gửi lời mời",
+		"Xóa nhóm gia đình",
+	}, "\n")
+	ownerHTML := `<script>AF_initDataCallback({key: 'ds:1', data: [["111",["Chủ Nhóm","manager.boss@gmail.com"],1],["222",["Thành Viên 1","active.member@gmail.com"],3]]});</script>`
+
+	resOwner := browserscan.ParseGoogleFamilyPage("manager.boss@gmail.com", "https://myaccount.google.com/family/details?hl=vi", ownerText, ownerHTML)
+	if resOwner.Role != "owner" || resOwner.OwnerEmail != "manager.boss@gmail.com" {
+		t.Fatalf("expected owner role, got %+v", resOwner)
+	}
+	if len(resOwner.MemberEmails) != 1 || resOwner.MemberEmails[0] != "active.member@gmail.com" {
+		t.Fatalf("expected active.member@gmail.com in MemberEmails, got %+v", resOwner.MemberEmails)
+	}
+
+	// 2. Member page (Vietnamese "Rời khỏi nhóm gia đình")
+	memText := strings.Join([]string{
+		"Gia đình của bạn trên Google",
+		"Boss Name",
+		"other.boss@gmail.com",
+		"Người quản lý gia đình",
+		"Me Member (Bạn)",
+		"me.shared@gmail.com",
+		"Thành viên",
+		"Rời khỏi nhóm gia đình",
+	}, "\n")
+	resMem := browserscan.ParseGoogleFamilyPage("me.shared@gmail.com", "https://myaccount.google.com/family/details?hl=vi", memText, "")
+	if resMem.Role != "member" || resMem.OwnerEmail != "other.boss@gmail.com" {
+		t.Fatalf("expected member role with OwnerEmail=other.boss@gmail.com, got %+v", resMem)
+	}
+
+	// 3. Individual / Not in any family ("/family/create" or "Tạo nhóm gia đình")
+	resSolo := browserscan.ParseGoogleFamilyPage("solo.pro@gmail.com", "https://myaccount.google.com/family/create?hl=vi", "Tạo nhóm gia đình\nBắt đầu", "")
+	if resSolo.Role != "individual" {
+		t.Fatalf("expected individual role, got %+v", resSolo)
+	}
+
+	// 4. ApplyFamilySyncResults propagates members AND automatically clears ex-member who left the family!
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"manager.boss@gmail.com", "active.member@gmail.com", "left.member@gmail.com", "solo.pro@gmail.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29." + em,
+			RefreshToken: "1//rt_" + em,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         "PRO",
+		})
+	}
+	// Seed left.member@gmail.com as a stale member of manager.boss@gmail.com
+	_, _ = vStore.SetAccountFamilyInfo("left.member@gmail.com", "member", "manager.boss@gmail.com", "Old share", true)
+
+	updated := browserscan.ApplyFamilySyncResults(vStore, []browserscan.FamilyPageResult{resOwner, resSolo})
+	if updated < 3 {
+		t.Fatalf("expected at least 3 store updates (owner + active member + revoked ex-member + solo), got %d", updated)
+	}
+
+	cBoss, _ := vStore.GetAccountCredential("manager.boss@gmail.com")
+	cAct, _ := vStore.GetAccountCredential("active.member@gmail.com")
+	cLeft, _ := vStore.GetAccountCredential("left.member@gmail.com")
+	cSolo, _ := vStore.GetAccountCredential("solo.pro@gmail.com")
+
+	if cBoss.FamilyRole != "owner" {
+		t.Fatalf("expected manager.boss@gmail.com=owner, got %+v", cBoss)
+	}
+	if cAct.FamilyRole != "member" || cAct.FamilyOwner != "manager.boss@gmail.com" {
+		t.Fatalf("expected active.member@gmail.com propagated as member of manager.boss@gmail.com, got %+v", cAct)
+	}
+	if cLeft.FamilyRole != "" || cLeft.FamilyOwner != "" {
+		t.Fatalf("expected left.member@gmail.com stale member tag cleared when absent from live owner roster, got %+v", cLeft)
+	}
+	if cSolo.FamilyRole != "individual" {
+		t.Fatalf("expected solo.pro@gmail.com=individual, got %+v", cSolo)
+	}
+}
+
+// minimal RFC 6455 test WebSocket server for mocking Chrome's DevToolsActivePort CDP endpoint
+func startMockCDPServer(t *testing.T, pagesByProfile map[string]struct {
+	finalURL string
+	text     string
+	html     string
+}) (port string, wsPath string, closedTargets *[]string, handshakes *int, cleanup func()) {
+	t.Helper()
+	var mu sync.Mutex
+	var targets []map[string]any
+	var closed []string
+	hsCount := 0
+
+	wsPath = "/devtools/browser/mock-browser-uuid"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != wsPath {
+			http.NotFound(w, r)
+			return
+		}
+		key := r.Header.Get("Sec-WebSocket-Key")
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("Hijacker unsupported")
+			return
+		}
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		mu.Lock()
+		hsCount++
+		mu.Unlock()
+
+		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+		_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = brw.Flush()
+
+		for {
+			msg, rErr := readClientWSFrame(brw.Reader)
+			if rErr != nil {
+				return
+			}
+			var req struct {
+				ID        int64          `json:"id"`
+				Method    string         `json:"method"`
+				SessionID string         `json:"sessionId,omitempty"`
+				Params    map[string]any `json:"params"`
+			}
+			if json.Unmarshal(msg, &req) != nil {
+				continue
+			}
+
+			var result any
+			switch req.Method {
+			case "Target.getTargets":
+				mu.Lock()
+				cp := make([]map[string]any, len(targets))
+				copy(cp, targets)
+				mu.Unlock()
+				result = map[string]any{"targetInfos": cp}
+			case "Target.attachToTarget":
+				tid, _ := req.Params["targetId"].(string)
+				result = map[string]any{"sessionId": "sess-" + tid}
+			case "Runtime.evaluate":
+				tid := strings.TrimPrefix(req.SessionID, "sess-")
+				mu.Lock()
+				var pdir string
+				for _, ti := range targets {
+					if ti["targetId"] == tid {
+						pdir, _ = ti["profileDir"].(string)
+					}
+				}
+				mu.Unlock()
+				pg := pagesByProfile[pdir]
+				payloadBytes, _ := json.Marshal(map[string]any{
+					"url":   pg.finalURL,
+					"title": "Gia đình của bạn trên Google",
+					"text":  pg.text,
+					"html":  pg.html,
+				})
+				result = map[string]any{
+					"result": map[string]any{
+						"type":  "string",
+						"value": string(payloadBytes),
+					},
+				}
+			case "Target.closeTarget":
+				tid, _ := req.Params["targetId"].(string)
+				mu.Lock()
+				closed = append(closed, tid)
+				var kept []map[string]any
+				for _, ti := range targets {
+					if ti["targetId"] != tid {
+						kept = append(kept, ti)
+					}
+				}
+				targets = kept
+				mu.Unlock()
+				result = map[string]any{"success": true}
+			default:
+				result = map[string]any{}
+			}
+
+			respObj := map[string]any{
+				"id":     req.ID,
+				"result": result,
+			}
+			if req.SessionID != "" {
+				respObj["sessionId"] = req.SessionID
+			}
+			rawResp, _ := json.Marshal(respObj)
+			_ = writeServerWSFrame(conn, rawResp)
+		}
+	}))
+
+	u, _ := url.Parse(srv.URL)
+	_, port, _ = net.SplitHostPort(u.Host)
+
+	// Expose helper via package-level closure by registering targets when OpenProfileURL is called
+	registerTarget = func(profileDir string, targetURL string) {
+		mu.Lock()
+		defer mu.Unlock()
+		tid := "tid-" + strings.ReplaceAll(profileDir, " ", "_")
+		targets = append(targets, map[string]any{
+			"targetId":   tid,
+			"type":       "page",
+			"url":        targetURL,
+			"profileDir": profileDir,
+		})
+	}
+
+	return port, wsPath, &closed, &hsCount, srv.Close
+}
+
+var registerTarget func(profileDir string, targetURL string)
+
+func readClientWSFrame(r *bufio.Reader) ([]byte, error) {
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(r, hdr); err != nil {
+		return nil, err
+	}
+	masked := (hdr[1] & 0x80) != 0
+	length := int64(hdr[1] & 0x7F)
+	switch length {
+	case 126:
+		ext := make([]byte, 2)
+		if _, err := io.ReadFull(r, ext); err != nil {
+			return nil, err
+		}
+		length = int64(binary.BigEndian.Uint16(ext))
+	case 127:
+		ext := make([]byte, 8)
+		if _, err := io.ReadFull(r, ext); err != nil {
+			return nil, err
+		}
+		length = int64(binary.BigEndian.Uint64(ext))
+	}
+	var maskKey [4]byte
+	if masked {
+		if _, err := io.ReadFull(r, maskKey[:]); err != nil {
+			return nil, err
+		}
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, err
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= maskKey[i%4]
+		}
+	}
+	return payload, nil
+}
+
+func writeServerWSFrame(w io.Writer, payload []byte) error {
+	var hdr []byte
+	hdr = append(hdr, 0x81) // FIN + text frame
+	n := len(payload)
+	switch {
+	case n < 126:
+		hdr = append(hdr, byte(n))
+	case n <= 65535:
+		hdr = append(hdr, 126, byte(n>>8), byte(n))
+	default:
+		hdr = append(hdr, 127, 0, 0, 0, 0, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+	}
+	if _, err := w.Write(hdr); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+func TestScanner_SyncFamilyRoles_LiveCDPReuseAndTargetCleanup(t *testing.T) {
+	pages := map[string]struct {
+		finalURL string
+		text     string
+		html     string
+	}{
+		"Profile 96": {
+			finalURL: "https://myaccount.google.com/family/details?hl=vi",
+			text:     "Gia đình của bạn trên Google\nOwner (Bạn)\nowner.live@gmail.com\nNgười quản lý gia đình\nXóa nhóm gia đình",
+			html:     `<script>AF_initDataCallback({data:[["1",["Owner","owner.live@gmail.com"],1],["2",["Member","member.live@gmail.com"],3]]});</script>`,
+		},
+		"Profile 55": {
+			finalURL: "https://myaccount.google.com/family/details?hl=vi",
+			text:     "Gia đình của bạn trên Google\nOwner\nowner.live@gmail.com\nNgười quản lý gia đình\nMember (Bạn)\nmember.live@gmail.com\nThành viên\nRời khỏi nhóm gia đình",
+			html:     `<script>AF_initDataCallback({data:[["1",["Owner","owner.live@gmail.com"],1],["2",["Member","member.live@gmail.com"],3]]});</script>`,
+		},
+		"Profile 40": {
+			finalURL: "https://myaccount.google.com/family/create?hl=vi",
+			text:     "Tạo nhóm gia đình\nBắt đầu",
+			html:     "",
+		},
+	}
+	port, wsPath, closedTargets, handshakes, closeSrv := startMockCDPServer(t, pages)
+	defer closeSrv()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"owner.live@gmail.com", "member.live@gmail.com", "solo.live@gmail.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29." + em,
+			RefreshToken: "1//rt_" + em,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         "PRO",
+		})
+	}
+
+	chromeUD := filepath.Join(tmp, "ChromeUD")
+	writeJSONFile(t, filepath.Join(chromeUD, "Local State"), map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 96": map[string]any{"name": "P96", "user_name": "owner.live@gmail.com"},
+				"Profile 55": map[string]any{"name": "P55", "user_name": "member.live@gmail.com"},
+				"Profile 40": map[string]any{"name": "P40", "user_name": "solo.live@gmail.com"},
+			},
+		},
+	})
+	for _, p := range []string{"Profile 96", "Profile 55", "Profile 40"} {
+		_ = os.MkdirAll(filepath.Join(chromeUD, p), 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(chromeUD, "DevToolsActivePort"), []byte(port+"\n"+wsPath+"\n"), 0o644)
+
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: true},
+		},
+		OpenProfileURL: func(_ browserscan.BrowserSpec, profileDir string, targetURL string) error {
+			registerTarget(profileDir, targetURL)
+			return nil
+		},
+	})
+
+	// Run SyncFamilyRoles twice to prove:
+	// 1) Profile 96 resolves BOTH owner.live@gmail.com AND member.live@gmail.com (skipping Profile 55 launch!)
+	// 2) Every temporary target opened is closed cleanly via Target.closeTarget
+	// 3) Persistent CDP WebSocket connection is reused across both runs (only 1 handshake!)
+	rep1, err := sc.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("SyncFamilyRoles #1 failed: %v", err)
+	}
+	if !rep1.Available || rep1.ProfilesChecked != 2 || rep1.AccountsUpdated < 3 {
+		t.Fatalf("unexpected SyncFamilyRoles #1 summary: %+v", rep1)
+	}
+	if len(*closedTargets) != 2 {
+		t.Fatalf("expected both temporary CDP targets closed immediately, got %v", *closedTargets)
+	}
+
+	_, err = sc.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("SyncFamilyRoles #2 failed: %v", err)
+	}
+	if *handshakes != 1 {
+		t.Fatalf("expected persistent CDP WebSocket to reuse single approved connection (1 handshake), got %d", *handshakes)
+	}
+
+	cOwner, _ := vStore.GetAccountCredential("owner.live@gmail.com")
+	cMem, _ := vStore.GetAccountCredential("member.live@gmail.com")
+	cSolo, _ := vStore.GetAccountCredential("solo.live@gmail.com")
+	if cOwner.FamilyRole != "owner" || cMem.FamilyRole != "member" || cMem.FamilyOwner != "owner.live@gmail.com" || cSolo.FamilyRole != "individual" {
+		t.Fatalf("unexpected credentials after live CDP sync: owner=%+v mem=%+v solo=%+v", cOwner, cMem, cSolo)
+	}
+}

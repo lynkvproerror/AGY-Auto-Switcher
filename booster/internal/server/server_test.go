@@ -1365,3 +1365,57 @@ func TestServer_FamilyRoleEndpointAndCandidateExposure(t *testing.T) {
 		t.Fatal("expected Control Center UI HTML to include /api/accounts/family and Chủ Fam badge UI")
 	}
 }
+
+func TestServer_RefreshAllQuotaAlsoTriggersRealtimeFamilySyncEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "solo.refreshall@gmail.com",
+		AccessToken:  "tok-r",
+		RefreshToken: "rt-r",
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO",
+		Status:       "on",
+	})
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "")
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             cfgStore,
+		Quotas:             qs,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:          vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{}, // no DevToolsActivePort -> graceful no-op without failing refresh!
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetBrowserScanner(sc)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Direct POST /api/accounts/sync-family returns graceful JSON summary
+	respSync, err := http.Post(ts.URL+"/api/accounts/sync-family", "application/json", strings.NewReader(`{}`))
+	if err != nil || respSync.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/accounts/sync-family failed: %v %v", respSync, err)
+	}
+	_ = respSync.Body.Close()
+
+	// 2. POST /api/switcher/refresh-quota with empty email ("Cập nhật toàn bộ") triggers family sync alongside quota refresh
+	respAll, err := http.Post(ts.URL+"/api/switcher/refresh-quota", "application/json", strings.NewReader(`{"email":""}`))
+	if err != nil || respAll.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/refresh-quota (all) failed: %v %v", respAll, err)
+	}
+	var allDoc map[string]any
+	_ = json.NewDecoder(respAll.Body).Decode(&allDoc)
+	_ = respAll.Body.Close()
+	if allDoc["family_sync_triggered"] != true {
+		t.Fatalf("expected family_sync_triggered=true on refresh-all, got %+v", allDoc)
+	}
+}

@@ -165,9 +165,12 @@ func (s *Server) Handler() http.Handler {
 			switcherStatus = &swSt
 		}
 		var browserScanStatus *browserscan.ScanSummary
+		var familySyncStatus *browserscan.FamilySyncSummary
 		if s.browserScanner != nil {
 			bsSt := s.browserScanner.Status()
 			browserScanStatus = &bsSt
+			fsSt := s.browserScanner.FamilySyncStatus()
+			familySyncStatus = &fsSt
 		}
 		var uiSyncInfo any
 		if s.uiSyncHub != nil || s.uiBridgeMgr != nil {
@@ -215,6 +218,7 @@ func (s *Server) Handler() http.Handler {
 			"credits_status":  creditsStatus,
 			"switcher":        switcherStatus,
 			"browser_scan":    browserScanStatus,
+			"family_sync":     familySyncStatus,
 			"ui_sync":         uiSyncInfo,
 			"autostart":       autostartInfo,
 		})
@@ -413,14 +417,26 @@ func (s *Server) Handler() http.Handler {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		email := strings.TrimSpace(req.Email)
 		if email == "" {
-			// Run full staggered refresh asynchronously so UI stays snappy
+			// Run full staggered quota refresh + realtime Chrome CDP Family role sync asynchronously so UI stays snappy
+			famTriggered := s.browserScanner != nil
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 				defer cancel()
 				_, _ = s.switcherEngine.RefreshQuotas(ctx, "")
 				s.switcherEngine.TriggerAutoPrimeAsync()
 			}()
-			writeJSON(w, http.StatusOK, map[string]any{"started": true, "mode": "all_staggered"})
+			if s.browserScanner != nil {
+				go func() {
+					fCtx, cancelF := context.WithTimeout(context.Background(), 3*time.Minute)
+					defer cancelF()
+					_, _ = s.browserScanner.SyncFamilyRoles(fCtx)
+				}()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"started":               true,
+				"mode":                  "all_staggered",
+				"family_sync_triggered": famTriggered,
+			})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -874,6 +890,25 @@ func (s *Server) Handler() http.Handler {
 			"family_note":  strings.TrimSpace(req.FamilyNote),
 			"changed":      changed,
 		})
+	})
+
+	mux.HandleFunc("/api/accounts/sync-family", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.browserScanner == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Browser Scanner chưa khởi tạo"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		defer cancel()
+		sum, err := s.browserScanner.SyncFamilyRoles(ctx)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, sum)
 	})
 
 	return mux

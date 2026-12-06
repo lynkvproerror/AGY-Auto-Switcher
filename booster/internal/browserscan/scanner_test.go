@@ -342,11 +342,11 @@ func TestOpenURLForEmail_MatchesConnectedAccountProfile(t *testing.T) {
 	}
 }
 
-func TestScanner_AutoDetectsFamilyRoleWithoutClobberingVerifiedRole(t *testing.T) {
+func TestScanner_DoesNotInferStaleFamilyRoleFromBrowserHistory(t *testing.T) {
 	tmp := t.TempDir()
 	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
 
-	for _, em := range []string{"fam.owner@gmail.com", "fam.member@gmail.com", "locked.role@gmail.com"} {
+	for _, em := range []string{"left.fam@gmail.com", "locked.role@gmail.com"} {
 		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
 			Email:        em,
 			AccessToken:  "ya29." + em,
@@ -356,30 +356,27 @@ func TestScanner_AutoDetectsFamilyRoleWithoutClobberingVerifiedRole(t *testing.T
 			Tier:         "PRO",
 		})
 	}
-	// Pre-lock locked.role@gmail.com as "individual" so scanner must NOT overwrite it
-	_, _ = vStore.SetAccountFamilyInfo("locked.role@gmail.com", "individual", "", "Đã xác thực cá nhân", true)
+	_, _ = vStore.SetAccountFamilyInfo("locked.role@gmail.com", "owner", "", "Verified Owner", true)
 
 	chromeUD := filepath.Join(tmp, "ChromeUD")
 	writeJSONFile(t, filepath.Join(chromeUD, "Local State"), map[string]any{
 		"profile": map[string]any{
 			"info_cache": map[string]any{
-				"Profile 1": map[string]any{"name": "P1", "user_name": "fam.owner@gmail.com"},
-				"Profile 2": map[string]any{"name": "P2", "user_name": "fam.member@gmail.com"},
-				"Profile 3": map[string]any{"name": "P3", "user_name": "locked.role@gmail.com"},
+				"Default":   map[string]any{"name": "Def", "user_name": "left.fam@gmail.com"},
+				"Profile 2": map[string]any{"name": "P2", "user_name": "locked.role@gmail.com"},
 			},
 		},
 	})
 	for pdir, histContent := range map[string]string{
-		"Profile 1": "https://myaccount.google.com/family/createconfirmation https://myaccount.google.com/family/invitemembers",
-		"Profile 2": "https://myaccount.google.com/family/join/token123 https://myaccount.google.com/family/join/success/",
-		"Profile 3": "https://myaccount.google.com/family/createconfirmation",
+		"Default":   "https://myaccount.google.com/u/1/family/join/success/",
+		"Profile 2": "https://myaccount.google.com/family/join/success/",
 	} {
 		_ = os.MkdirAll(filepath.Join(chromeUD, pdir), 0o755)
 		_ = os.WriteFile(filepath.Join(chromeUD, pdir, "History"), []byte(histContent), 0o644)
 	}
 
 	sc := browserscan.NewScanner(browserscan.ScannerConfig{
-		Store:      vStore,
+		Store: vStore,
 		CustomBrowsers: []browserscan.BrowserSpec{
 			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: true},
 		},
@@ -388,17 +385,13 @@ func TestScanner_AutoDetectsFamilyRoleWithoutClobberingVerifiedRole(t *testing.T
 		t.Fatalf("Scan failed: %v", err)
 	}
 
-	cOwner, _ := vStore.GetAccountCredential("fam.owner@gmail.com")
-	cMember, _ := vStore.GetAccountCredential("fam.member@gmail.com")
+	cLeft, _ := vStore.GetAccountCredential("left.fam@gmail.com")
 	cLocked, _ := vStore.GetAccountCredential("locked.role@gmail.com")
 
-	if cOwner.FamilyRole != "owner" {
-		t.Fatalf("expected fam.owner@gmail.com FamilyRole=owner, got %q", cOwner.FamilyRole)
+	if cLeft.FamilyRole != "" {
+		t.Fatalf("expected stale History URL not to auto-tag left.fam@gmail.com, got %q", cLeft.FamilyRole)
 	}
-	if cMember.FamilyRole != "member" {
-		t.Fatalf("expected fam.member@gmail.com FamilyRole=member, got %q", cMember.FamilyRole)
-	}
-	if cLocked.FamilyRole != "individual" {
-		t.Fatalf("expected locked.role@gmail.com FamilyRole=individual preserved, got %q", cLocked.FamilyRole)
+	if cLocked.FamilyRole != "owner" {
+		t.Fatalf("expected locked.role@gmail.com FamilyRole=owner preserved, got %q", cLocked.FamilyRole)
 	}
 }

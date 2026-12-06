@@ -5,38 +5,40 @@
 <h1 align="center">AGY Auto Switcher</h1>
 
 <p align="center">
-  Pure Go source tree + <strong>AGY OAuth Booster</strong> companion toolkit (Safe Idle-Gate Switch, Zero-Continue Patch, Cross-Store Delete Sync, 1-Click OAuth).
+  Pure-Go Control Center &amp; Autonomous Account Switcher for Antigravity (Safe Idle-Gate, Smart Burn-Rate Ranking, Zero-Reload UI Sync, Windows Autostart, Realtime Chrome CDP Family Role Sync).
 </p>
 
 ---
 
-## Tính năng chính của AGY Auto Switcher & AGY OAuth Booster
+## Tính năng chính của AGY Auto Switcher (Pure-Go Engine)
 
-- **Safe Idle-Gate Switch:** Theo dõi cây tiến trình `language_server` (`CreateToolhelp32Snapshot`, tự loại trừ các helper/MCP chạy nền) kết hợp `conversation_summaries.db` (Windows `winsqlite3.dll` read-only URI), giữ khóa `Local\AntigravitySwitch_CallerBoundary_<USERNAME>` khi có lệnh `RAN` hoặc lượt agent `RUNNING` đang chạy và chỉ nhả khóa khi về `IDLE`.
-- **Không gửi prompt tiếp nối `"Continue if you still have unfinished work..."`:** Gỡ bỏ luồng tự động chèn lệnh `"Continue..."` ở cả Desktop `Dispatch` lẫn CLI `RelaunchAndContinue`.
-- **Mở khóa nút `[Cần OAuth]` & 1-Click Google OAuth:** Mở trình duyệt trực tiếp qua `AGY OAuth Booster` (chuẩn OAuth Desktop PKCE + hỗ trợ nạp hàng loạt JSON/Refresh Token).
-- **Xoá triệt để & đồng bộ đa kho:** Xoá đồng bộ cả `<email>.json` lẫn `discovered_accounts/<email>.json` trên tất cả các kho và cung cấp nút xoá nhanh trên Web Dashboard (`127.0.0.1:18990`).
-- **Thương hiệu & Logo AGY đồng bộ:** Đổi nhãn và bộ icon `AGY` (`16`–`256` px, `.svg`, `.png`, `.ico`) trên cả giao diện Web lẫn file thực thi Windows.
+- **Pure-Go Autonomous Switcher & Smart Burn-Rate:** Tự động nhận diện model đang chạy (`Gemini` / `Claude·GPT`), xếp hạng thông minh theo áp lực hạn Reset Tuần + bình 5h, ưu tiên gói `ULTRA`, vét cạn phút chót (`Last-Mile Drain`), và tự mồi đồng hồ chu kỳ.
+- **Safe Idle-Gate & Zero-Reload UI Live-Sync:** Theo dõi tiến trình `language_server` + phiên Agent đang chạy để chỉ chuyển tài khoản ở nhịp an toàn và đồng bộ tức thì tên tài khoản trên giao diện IDE không cần tải lại cửa sổ.
+- **Đồng bộ Vai trò Family Realtime (`👑 Chủ Fam` / `👨‍👩‍👧 Fam` / `👤 Cá nhân`):** Kết nối ngầm qua Chrome CDP (`DevToolsActivePort`) ngay khi nhấn **🔄 Cập nhật toàn bộ** để nhận diện chính xác Chủ nhóm Family, tự lan truyền sang các Thành viên nhận chia sẻ và tự gỡ nhãn khi thành viên rời nhóm.
+- **Khởi động ngầm cùng Windows (Windowless Autostart):** Bật/tắt trực tiếp trên thanh tiêu đề Control Center (`127.0.0.1:18990`) hoặc qua cờ `--enable-autostart` / `--disable-autostart` (chạy ẩn hoàn toàn qua trình khởi chạy Unicode `UTF-16LE`).
+- **Quét Profile Trình duyệt & Mở Verify 1-Click:** Tự động dò các Gmail nghi vấn gói `PRO`/`ULTRA` trên Chrome / Edge / Brave / Cốc Cốc và mở đúng Profile gốc để xác minh Google Verify chỉ với 1 cú nhấp.
 
 ## Cấu trúc mã nguồn chính
 
-- `booster/` — Mã nguồn Pure Go (`go 1.25.7`, zero external deps) của **AGY OAuth Booster**:
-  - `cmd/as-oauth-booster/` — Entrypoint `--prepare-pro`, `--production`, `--import-file`, `--cleanup-drafts`.
+- `booster/` — Mã nguồn 100% Pure Go (`zero external dependencies`) của **AGY Auto Switcher Control Center**:
+  - `cmd/as-oauth-booster/` — Entrypoint `--production`, `--no-browser`, `--enable-autostart`, `--disable-autostart`, `--import-file`, `--cleanup-drafts`.
+  - `internal/switcher/` — Bộ điều phối luân chuyển tự động, xếp hạng Smart Burn-Rate, Quota & mồi chu kỳ.
+  - `internal/browserscan/` — Quét Profile Chromium, mở Verify đúng Profile và đồng bộ vai trò Family trực tiếp qua WebSocket CDP (`cdp_ws.go`, `family_sync.go`).
+  - `internal/autostart/` — Quản lý tự khởi động ngầm cùng Windows (`AGY-Auto-Switcher.vbs` chuẩn `UTF-16LE BOM`).
+  - `internal/uisync/` — Cầu nối cập nhật nhãn tài khoản trực tiếp trên giao diện IDE không cần reload.
   - `internal/idlegate/` — Safe Idle-Gate Switch detector + Win32 named mutex coordinator.
-  - `internal/guiwatch/` — Bộ vá nhị phân PE64 (`patcher.go`, `agy_logo.ico`) & theo dõi `switch_timeline`.
-  - `internal/vault/` — Quản lý đa kho, đồng bộ & xoá chéo `DeleteSyncTracker`.
-  - `internal/oauthflow/` & `internal/pecred/` — Luồng OAuth PKCE & trích xuất thông số từ binary gốc tại runtime.
-  - `internal/server/` — Web Dashboard (`127.0.0.1:18990`) + REST API.
+  - `internal/vault/` — Quản lý đa kho tài khoản, lưu bền vững vai trò Family & xoá chéo `DeleteSyncTracker`.
+  - `internal/oauthflow/` & `internal/pecred/` — Luồng OAuth PKCE & nạp thông số runtime.
+  - `internal/server/` — Giao diện Control Center (`http://127.0.0.1:18990`) + REST API.
 - `assets/` — Bộ logo chính thức (`agy-logo.svg`, `agy-logo.png`, `agy-logo.ico`).
-- `AGY-Auto-Switcher.bat` — Script khởi chạy production (khởi chạy Booster Medium IL trước khi nâng quyền Pro High IL).
-- `cmd/`, `internal/`, `ui/`, `updater/`, `the_life/`, `scripts/`, `docs/`, `specs/` — Cây mã nguồn phân rã tham chiếu & đặc tả SDD.
+- `specs/` — Bộ đặc tả kỹ thuật Spec-Driven Development (`001` → `041`).
 
-## Build & Kiểm thử Booster (Windows)
+## Build & Kiểm thử (Windows)
 
 ```powershell
 cd booster
-go test -v -count=1 ./...
+go test ./...
 go build -o ..\AGY-OAuth-Booster.exe .\cmd\as-oauth-booster
 cd ..
-.\AGY-OAuth-Booster.exe --production --prepare-pro
+.\AGY-OAuth-Booster.exe --enable-autostart
 ```

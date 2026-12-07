@@ -16,8 +16,9 @@ import (
 )
 
 var (
-	reEmailInPage = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10})`)
-	reWizMember   = regexp.MustCompile(`(?i)"([a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10}))"\s*\]\s*,\s*([0-9]+)`)
+	reEmailInPage   = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10})`)
+	reWizMember     = regexp.MustCompile(`(?i)"([a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10}))"\s*\]\s*,\s*([0-9]+)`)
+	reSignedInLabel = regexp.MustCompile(`(?i)(?:Tài khoản Google|Google Account)[^"<>]{0,80}\(([a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10}))\)`)
 )
 
 // FamilyPageResult captures the parsed live Google Family state for a specific signed-in account.
@@ -55,6 +56,11 @@ func isLikelyRealAccountEmail(em string) bool {
 // ParseGoogleFamilyPage classifies a Google Family page DOM/HTML snapshot into "owner", "member", "individual", or unauthenticated.
 func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, rawHTML string) FamilyPageResult {
 	self := strings.ToLower(strings.TrimSpace(selfEmail))
+	if self == "" {
+		if m := reSignedInLabel.FindStringSubmatch(rawHTML); len(m) >= 2 {
+			self = strings.ToLower(strings.TrimSpace(m[1]))
+		}
+	}
 	res := FamilyPageResult{SelfEmail: self}
 
 	uLow := strings.ToLower(strings.TrimSpace(finalURL))
@@ -302,6 +308,7 @@ func launchOffscreenFamilyWindow(spec BrowserSpec, profileDir string, targetURL 
 	}
 	args := []string{
 		fmt.Sprintf("--profile-directory=%s", profileDir),
+		"--no-session-restore",
 		"--window-position=-32000,-32000",
 		"--window-size=640,480",
 	}
@@ -319,10 +326,18 @@ func (sc *Scanner) FamilySyncStatus() FamilySyncSummary {
 	return sc.lastFamSync
 }
 
-// SyncFamilyRoles connects to the running Chromium browser's DevToolsActivePort (reusing a single persistent
-// approved WebSocket connection), inspects live `myaccount.google.com/family/details` across connected accounts'
-// browser profiles in offscreen windows, closes every temporary tab immediately, and updates MultiStore in realtime.
+// SyncFamilyRoles runs a non-intrusive background Family sync over already-open Chromium BrowserContexts
+// WITHOUT launching any new browser windows (safe for Refresh-All). In unit tests with a custom OpenProfileURL
+// mock, it delegates to SyncFamilyRolesWithOptions(ctx, true).
 func (sc *Scanner) SyncFamilyRoles(ctx context.Context) (FamilySyncSummary, error) {
+	return sc.SyncFamilyRolesWithOptions(ctx, sc.customOpener)
+}
+
+// SyncFamilyRolesWithOptions synchronizes Google Family roles via CDP.
+// When allowLaunch is false (production Refresh-All default), it NEVER spawns chrome.exe processes or windows;
+// instead it silently creates background tabs (`Target.createTarget` with `background: true`) ONLY inside
+// already-open BrowserContexts and closes each background tab immediately after reading.
+func (sc *Scanner) SyncFamilyRolesWithOptions(ctx context.Context, allowLaunch bool) (FamilySyncSummary, error) {
 	sc.famSyncMu.Lock()
 	defer sc.famSyncMu.Unlock()
 
@@ -365,7 +380,7 @@ func (sc *Scanner) SyncFamilyRoles(ctx context.Context) (FamilySyncSummary, erro
 		sum := FamilySyncSummary{
 			Available:    false,
 			LastSyncedAt: time.Now().UTC(),
-			Note:         "Trình duyệt chưa bật cổng gỡ lỗi cục bộ (mở chrome://inspect/#remote-debugging tích chọn Discover network targets 1 lần để đồng bộ Family tự động)",
+			Note:         "Trình duyệt chưa bật cổng gỡ lỗi cục bộ",
 		}
 		sc.mu.Lock()
 		sc.lastFamSync = sum
@@ -378,7 +393,7 @@ func (sc *Scanner) SyncFamilyRoles(ctx context.Context) (FamilySyncSummary, erro
 		sum := FamilySyncSummary{
 			Available:    false,
 			LastSyncedAt: time.Now().UTC(),
-			Note:         "Chờ cấp phép kết nối trình duyệt (bấm 'Cho phép' trên hộp thoại Chrome để đồng bộ Family tự động)",
+			Note:         "Chờ cấp phép kết nối trình duyệt",
 		}
 		sc.mu.Lock()
 		sc.lastFamSync = sum
@@ -390,61 +405,99 @@ func (sc *Scanner) SyncFamilyRoles(ctx context.Context) (FamilySyncSummary, erro
 	if err != nil {
 		return FamilySyncSummary{}, err
 	}
+	credMap := make(map[string]bool, len(creds))
+	for _, c := range creds {
+		credMap[strings.ToLower(strings.TrimSpace(c.Email))] = true
+	}
 
-	// Prioritize accounts already marked "owner" first so 1 read resolves all 5 family members without opening their profiles!
-	sort.SliceStable(creds, func(i, j int) bool {
-		ri, rj := creds[i].FamilyRole == "owner", creds[j].FamilyRole == "owner"
-		if ri != rj {
-			return ri
-		}
-		return creds[i].Email < creds[j].Email
-	})
-
-	resolved := make(map[string]bool)
 	var pageResults []FamilyPageResult
 	checked := 0
+	resolved := make(map[string]bool)
 
-	for idx, cred := range creds {
-		if ctx.Err() != nil {
-			break
+	if !allowLaunch {
+		// 100% SILENT MODE: Only inspect already-open BrowserContexts via background CDP tabs (ZERO new windows!)
+		var cur struct {
+			TargetInfos []struct {
+				TargetID         string `json:"targetId"`
+				Type             string `json:"type"`
+				BrowserContextID string `json:"browserContextId"`
+			} `json:"targetInfos"`
 		}
-		em := strings.ToLower(strings.TrimSpace(cred.Email))
-		if em == "" || resolved[em] || strings.EqualFold(cred.Tier, "FREE") {
-			continue
-		}
-
-		sc.mu.RLock()
-		spec, hasSpec := sc.specByEm[em]
-		profDir := sc.profByEm[em]
-		sc.mu.RUnlock()
-		if !hasSpec || profDir == "" {
-			if found, ok := sc.findFastProfileForEmail(em); ok {
-				spec = found.spec
-				profDir = found.profileDir
-				hasSpec = true
-				sc.mu.Lock()
-				sc.specByEm[em] = spec
-				sc.profByEm[em] = profDir
-				sc.mu.Unlock()
+		_ = client.call(ctx, "Target.getTargets", "", nil, &cur)
+		seenCtx := make(map[string]bool)
+		var ctxIDs []string
+		for _, ti := range cur.TargetInfos {
+			if ti.Type == "page" && ti.BrowserContextID != "" && !seenCtx[ti.BrowserContextID] {
+				seenCtx[ti.BrowserContextID] = true
+				ctxIDs = append(ctxIDs, ti.BrowserContextID)
 			}
 		}
-		if !hasSpec || profDir == "" || !strings.EqualFold(spec.UserDataDir, activeSpec.UserDataDir) {
-			continue
-		}
 
-		res, ok := sc.inspectProfileFamilyViaCDP(ctx, client, spec, profDir, em, idx)
-		if !ok {
-			continue
-		}
-		checked++
-		pageResults = append(pageResults, res)
-		if !res.Unauthenticated && res.Role != "" {
-			resolved[em] = true
-			if res.OwnerEmail != "" {
-				resolved[res.OwnerEmail] = true
+		for idx, bcID := range ctxIDs {
+			if ctx.Err() != nil {
+				break
 			}
-			for _, mem := range res.MemberEmails {
-				resolved[strings.ToLower(strings.TrimSpace(mem))] = true
+			res, ok := sc.inspectBrowserContextFamilySilently(ctx, client, bcID, idx)
+			if !ok || res.Unauthenticated || res.SelfEmail == "" {
+				continue
+			}
+			checked++
+			if credMap[res.SelfEmail] || credMap[res.OwnerEmail] || len(res.MemberEmails) > 0 {
+				pageResults = append(pageResults, res)
+			}
+		}
+	} else {
+		// Explicit deep profile launch mode (or unit test mock)
+		sort.SliceStable(creds, func(i, j int) bool {
+			ri, rj := creds[i].FamilyRole == "owner", creds[j].FamilyRole == "owner"
+			if ri != rj {
+				return ri
+			}
+			return creds[i].Email < creds[j].Email
+		})
+
+		for idx, cred := range creds {
+			if ctx.Err() != nil {
+				break
+			}
+			em := strings.ToLower(strings.TrimSpace(cred.Email))
+			if em == "" || resolved[em] || strings.EqualFold(cred.Tier, "FREE") {
+				continue
+			}
+
+			sc.mu.RLock()
+			spec, hasSpec := sc.specByEm[em]
+			profDir := sc.profByEm[em]
+			sc.mu.RUnlock()
+			if !hasSpec || profDir == "" {
+				if found, ok := sc.findFastProfileForEmail(em); ok {
+					spec = found.spec
+					profDir = found.profileDir
+					hasSpec = true
+					sc.mu.Lock()
+					sc.specByEm[em] = spec
+					sc.profByEm[em] = profDir
+					sc.mu.Unlock()
+				}
+			}
+			if !hasSpec || profDir == "" || !strings.EqualFold(spec.UserDataDir, activeSpec.UserDataDir) {
+				continue
+			}
+
+			res, ok := sc.inspectProfileFamilyViaCDP(ctx, client, spec, profDir, em, idx)
+			if !ok {
+				continue
+			}
+			checked++
+			pageResults = append(pageResults, res)
+			if !res.Unauthenticated && res.Role != "" {
+				resolved[em] = true
+				if res.OwnerEmail != "" {
+					resolved[res.OwnerEmail] = true
+				}
+				for _, mem := range res.MemberEmails {
+					resolved[strings.ToLower(strings.TrimSpace(mem))] = true
+				}
 			}
 		}
 	}
@@ -455,12 +508,34 @@ func (sc *Scanner) SyncFamilyRoles(ctx context.Context) (FamilySyncSummary, erro
 		ProfilesChecked: checked,
 		AccountsUpdated: updated,
 		LastSyncedAt:    time.Now().UTC(),
-		Note:            fmt.Sprintf("Đã đồng bộ trực tiếp %d Profile trình duyệt (cập nhật %d vai trò Family)", checked, updated),
+		Note:            fmt.Sprintf("Đã kiểm tra ngầm %d phiên trình duyệt đang mở (cập nhật %d vai trò Family)", checked, updated),
 	}
 	sc.mu.Lock()
 	sc.lastFamSync = sum
 	sc.mu.Unlock()
 	return sum, nil
+}
+
+func (sc *Scanner) inspectBrowserContextFamilySilently(ctx context.Context, client *cdpClient, browserContextID string, seq int) (FamilyPageResult, bool) {
+	targetURL := fmt.Sprintf("https://myaccount.google.com/family/details?hl=vi&agy_bg=%d_%d", time.Now().UnixNano(), seq)
+	var created struct {
+		TargetID string `json:"targetId"`
+	}
+	err := client.call(ctx, "Target.createTarget", "", map[string]any{
+		"url":              targetURL,
+		"browserContextId": browserContextID,
+		"background":       true,
+	}, &created)
+	if err != nil || created.TargetID == "" {
+		return FamilyPageResult{}, false
+	}
+	defer func() {
+		cCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = client.call(cCtx, "Target.closeTarget", "", map[string]any{"targetId": created.TargetID}, nil)
+	}()
+
+	return sc.readFamilyResultFromTarget(ctx, client, created.TargetID, "")
 }
 
 func (sc *Scanner) ensureCDPClient(ctx context.Context, hostPort string, wsPath string) (*cdpClient, error) {
@@ -545,12 +620,31 @@ func (sc *Scanner) inspectProfileFamilyViaCDP(
 		return FamilyPageResult{}, false
 	}
 
+	// Close EVERY newly spawned target (including any session-restored windows of that profile!) on exit
 	defer func() {
-		cCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		cCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		_ = client.call(cCtx, "Target.closeTarget", "", map[string]any{"targetId": targetID}, nil)
+		var after struct {
+			TargetInfos []struct {
+				TargetID string `json:"targetId"`
+				Type     string `json:"type"`
+			} `json:"targetInfos"`
+		}
+		if client.call(cCtx, "Target.getTargets", "", nil, &after) == nil {
+			for _, ti := range after.TargetInfos {
+				if ti.Type == "page" && !knownIDs[ti.TargetID] {
+					_ = client.call(cCtx, "Target.closeTarget", "", map[string]any{"targetId": ti.TargetID}, nil)
+				}
+			}
+		} else if targetID != "" {
+			_ = client.call(cCtx, "Target.closeTarget", "", map[string]any{"targetId": targetID}, nil)
+		}
 	}()
 
+	return sc.readFamilyResultFromTarget(ctx, client, targetID, email)
+}
+
+func (sc *Scanner) readFamilyResultFromTarget(ctx context.Context, client *cdpClient, targetID string, email string) (FamilyPageResult, bool) {
 	var attachOut struct {
 		SessionID string `json:"sessionId"`
 	}

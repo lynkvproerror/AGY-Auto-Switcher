@@ -23,9 +23,9 @@
     - Cập nhật `owner`, `member` (kèm `family_owner`), `individual`.
     - Lan truyền tự động sang toàn bộ tài khoản thành viên có trong `store` ngay từ kết quả của 1 nick trong nhóm.
     - Tự động thu hồi/xóa nhãn `member` cũ cho bất kỳ tài khoản nào trước đó ghi `family_owner == X` nhưng không còn xuất hiện trong danh sách thành viên hiện tại của `X`!
-  - `(sc *Scanner) SyncFamilyRoles(ctx context.Context) (FamilySyncSummary, error)`:
-    - Đọc `DevToolsActivePort` trong `UserDataDir` của trình duyệt (hoặc nhận `CDPEndpointOverride` khi chạy unit test).
-    - Với mỗi tài khoản trả phí trong `Store` chưa được giải quyết bởi nhóm trước đó, mở cửa sổ `--app` ẩn ngoài màn hình (`--window-position=-32000,-32000`), đọc DOM trang `https://myaccount.google.com/family/details?hl=vi&agy_fs=<nonce>`, đóng ngay `Target.closeTarget` trong `< 1.5s`, và cập nhật realtime vào `Store`.
+  - `(sc *Scanner) SyncFamilyRolesWithOptions(ctx context.Context, allowLaunch bool) (FamilySyncSummary, error)`:
+    - Khi gọi từ **🔄 Cập nhật toàn bộ** (`allowLaunch = false`): Tuyệt đối KHÔNG gọi `exec.Command(chrome.exe)` (tránh việc Chrome tự khôi phục các cửa sổ cũ `restore_on_startup` của 20+ Profile làm bung đầy màn hình!). Thay vào đó, chỉ dùng CDP `Target.getTargets` lấy các `browserContextId` đang mở sẵn trên RAM, gọi `Target.createTarget({url, browserContextId, background: true})` hoàn toàn ẩn trong nền rồi gọi `Target.closeTarget` ngay khi đọc xong.
+    - Khi gọi chế độ quét sâu (`allowLaunch = true` hoặc test mock): Chụp danh sách toàn bộ `targetId` trước khi mở và đóng sạch **mọi** `targetId` mới phát sinh (kể cả các tab khôi phục phiên của Profile đó) ngay trong khối `defer`.
 - `booster/internal/server/server.go` & `booster/internal/server/ui/index.html`:
   - Khi gọi `POST /api/switcher/refresh-quota` với `email == ""` (**🔄 Cập nhật toàn bộ**), kích hoạt đồng thời `s.browserScanner.SyncFamilyRoles` và trả trạng thái `family_sync` trong `GET /api/status` + thêm endpoint `POST /api/accounts/sync-family`.
   - Hiển thị trạng thái đồng bộ Family ngay trên nút / thông báo của Control Center.

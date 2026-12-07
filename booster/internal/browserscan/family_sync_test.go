@@ -169,6 +169,20 @@ func startMockCDPServer(t *testing.T, pagesByProfile map[string]struct {
 				copy(cp, targets)
 				mu.Unlock()
 				result = map[string]any{"targetInfos": cp}
+			case "Target.createTarget":
+				bcID, _ := req.Params["browserContextId"].(string)
+				uStr, _ := req.Params["url"].(string)
+				tid := "bg-" + bcID
+				mu.Lock()
+				targets = append(targets, map[string]any{
+					"targetId":         tid,
+					"type":             "page",
+					"url":              uStr,
+					"browserContextId": bcID,
+					"profileDir":       bcID,
+				})
+				mu.Unlock()
+				result = map[string]any{"targetId": tid}
 			case "Target.attachToTarget":
 				tid, _ := req.Params["targetId"].(string)
 				result = map[string]any{"sessionId": "sess-" + tid}
@@ -395,5 +409,24 @@ func TestScanner_SyncFamilyRoles_LiveCDPReuseAndTargetCleanup(t *testing.T) {
 	cSolo, _ := vStore.GetAccountCredential("solo.live@gmail.com")
 	if cOwner.FamilyRole != "owner" || cMem.FamilyRole != "member" || cMem.FamilyOwner != "owner.live@gmail.com" || cSolo.FamilyRole != "individual" {
 		t.Fatalf("unexpected credentials after live CDP sync: owner=%+v mem=%+v solo=%+v", cOwner, cMem, cSolo)
+	}
+
+	// Verify SyncFamilyRolesWithOptions(ctx, false) NEVER calls OpenProfileURL (zero browser window launches!)
+	openedWindows := 0
+	scSilent := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: true},
+		},
+		OpenProfileURL: func(_ browserscan.BrowserSpec, _ string, _ string) error {
+			openedWindows++
+			return nil
+		},
+	})
+	if _, err := scSilent.SyncFamilyRolesWithOptions(context.Background(), false); err != nil {
+		t.Fatalf("SyncFamilyRolesWithOptions(false) failed: %v", err)
+	}
+	if openedWindows != 0 {
+		t.Fatalf("expected 0 browser window launches when allowLaunch=false, got %d", openedWindows)
 	}
 }

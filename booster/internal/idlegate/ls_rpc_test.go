@@ -676,3 +676,92 @@ func TestDetectRecentTrajectoryErrorDetail_UsesStepOffsetAndClassifies404Entity(
 		t.Fatalf("expected tier-matched alternate MODEL_PLACEHOLDER_M525 excluding failing M427, got %q", alt)
 	}
 }
+
+func TestQueryUserStatusSummaryRPC_ExtractsUserTierIgnoresDisabledModelsAndHonorsCallerDeadlineAbove1500ms(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetAuthStatus":
+			time.Sleep(1650 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case "/exa.language_server_pb.LanguageServerService/GetUserStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"userStatus": map[string]any{
+					"email":       "ultra.live@example.com",
+					"paidTier":    nil,
+					"currentTier": map[string]any{"id": "free-tier", "name": "Antigravity"},
+					"userTier": map[string]any{
+						"id":   "g1-ultra-tier",
+						"name": "Google AI Ultra",
+					},
+					"cascadeModelConfigData": map[string]any{
+						"defaultOverrideModelConfig": map[string]any{
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+						},
+						"clientModelConfigs": []any{
+							map[string]any{
+								"label":        "Gemini 4 Carbon (High)",
+								"modelId":      "gemini-4-carbon-high",
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+								"quotaInfo":    map[string]any{"remainingFraction": 0.78},
+							},
+							map[string]any{
+								"label":        "Gemini 4 Neon Disabled",
+								"modelId":      "gemini-4-neon-disabled",
+								"disabled":     true,
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M532"},
+								"quotaInfo":    map[string]any{"isExhausted": true, "resetTime": "2026-12-10T00:00:00Z"},
+							},
+							map[string]any{
+								"label":        "Claude Opus Disabled",
+								"modelId":      "claude-opus-5-5-disabled",
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M400"},
+								"quotaInfo":    map[string]any{"isExhausted": true},
+							},
+							map[string]any{
+								"label":        "Claude Sonnet 5.5",
+								"modelId":      "claude-sonnet-5-5-high",
+								"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M403"},
+								"quotaInfo":    map[string]any{"remainingFraction": 0.92},
+							},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Hot-swap auth RPCs with a 3.5s caller context MUST NOT be truncated at 1.5s by sharedRPCHTTPClient
+	hotCtx, cancelHot := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancelHot()
+	if err := GetAuthStatusRPC(hotCtx, srv.URL, "csrf"); err != nil {
+		t.Fatalf("expected GetAuthStatusRPC with 3.5s context to succeed past 1.5s, got %v", err)
+	}
+
+	// Short caller context (200ms) MUST still abort promptly
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelShort()
+	if err := GetAuthStatusRPC(shortCtx, srv.URL, "csrf"); err == nil {
+		t.Fatal("expected GetAuthStatusRPC with 200ms context to time out")
+	}
+
+	// 2. GetUserStatus extracts userStatus.userTier ("g1-ultra-tier") and ignores *-disabled models (0% exhausted)
+	sum, err := QueryUserStatusSummaryRPC(context.Background(), srv.URL, "csrf")
+	if err != nil {
+		t.Fatalf("QueryUserStatusSummaryRPC failed: %v", err)
+	}
+	if sum.UserTierID != "g1-ultra-tier" || sum.UserTierName != "Google AI Ultra" {
+		t.Fatalf("expected UserTierID=g1-ultra-tier UserTierName='Google AI Ultra', got id=%q name=%q", sum.UserTierID, sum.UserTierName)
+	}
+	if sum.GeminiMinFraction < 0.779 || sum.GeminiMinFraction > 0.781 {
+		t.Fatalf("expected disabled Gemini model ignored (GeminiMinFraction=0.78), got %v", sum.GeminiMinFraction)
+	}
+	if sum.ClaudeMinFraction < 0.919 || sum.ClaudeMinFraction > 0.921 {
+		t.Fatalf("expected disabled Claude model ignored (ClaudeMinFraction=0.92), got %v", sum.ClaudeMinFraction)
+	}
+	if sum.MinModelFraction < 0.779 || sum.MinModelFraction > 0.781 || sum.LowCreditsWarning {
+		t.Fatalf("expected MinModelFraction=0.78 without LowCreditsWarning, got %+v", sum)
+	}
+}

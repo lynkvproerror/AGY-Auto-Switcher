@@ -87,7 +87,9 @@ func defaultGracefulRestartAntigravity(asarPath string) func(ctx context.Context
 	return func(ctx context.Context) error {
 		exePath := filepath.Join(filepath.Dir(filepath.Dir(asarPath)), "Antigravity.exe")
 		staged := asarPath + ".agy-staged"
-		_ = exec.CommandContext(ctx, "taskkill", "/IM", "Antigravity.exe").Run()
+		killCmd := exec.CommandContext(ctx, "taskkill", "/IM", "Antigravity.exe")
+		hideConsoleWindow(killCmd)
+		_ = killCmd.Run()
 		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
 			alive, _ := idlegate.HasProcessRunning("Antigravity.exe")

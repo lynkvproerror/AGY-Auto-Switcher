@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/switcher"
+	"as-oauth-booster/internal/systray"
 	"as-oauth-booster/internal/uisync"
 	"as-oauth-booster/internal/vault"
 )
@@ -41,6 +43,7 @@ type Server struct {
 	uiSyncHub      *uisync.Hub
 	uiBridgeMgr    *uisync.BridgeManager
 	autostartMgr   *autostart.Manager
+	systrayCtrl    systray.Controller
 	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
 	openBrowser    BrowserOpener
 }
@@ -101,6 +104,11 @@ func (s *Server) SetAutostartManager(mgr *autostart.Manager) {
 	s.autostartMgr = mgr
 }
 
+// SetSystrayController attaches the Windows System Tray & App Window Toggle controller.
+func (s *Server) SetSystrayController(ctrl systray.Controller) {
+	s.systrayCtrl = ctrl
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -112,6 +120,16 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 // Handler returns the HTTP handler routing UI and API endpoints.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
+		if len(systray.EmbeddedIconICO) == 0 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "image/x-icon")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(systray.EmbeddedIconICO)
+	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -205,6 +223,11 @@ func (s *Server) Handler() http.Handler {
 			aSt := s.autostartMgr.Status()
 			autostartInfo = &aSt
 		}
+		var systrayInfo *systray.Status
+		if s.systrayCtrl != nil {
+			tSt := s.systrayCtrl.Status()
+			systrayInfo = &tSt
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -221,8 +244,40 @@ func (s *Server) Handler() http.Handler {
 			"family_sync":     familySyncStatus,
 			"ui_sync":         uiSyncInfo,
 			"autostart":       autostartInfo,
+			"systray":         systrayInfo,
 		})
 	})
+
+	handleWindowAction := func(action func(systray.Controller) (bool, error)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+				return
+			}
+			if s.systrayCtrl == nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "System Tray Controller chưa khởi tạo"})
+				return
+			}
+			acted, err := action(s.systrayCtrl)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			st := s.systrayCtrl.Status()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"supported":       st.Supported,
+				"running":         st.Running,
+				"icon_registered": st.IconRegistered,
+				"icon_promoted":   st.IconPromoted,
+				"window_exists":   st.WindowExists,
+				"window_visible":  st.WindowVisible,
+				"acted":           acted,
+			})
+		}
+	}
+	mux.HandleFunc("/api/window/show", handleWindowAction(func(c systray.Controller) (bool, error) { return c.ShowWindow() }))
+	mux.HandleFunc("/api/window/hide", handleWindowAction(func(c systray.Controller) (bool, error) { return c.HideWindow() }))
+	mux.HandleFunc("/api/window/toggle", handleWindowAction(func(c systray.Controller) (bool, error) { return c.ToggleWindow() }))
 
 	mux.HandleFunc("/api/autostart", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -323,7 +378,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		if updated.AutoSwitchEnabled && updated.PreferUltra && s.switcherEngine != nil {
 			go func() {
-				uCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				uCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 				defer cancel()
 				_, _, _ = s.switcherEngine.PromoteToUltraIfPreferred(uCtx)
 			}()
@@ -344,7 +399,7 @@ func (s *Server) Handler() http.Handler {
 			Email string `json:"email"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 65*time.Second)
 		defer cancel()
 		res, err := s.switcherEngine.SwitchManual(ctx, strings.TrimSpace(req.Email))
 		if err != nil {
@@ -377,7 +432,7 @@ func (s *Server) Handler() http.Handler {
 				evacuating = true
 				targetOff := req.Email
 				go func() {
-					evCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+					evCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 					defer cancel()
 					_, _, _ = s.switcherEngine.EvacuateIfActiveDisabled(evCtx, targetOff)
 				}()
@@ -412,20 +467,21 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		var req struct {
-			Email string `json:"email"`
+			Email      string `json:"email"`
+			SyncFamily bool   `json:"sync_family"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		email := strings.TrimSpace(req.Email)
 		if email == "" {
-			// Run full staggered quota refresh + realtime Chrome CDP Family role sync asynchronously so UI stays snappy
-			famTriggered := s.browserScanner != nil
+			// Run full staggered quota refresh purely via OAuth APIs (NEVER attach to Chrome CDP unless explicitly requested via sync_family:true)
+			famTriggered := req.SyncFamily && s.browserScanner != nil
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 				defer cancel()
 				_, _ = s.switcherEngine.RefreshQuotas(ctx, "")
 				s.switcherEngine.TriggerAutoPrimeAsync()
 			}()
-			if s.browserScanner != nil {
+			if famTriggered {
 				go func() {
 					fCtx, cancelF := context.WithTimeout(context.Background(), 3*time.Minute)
 					defer cancelF()
@@ -443,11 +499,28 @@ func (s *Server) Handler() http.Handler {
 		defer cancel()
 		updated, err := s.switcherEngine.RefreshQuotas(ctx, email)
 		if err != nil {
+			if errors.Is(err, switcher.ErrQuotaForbidden) {
+				if qSnap, hasQ := s.switcherEngine.GetAccountQuota(email); hasQ && qSnap.IsForbidden {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"updated":        1,
+						"email":          strings.ToLower(strings.TrimSpace(email)),
+						"tier":           qSnap.Tier,
+						"quota_status":   qSnap.Status,
+						"is_forbidden":   true,
+						"validation_url": qSnap.ValidationURL,
+					})
+					return
+				}
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		var tierNow string
+		if qSnap, hasQ := s.switcherEngine.GetAccountQuota(email); hasQ {
+			tierNow = qSnap.Tier
+		}
 		s.switcherEngine.TriggerAutoPrimeAsync()
-		writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "email": email})
+		writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "email": email, "tier": tierNow})
 	})
 
 	mux.HandleFunc("/api/switcher/prime-timers", func(w http.ResponseWriter, r *http.Request) {
@@ -619,10 +692,32 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if req.OpenBrowser && s.openBrowser != nil {
-			_ = s.openBrowser(sess.AuthURL)
+		var browserName, profileDir string
+		matchedProfile := false
+		if req.OpenBrowser {
+			hintEmail := strings.TrimSpace(req.LoginHint)
+			if hintEmail != "" && s.browserScanner != nil {
+				bName, pDir, matched, openErr := s.browserScanner.OpenURLForEmail(r.Context(), hintEmail, sess.AuthURL)
+				if matched && openErr == nil {
+					browserName = bName
+					profileDir = pDir
+					matchedProfile = true
+				}
+			}
+			if !matchedProfile && s.openBrowser != nil {
+				_ = s.openBrowser(sess.AuthURL)
+			}
 		}
-		writeJSON(w, http.StatusOK, sess)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"auth_url":        sess.AuthURL,
+			"redirect_uri":    sess.RedirectURI,
+			"state":           sess.State,
+			"login_hint":      sess.LoginHint,
+			"proxy_url":       sess.ProxyURL,
+			"browser_name":    browserName,
+			"profile_dir":     profileDir,
+			"matched_profile": matchedProfile,
+		})
 	})
 
 	mux.HandleFunc("/api/oauth/manual-callback", func(w http.ResponseWriter, r *http.Request) {
@@ -642,6 +737,9 @@ func (s *Server) Handler() http.Handler {
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
+		}
+		if s.healthMonitor != nil {
+			s.healthMonitor.RecordOutcome(acc.Email, acc.Expiry, true, nil)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"account": map[string]any{
@@ -722,6 +820,12 @@ func (s *Server) Handler() http.Handler {
 		}
 		if s.deleteTracker != nil {
 			s.deleteTracker.MarkDeleted(res.Email)
+		}
+		if s.switcherEngine != nil {
+			s.switcherEngine.RemoveAccountQuota(res.Email)
+		}
+		if s.healthMonitor != nil {
+			s.healthMonitor.Remove(res.Email)
 		}
 		writeJSON(w, http.StatusOK, res)
 	})

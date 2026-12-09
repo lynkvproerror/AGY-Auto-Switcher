@@ -27,7 +27,7 @@ func IsActiveRunningCascadeStatus(status string) bool {
 }
 
 var sharedRPCHTTPClient = &http.Client{
-	Timeout: 1500 * time.Millisecond,
+	Timeout: 10 * time.Second,
 }
 
 var sharedLongRPCHTTPClient = &http.Client{
@@ -259,23 +259,25 @@ func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken 
 	return roots, err
 }
 
-// UserQuotaCreditsSummary captures live Google One AI credits, active IDE model, and pool-separated remaining quotas from GetUserStatus.
+// UserQuotaCreditsSummary captures live Google One AI credits, subscription tier, active IDE model, and pool-separated remaining quotas from GetUserStatus.
 type UserQuotaCreditsSummary struct {
-	Email                  string  `json:"email"`
-	AvailablePromptCredits int     `json:"available_prompt_credits"`
-	AvailableFlowCredits   int     `json:"available_flow_credits"`
-	AICreditsAmount        int     `json:"ai_credits_amount"`
-	AICreditsMinUse        int     `json:"ai_credits_min_use"`
-	HasAICreditsInfo       bool    `json:"has_ai_credits_info"`
-	ActiveModelID          string  `json:"active_model_id,omitempty"`
-	ActiveModelLabel       string  `json:"active_model_label,omitempty"`
-	ActiveModelPool        string  `json:"active_model_pool,omitempty"`
-	ActiveModelFraction    float64 `json:"active_model_fraction"`
-	HasActiveModelQuota    bool    `json:"has_active_model_quota"`
-	GeminiMinFraction      float64 `json:"gemini_min_fraction"`
-	HasGeminiQuota         bool    `json:"has_gemini_quota"`
-	ClaudeMinFraction      float64 `json:"claude_min_fraction"`
-	HasClaudeQuota         bool    `json:"has_claude_quota"`
+	Email                  string   `json:"email"`
+	UserTierID             string   `json:"user_tier_id,omitempty"`
+	UserTierName           string   `json:"user_tier_name,omitempty"`
+	AvailablePromptCredits int      `json:"available_prompt_credits"`
+	AvailableFlowCredits   int      `json:"available_flow_credits"`
+	AICreditsAmount        int      `json:"ai_credits_amount"`
+	AICreditsMinUse        int      `json:"ai_credits_min_use"`
+	HasAICreditsInfo       bool     `json:"has_ai_credits_info"`
+	ActiveModelID          string   `json:"active_model_id,omitempty"`
+	ActiveModelLabel       string   `json:"active_model_label,omitempty"`
+	ActiveModelPool        string   `json:"active_model_pool,omitempty"`
+	ActiveModelFraction    float64  `json:"active_model_fraction"`
+	HasActiveModelQuota    bool     `json:"has_active_model_quota"`
+	GeminiMinFraction      float64  `json:"gemini_min_fraction"`
+	HasGeminiQuota         bool     `json:"has_gemini_quota"`
+	ClaudeMinFraction      float64  `json:"claude_min_fraction"`
+	HasClaudeQuota         bool     `json:"has_claude_quota"`
 	MinModelFraction       float64  `json:"min_model_fraction"`
 	HasModelQuota          bool     `json:"has_model_quota"`
 	LowCreditsWarning      bool     `json:"low_credits_warning"`
@@ -375,6 +377,32 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 		ActiveModelID:          strings.TrimSpace(parsed.UserStatus.CascadeModelConfigData.DefaultOverrideModelConfig.ModelOrAlias.Model),
 	}
 
+	isFreeOrStarter := func(id, name string) bool {
+		comb := strings.ToUpper(strings.TrimSpace(id + " " + name))
+		if comb == "" {
+			return true
+		}
+		return strings.Contains(comb, "FREE") || strings.Contains(comb, "STARTER") || strings.Contains(comb, "PLUS")
+	}
+	for _, tier := range []*rawTierInfo{parsed.UserStatus.PaidTier, parsed.UserStatus.UserTier, parsed.UserStatus.CurrentTier} {
+		if tier == nil {
+			continue
+		}
+		tid, tname := strings.TrimSpace(tier.ID), strings.TrimSpace(tier.Name)
+		if tid == "" && tname == "" {
+			continue
+		}
+		if sum.UserTierID == "" && sum.UserTierName == "" {
+			sum.UserTierID = tid
+			sum.UserTierName = tname
+		}
+		if !isFreeOrStarter(tid, tname) {
+			sum.UserTierID = tid
+			sum.UserTierName = tname
+			break
+		}
+	}
+
 	for _, tier := range []*rawTierInfo{parsed.UserStatus.UserTier, parsed.UserStatus.PaidTier, parsed.UserStatus.CurrentTier} {
 		if tier == nil || len(tier.AvailableCredits) == 0 {
 			continue
@@ -409,11 +437,20 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
 		cfgID := strings.TrimSpace(cfg.ModelOrAlias.Model)
 		slug := strings.ToLower(strings.TrimSpace(cfg.ModelID))
-		if cfgID != "" && !cfg.Disabled && !strings.HasSuffix(slug, "-disabled") && !seenSupported[cfgID] {
+		isDisabledCfg := cfg.Disabled || strings.HasSuffix(slug, "-disabled")
+		if cfgID != "" && !isDisabledCfg && !seenSupported[cfgID] {
 			seenSupported[cfgID] = true
 			sum.SupportedModels = append(sum.SupportedModels, cfgID)
 		}
 		pool := ClassifyModelPool(cfg.Label, cfgID)
+
+		if isDisabledCfg {
+			if sum.ActiveModelID != "" && cfgID == sum.ActiveModelID && sum.ActiveModelLabel == "" {
+				sum.ActiveModelLabel = strings.TrimSpace(cfg.Label)
+				sum.ActiveModelPool = pool
+			}
+			continue
+		}
 
 		var frac float64
 		hasFrac := false

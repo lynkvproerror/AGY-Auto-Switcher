@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,9 +31,11 @@ var (
 	procOpenProcess          = kernel32.NewProc("OpenProcess")
 	procGetExitCodeProcess   = kernel32.NewProc("GetExitCodeProcess")
 	procCloseHandle          = kernel32.NewProc("CloseHandle")
+	procLstrlenA             = kernel32.NewProc("lstrlenA")
 
 	ntdll                         = system32DLL("ntdll.dll")
 	procNtQueryInformationProcess = ntdll.NewProc("NtQueryInformationProcess")
+	procRtlMoveMemory             = ntdll.NewProc("RtlMoveMemory")
 
 	winsqlite3            = system32DLL("winsqlite3.dll")
 	procSQLiteOpenV2      = winsqlite3.NewProc("sqlite3_open_v2")
@@ -227,7 +230,7 @@ func enrichLanguageServerDescendantCmdLines(procs []ProcessInfo, livePIDs map[ui
 type unicodeStringWin32 struct {
 	Length        uint16
 	MaximumLength uint16
-	Buffer        uintptr
+	Buffer        *uint16
 }
 
 // queryProcessCommandLineWin32 reads a live process command line directly via Win32
@@ -272,15 +275,17 @@ func queryProcessCommandLineWin32(pid uint32) string {
 			return ""
 		}
 		us := (*unicodeStringWin32)(unsafe.Pointer(&buf[0]))
-		if us.Length == 0 || us.Buffer == 0 {
+		if us.Length == 0 || us.Buffer == nil {
 			return ""
 		}
 		charCount := int(us.Length / 2)
 		if charCount <= 0 || charCount > 32768 {
 			return ""
 		}
-		utf16Slice := unsafe.Slice((*uint16)(unsafe.Pointer(us.Buffer)), charCount)
-		return strings.TrimSpace(syscall.UTF16ToString(utf16Slice))
+		utf16Slice := unsafe.Slice(us.Buffer, charCount)
+		out := strings.TrimSpace(syscall.UTF16ToString(utf16Slice))
+		runtime.KeepAlive(buf)
+		return out
 	}
 	return ""
 }
@@ -484,14 +489,15 @@ func cStringToString(ptr uintptr) string {
 	if ptr == 0 {
 		return ""
 	}
-	var buf []byte
-	for i := uintptr(0); i < 128; i++ {
-		b := *(*byte)(unsafe.Pointer(ptr + i))
-		if b == 0 {
-			break
-		}
-		buf = append(buf, b)
+	n, _, _ := procLstrlenA.Call(ptr)
+	if n == 0 {
+		return ""
 	}
+	if n > 128 {
+		n = 128
+	}
+	buf := make([]byte, n)
+	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), ptr, n)
 	return string(buf)
 }
 

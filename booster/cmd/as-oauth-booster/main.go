@@ -1,3 +1,5 @@
+//go:generate go run gen_rsrc.go
+
 package main
 
 import (
@@ -23,6 +25,7 @@ import (
 	"as-oauth-booster/internal/pecred"
 	"as-oauth-booster/internal/server"
 	"as-oauth-booster/internal/switcher"
+	"as-oauth-booster/internal/systray"
 	"as-oauth-booster/internal/uisync"
 	"as-oauth-booster/internal/vault"
 )
@@ -57,6 +60,17 @@ func openDesktopAppWindow(targetURL string) error {
 	return openBrowserURL(targetURL)
 }
 
+func requestExistingDaemonShowWindow(uiURL string) bool {
+	systray.AllowForegroundActivation()
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Post(strings.TrimRight(uiURL, "/")+"/api/window/show", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 func resolveDefaultRepoRoot() string {
 	exe, err := os.Executable()
 	if err == nil {
@@ -79,6 +93,7 @@ func main() {
 		repoRoot      = flag.String("repo", resolveDefaultRepoRoot(), "Thư mục gốc AGY-Auto-Switcher")
 		port          = flag.Int("port", 18990, "Cổng Control Center cục bộ (127.0.0.1)")
 		noBrowser     = flag.Bool("no-browser", false, "Chạy nền không mở cửa sổ Control Center khi khởi động")
+		noTray        = flag.Bool("no-tray", false, "Tắt biểu tượng khay hệ thống Windows (Taskbar System Tray)")
 		appWindow     = flag.Bool("app-window", true, "Mở cửa sổ Desktop gọn (--app) thay vì tab trình duyệt")
 		preparePro    = flag.Bool("prepare-pro", false, "Cờ tương thích cũ (đồng bộ kho rồi thoát — không cần binary patch)")
 		production    = flag.Bool("production", false, "Chế độ chạy thật 100% (chỉ dùng kho thật, bỏ qua sandbox_runtime)")
@@ -144,13 +159,38 @@ func main() {
 		return
 	}
 
+	if *importFile == "" && *port != 0 {
+		singletonLock, alreadyRunning, lockErr := idlegate.AcquireSingletonMutex(idlegate.DefaultBoosterSingletonMutexName())
+		if lockErr != nil {
+			fmt.Fprintf(os.Stderr, "[CẢNH BÁO] Không thể kiểm tra singleton: %v\n", lockErr)
+		} else if alreadyRunning {
+			uiURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
+			fmt.Printf("[INFO] AGY Auto Switcher Pure-Go đã đang chạy tại %s -> mở cửa sổ điều khiển.\n", uiURL)
+			if !*noBrowser {
+				if *appWindow {
+					if !requestExistingDaemonShowWindow(uiURL) {
+						_ = systray.ShowExistingOrLaunch(uiURL, openDesktopAppWindow)
+					}
+				} else {
+					_ = openBrowserURL(uiURL)
+				}
+			}
+			return
+		} else if singletonLock != nil {
+			defer singletonLock.Close()
+		}
+	}
+
 	creds, err := pecred.DiscoverCredentials(*repoRoot)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[LỖI] Không thể nạp cấu hình OAuth từ cài đặt Antigravity: %v\n", err)
 		os.Exit(1)
 	}
 
-	var swEngine *switcher.Engine
+	var (
+		swEngine  *switcher.Engine
+		healthMon *vault.HealthMonitor
+	)
 	flowMgr := oauthflow.NewManager(oauthflow.Config{
 		ClientID:     creds.ClientID,
 		ClientSecret: creds.ClientSecret,
@@ -164,13 +204,18 @@ func main() {
 				Expiry:       acc.Expiry,
 				Tier:         acc.Tier,
 			})
-			if err == nil && swEngine != nil {
-				go func(em string) {
-					rCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					_, _ = swEngine.RefreshQuotas(rCtx, em)
-					cancel()
-					swEngine.TriggerAutoPrimeAsync()
-				}(acc.Email)
+			if err == nil {
+				if healthMon != nil {
+					healthMon.RecordOutcome(acc.Email, acc.Expiry, true, nil)
+				}
+				if swEngine != nil {
+					go func(em string) {
+						rCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						_, _ = swEngine.RefreshQuotas(rCtx, em)
+						cancel()
+						swEngine.TriggerAutoPrimeAsync()
+					}(acc.Email)
+				}
 			}
 			return err
 		},
@@ -189,26 +234,6 @@ func main() {
 			os.Exit(1)
 		}
 		return
-	}
-
-	if *port != 0 {
-		singletonLock, alreadyRunning, lockErr := idlegate.AcquireSingletonMutex(idlegate.DefaultBoosterSingletonMutexName())
-		if lockErr != nil {
-			fmt.Fprintf(os.Stderr, "[CẢNH BÁO] Không thể kiểm tra singleton: %v\n", lockErr)
-		} else if alreadyRunning {
-			uiURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
-			fmt.Printf("[INFO] AGY Auto Switcher Pure-Go đã đang chạy tại %s -> mở cửa sổ điều khiển.\n", uiURL)
-			if !*noBrowser {
-				if *appWindow {
-					_ = openDesktopAppWindow(uiURL)
-				} else {
-					_ = openBrowserURL(uiURL)
-				}
-			}
-			return
-		} else if singletonLock != nil {
-			defer singletonLock.Close()
-		}
 	}
 
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
@@ -238,12 +263,13 @@ func main() {
 	}
 	go delTracker.Run(watchCtx, 750*time.Millisecond)
 
-	healthMon := vault.NewHealthMonitor(vStore, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+	healthMon = vault.NewHealthMonitor(vStore, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 		return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
 	})
 	go healthMon.Run(watchCtx, 15*time.Minute)
 
 	uiSyncHub := uisync.NewHub()
+	var trayMgr *systray.Manager
 
 	swEngine = switcher.NewEngine(switcher.EngineDeps{
 		Store:        vStore,
@@ -264,7 +290,12 @@ func main() {
 		OnHotSwitched: func(targetEmail string) {
 			go continuityCoord.HandleHotSwapTransition(watchCtx, targetEmail)
 		},
-		OnUISync: uiSyncHub.Notify,
+		OnUISync: func(email string) {
+			uiSyncHub.Notify(email)
+			if trayMgr != nil {
+				trayMgr.RefreshTooltip()
+			}
+		},
 	})
 	go swEngine.Run(watchCtx)
 
@@ -311,6 +342,90 @@ func main() {
 	appSrv.SetAutostartManager(autostartMgr)
 	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 
+	quitCh := make(chan struct{}, 1)
+	if !*noTray {
+		buildMenuState := func() systray.MenuState {
+			var activeEmail string
+			if swEngine != nil {
+				activeEmail = swEngine.Status().ActiveEmail
+			}
+			autoEnabled := true
+			if cfgStore != nil {
+				autoEnabled = cfgStore.Get().AutoSwitchEnabled
+			}
+			var startSt autostart.Status
+			if autostartMgr != nil {
+				startSt = autostartMgr.Status()
+			}
+			return systray.MenuState{
+				ActiveEmail:        activeEmail,
+				AutoSwitchEnabled:  autoEnabled,
+				AutostartSupported: startSt.Supported,
+				AutostartEnabled:   startSt.Enabled,
+			}
+		}
+
+		trayMgr = systray.New(systray.Config{
+			Tooltip:                  systray.FormatTrayTooltip(buildMenuState(), uiURL),
+			UIURL:                    uiURL,
+			AttachInteractiveDesktop: true,
+			PromoteOnTaskbar:         true,
+			OpenAppWindow:            openDesktopAppWindow,
+			OpenBrowserTab: openBrowserURL,
+			StateProvider:  buildMenuState,
+			OnToggleAutoSwitch: func() (bool, error) {
+				cur := cfgStore.Get()
+				cur.AutoSwitchEnabled = !cur.AutoSwitchEnabled
+				updated, uErr := cfgStore.Update(cur)
+				if uErr == nil && updated.AutoSwitchEnabled && updated.PreferUltra && swEngine != nil {
+					go func() {
+						uCtx, cancel := context.WithTimeout(watchCtx, 90*time.Second)
+						defer cancel()
+						_, _, _ = swEngine.PromoteToUltraIfPreferred(uCtx)
+					}()
+				}
+				return updated.AutoSwitchEnabled, uErr
+			},
+			OnToggleAutostart: func() (bool, error) {
+				cur := autostartMgr.Status()
+				next, sErr := autostartMgr.SetEnabled(!cur.Enabled)
+				return next.Enabled, sErr
+			},
+			OnRefreshQuotas: func() {
+				go func() {
+					rCtx, cancel := context.WithTimeout(watchCtx, 3*time.Minute)
+					defer cancel()
+					_, _ = swEngine.RefreshQuotas(rCtx, "")
+					swEngine.TriggerAutoPrimeAsync()
+				}()
+			},
+			OnQuit: func() {
+				select {
+				case quitCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if trayErr := trayMgr.Start(watchCtx); trayErr != nil {
+			fmt.Fprintf(os.Stderr, "[CẢNH BÁO] Không khởi tạo được biểu tượng khay hệ thống: %v\n", trayErr)
+		} else {
+			defer trayMgr.Close()
+			appSrv.SetSystrayController(trayMgr)
+			go func() {
+				ticker := time.NewTicker(10 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-watchCtx.Done():
+						return
+					case <-ticker.C:
+						trayMgr.RefreshTooltip()
+					}
+				}
+			}()
+		}
+	}
+
 	httpSrv := &http.Server{
 		Handler:           appSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -324,7 +439,11 @@ func main() {
 
 	if !*noBrowser {
 		if *appWindow {
-			_ = openDesktopAppWindow(uiURL)
+			if trayMgr != nil && trayMgr.Status().Running {
+				_, _ = trayMgr.ShowWindow()
+			} else {
+				_ = systray.ShowExistingOrLaunch(uiURL, openDesktopAppWindow)
+			}
 		} else {
 			_ = openBrowserURL(uiURL)
 		}
@@ -333,9 +452,15 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
-		<-sigCh
+		select {
+		case <-sigCh:
+		case <-quitCh:
+		}
 		fmt.Println("[INFO] AGY Auto Switcher Pure-Go đang dừng...")
 		cancelWatch()
+		if trayMgr != nil {
+			_ = trayMgr.Close()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)

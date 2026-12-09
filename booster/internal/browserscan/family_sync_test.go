@@ -107,6 +107,48 @@ func TestParseGoogleFamilyPage_OwnerMemberSoloAndExMemberRevocation(t *testing.T
 	}
 }
 
+func TestParseGoogleFamilyPage_GaiaIDsCalendarFilterAndNFDVietnamese(t *testing.T) {
+	// Real Google Family DOM structure:
+	// - Uses Unicode NFD "Gửi lời mời (4)" (u+\u031b+\u0309)
+	// - Member emails hidden behind /family/member/g/<gaia_id> links
+	// - Page HTML contains family01996389022526844304@group.calendar.google.com and \u003dfamily...@group.calendar.google.com
+	nfdInvite := "G\u01b0\u0309i l\u01a1\u0300i m\u01a1\u0300i (4)"
+	realText := strings.Join([]string{
+		"Gia đình của bạn trên Google",
+		"Chủ Nhóm Người quản lý gia đình",
+		"Young Forever Thành viên",
+		nfdInvite,
+		"Google AI Pro",
+		"Gói này đang được chia sẻ với gia đình của bạn",
+	}, "\n")
+	realHTML := `
+		<button aria-label="Tài khoản Google: Chủ Nhóm (owner.gaia.mock@gmail.com)"></button>
+		<a href="family/member/g/111111111111111111111">Chủ Nhóm Người quản lý gia đình</a>
+		<a href="family/member/g/222222222222222222222">Young Forever Thành viên</a>
+		<script>var cal = "\u003dfamily01996389022526844304@group.calendar.google.com"; var cal2 = "family01996389022526844304@group.calendar.google.com";</script>
+	`
+	gaiaMap := map[string]string{
+		"111111111111111111111": "owner.gaia.mock@gmail.com",
+		"222222222222222222222": "young.forever@gmail.com",
+	}
+
+	res := browserscan.ParseGoogleFamilyPageWithGaia("", "https://myaccount.google.com/family/details?hl=vi", realText, realHTML, gaiaMap)
+	if res.SelfEmail != "owner.gaia.mock@gmail.com" || res.Role != "owner" || res.OwnerEmail != "owner.gaia.mock@gmail.com" {
+		t.Fatalf("expected owner.gaia.mock@gmail.com detected as owner, got %+v", res)
+	}
+	for _, em := range res.MemberEmails {
+		if strings.Contains(em, "calendar.google.com") || strings.HasPrefix(em, "u003d") {
+			t.Fatalf("calendar pseudo-email leaked into MemberEmails: %+v", res.MemberEmails)
+		}
+	}
+	if len(res.MemberEmails) != 1 || res.MemberEmails[0] != "young.forever@gmail.com" {
+		t.Fatalf("expected gaia_id 222222222222222222222 resolved to young.forever@gmail.com, got %+v", res)
+	}
+	if res.TotalMembers != 2 {
+		t.Fatalf("expected TotalMembers=2 (1 manager + 1 member), got %d", res.TotalMembers)
+	}
+}
+
 // minimal RFC 6455 test WebSocket server for mocking Chrome's DevToolsActivePort CDP endpoint
 func startMockCDPServer(t *testing.T, pagesByProfile map[string]struct {
 	finalURL string

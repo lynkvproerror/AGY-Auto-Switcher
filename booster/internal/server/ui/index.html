@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>⚡ AGY Auto Switcher — Pure-Go Control Center</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect x='8' y='8' width='240' height='240' rx='54' fill='%230B1226' stroke='%2338BDF8' stroke-width='10'/%3E%3Ctext x='128' y='152' text-anchor='middle' font-family='sans-serif' font-weight='900' font-size='72' fill='%23F8FAFC'%3EAGY%3C/text%3E%3C/svg%3E">
+  <link rel="icon" type="image/x-icon" sizes="any" href="/favicon.ico">
+  <link rel="shortcut icon" type="image/x-icon" href="/favicon.ico">
   <style>
     :root {
       --bg: #070b14;
@@ -301,6 +302,7 @@
         </div>
       </div>
       <div class="row">
+        <button type="button" class="badge" style="padding:4px 10px;font-size:11.5px;font-weight:700;cursor:pointer;display:none;" id="btnHideToTray" onclick="hideToTray()" title="Ẩn cửa sổ Bảng điều khiển xuống biểu tượng AGY ở khay hệ thống (dưới thanh Taskbar). Nhấp lại biểu tượng AGY dưới khay Taskbar để hiện lên tức thì!">📥 Thu xuống khay</button>
         <button type="button" class="badge badge-muted" style="padding:4px 10px;font-size:11.5px;font-weight:700;" id="btnToggleAutostart" onclick="toggleAutostart()" title="Tự động khởi chạy ngầm AGY Auto Switcher (cổng 18990) ngay khi mở máy tính, không hiện cửa sổ đen">⚪ Khởi động cùng Windows: TẮT</button>
         <span class="badge badge-ok" id="engineStateBadge">🟢 Đang trực</span>
         <span class="badge" id="summaryBadge">Đang tải...</span>
@@ -907,8 +909,14 @@
         const cr = data.credits_status || {};
         const g = data.idle_gate || {};
         const au = data.autostart || {};
+        const tray = data.systray || {};
         const healthMap = data.token_health || {};
         const drafts = data.unauth_drafts || [];
+
+        const trayBtn = document.getElementById('btnHideToTray');
+        if (trayBtn) {
+          trayBtn.style.display = tray.running ? 'inline-flex' : 'none';
+        }
 
         window.autostartEnabled = !!au.enabled;
         const autoBtn = document.getElementById('btnToggleAutostart');
@@ -995,7 +1003,14 @@
         }
         const qPillsWrap = document.getElementById('activeQuotaPills');
         if (qPillsWrap) {
-          if (activeAcc && activeAcc.quota_status !== 'VerifyRequired' && activeAcc.skip_reason !== 'verify_required') {
+          const activeBlocked = activeAcc && (
+            activeAcc.quota_status === 'VerifyRequired' ||
+            activeAcc.skip_reason === 'verify_required' ||
+            !!activeAcc.is_forbidden ||
+            activeAcc.quota_status === 'Forbidden' ||
+            activeAcc.skip_reason === 'forbidden_or_tos'
+          );
+          if (activeAcc && !activeBlocked) {
             const gWk = Math.round((activeAcc.weekly_fraction ?? 0) * 100);
             const g5h = Math.round((activeAcc.five_hour_fraction ?? 0) * 100);
             let pillsHtml = '<span class="mini-qpill">Gemini: <b style="color:' + barColor(gWk) + ';">Tuần ' + gWk + '%</b> · <b style="color:' + barColor(g5h) + ';">5h ' + g5h + '%</b></span>';
@@ -1096,8 +1111,12 @@
         const freeCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'FREE').length;
         const trialCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'PRO_TRIAL').length;
         const verifyCnt = list.filter(a => a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required').length;
-        const famOwnerCnt = list.filter(a => (a.family_role || '').toLowerCase() === 'owner').length;
-        const famMemberCnt = list.filter(a => (a.family_role || '').toLowerCase() === 'member').length;
+        const isPaidProRow = a => {
+          const t = (a.tier || 'PRO').toUpperCase();
+          return t !== 'FREE' && t !== 'ULTRA' && t !== 'ENTERPRISE' && t !== 'PRO_TRIAL';
+        };
+        const famOwnerCnt = list.filter(a => isPaidProRow(a) && (a.family_role || '').toLowerCase() === 'owner').length;
+        const famMemberCnt = list.filter(a => isPaidProRow(a) && (a.family_role || '').toLowerCase() === 'member').length;
         const proCnt = Math.max(0, list.length - ultraCnt - freeCnt - trialCnt);
         let tierParts = [];
         if (ultraCnt > 0) tierParts.push('💎 ' + ultraCnt + ' ULTRA');
@@ -1142,9 +1161,17 @@
             a.claude_weekly_reset || '', a.claude_five_hour_reset || '',
             a.priority_hint || '', a.smart_score || 0,
             a.ai_credits_amount || 0, a.ai_credits_min_use || 50,
-            a.quota_status || '', a.skip_reason || '', !!a.has_claude_quota,
+            a.quota_status || '', a.skip_reason || '', !!a.has_claude_quota, !!a.is_forbidden,
             (healthMap[(a.email || '').toLowerCase()] || {}).status || ''
           ])
+        });
+        const hasPaidBackupForFreeEvac = !!(sw.config && sw.config.auto_switch_enabled) && list.some(x => {
+          if (x.is_active || x.status === 'off') return false;
+          const xt = (x.tier || 'PRO').toUpperCase();
+          if (xt === 'FREE') return false;
+          if (x.is_forbidden || x.quota_status === 'VerifyRequired' || x.quota_status === 'Forbidden' || x.skip_reason === 'verify_required' || x.skip_reason === 'forbidden_or_tos') return false;
+          const xth = healthMap[(x.email || '').toLowerCase()] || {};
+          return xth.status !== 'revoked';
         });
         if (sig !== lastTbodySignature && !switchingBusy && Date.now() >= pointerDownUntil) {
           lastTbodySignature = sig;
@@ -1159,22 +1186,36 @@
               const isFreeTier = tierNorm === 'FREE';
               const isProTrial = tierNorm === 'PRO_TRIAL';
               const isVerifyReq = a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required';
+              const isForbiddenOrTos = !isVerifyReq && (!!a.is_forbidden || a.quota_status === 'Forbidden' || a.skip_reason === 'forbidden_or_tos');
+              const isRevoked = th.status === 'revoked';
               let stBadgeHtml = '';
               if (a.is_active && a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-warn">⏳ Đã tắt · Đang sơ tán...</span>';
-              } else if (a.is_active && isFreeTier) {
+              } else if (a.is_active && isRevoked) {
+                stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-danger" style="margin-left:3px;cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
+              } else if (a.is_active && isVerifyReq) {
+                stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-warn" style="margin-left:3px;" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
+              } else if (a.is_active && isForbiddenOrTos) {
+                stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-danger" style="margin-left:3px;" title="Máy chủ Cloud Code từ chối truy cập 403 Forbidden / ToS">🚫 Bị chặn (403)</span>';
+              } else if (a.is_active && isFreeTier && hasPaidBackupForFreeEvac) {
                 stBadgeHtml = '<span class="badge badge-danger">⏳ Đang sơ tán khỏi Free...</span>';
               } else if (a.is_active) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
-              } else if (th.status === 'revoked') {
-                stBadgeHtml = '<span class="badge badge-danger">⚠️ Cần Re-OAuth</span>';
+              } else if (isRevoked && a.status === 'off') {
+                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span> <span class="badge badge-danger" style="margin-left:3px;cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
+              } else if (isRevoked) {
+                stBadgeHtml = '<span class="badge badge-danger" style="cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
               } else if (isVerifyReq && a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span> <span class="badge badge-warn" style="margin-left:3px;">🔐 Cần Verify</span>';
               } else if (isVerifyReq) {
                 stBadgeHtml = '<span class="badge badge-warn" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
+              } else if (isForbiddenOrTos && a.status === 'off') {
+                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span> <span class="badge badge-danger" style="margin-left:3px;" title="Máy chủ Cloud Code trả về 403 Forbidden / ToS">🚫 Bị chặn (403)</span>';
+              } else if (isForbiddenOrTos) {
+                stBadgeHtml = '<span class="badge badge-danger" title="Máy chủ Cloud Code trả về 403 Forbidden / ToS — không thể chuyển phiên vào tài khoản này">🚫 Bị chặn (403)</span>';
               } else if (a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>';
-              } else if (isFreeTier) {
+              } else if (a.skip_reason === 'free_tier') {
                 stBadgeHtml = '<span class="badge badge-muted" title="Tự động bỏ qua khi trong kho còn tài khoản trả phí">⚪ Bỏ qua (Free)</span>';
               } else if (a.eligible) {
                 stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
@@ -1183,7 +1224,7 @@
               } else {
                 stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
               }
-              if (a.priority_hint && a.status !== 'off' && th.status !== 'revoked' && !isVerifyReq && !isFreeTier) {
+              if (a.priority_hint && a.status !== 'off' && !isRevoked && !isVerifyReq && !isForbiddenOrTos && !isFreeTier) {
                 const isSmartActive = !!(sw.config && sw.config.smart_burn_rate);
                 const hintColor = !isSmartActive
                   ? '#64748b'
@@ -1201,13 +1242,19 @@
 
               const nextStatus = a.status === 'off' ? 'on' : 'off';
               const toggleLabel = a.status === 'off' ? '▶️ Bật' : '⏸️ Tắt';
-              const swBtn = a.is_active
-                ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">' + (a.status === 'off' ? 'Đang sơ tán' : 'Đang dùng') + '</button>'
-                : (isVerifyReq
-                    ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="openVerifyAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc vào thẳng trang Verify của Google">🔐 Mở Verify</button>'
-                    : (a.status === 'off'
-                        ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
-                        : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'));
+              const swBtn = (a.is_active && a.status === 'off')
+                ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">Đang sơ tán</button>'
+                : (isRevoked
+                    ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#ef4444,#dc2626);border-color:#ef4444;color:#fff;" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc để cấp lại quyền OAuth cho ' + safeEmail + '">🔑 Re-OAuth</button>'
+                    : (isVerifyReq
+                        ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="openVerifyAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc vào thẳng trang Verify của Google">🔐 Mở Verify</button>'
+                        : (a.is_active
+                            ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">Đang dùng</button>'
+                            : (isForbiddenOrTos
+                                ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.65;" title="Tài khoản bị chặn 403 Forbidden / ToS">🚫 Bị chặn</button>'
+                                : (a.status === 'off'
+                                    ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
+                                    : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>')))));
 
               const baseTierHtml = isUltraTier
                 ? '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>'
@@ -1223,14 +1270,18 @@
                 : '🔐 Bấm &quot;Mở Verify&quot; để mở 100%';
               const gemCellHtml = isVerifyReq
                 ? '<span style="color:#fbbf24;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Đang chờ bấm Verify Google 1 lần trên trình duyệt">' + verifyActionMsg + '</span>'
-                : renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status);
+                : (isForbiddenOrTos
+                    ? '<span style="color:#f87171;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Máy chủ từ chối truy cập Cloud Code (403 Forbidden / ToS)">🚫 Không có quyền (403)</span>'
+                    : renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status));
               const claudeCellHtml = isVerifyReq
                 ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;">Chờ mở khóa Verify</span>'
-                : ((isFreeTier && !a.has_claude_quota)
-                    ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Free không được cấp hạn mức Claude·GPT">Không hỗ trợ (Free)</span>'
-                    : ((isProTrial && !a.has_claude_quota)
-                        ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
-                        : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status)));
+                : (isForbiddenOrTos
+                    ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;">Bị chặn 403</span>'
+                    : ((isFreeTier && !a.has_claude_quota)
+                        ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Free không được cấp hạn mức Claude·GPT">Không hỗ trợ (Free)</span>'
+                        : ((isProTrial && !a.has_claude_quota)
+                            ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
+                            : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status))));
               const rowClass = a.is_active ? 'active-row' : (a.status === 'off' ? 'disabled-row' : '');
               return '<tr class="' + rowClass + '">' +
                 '<td style="color:#64748b;font-weight:700;white-space:nowrap;width:32px;">' + (idx + 1) + '</td>' +
@@ -1430,6 +1481,7 @@
           btn.textContent = '🔄 Cập nhật toàn bộ';
         }
         showToast('❌ ' + (data.error || 'Cập nhật thất bại'), true);
+        if (email) refreshStatus();
         return;
       }
       if (!email) {
@@ -1437,6 +1489,10 @@
         manualRefreshSawActive = false;
         showToast('⚡ Đang cập nhật song song toàn bộ tài khoản...', false);
         ensureFastPoll();
+      } else if (data.quota_status === 'VerifyRequired') {
+        showToast('🔄 Đã cập nhật gói (' + (data.tier || 'PRO') + ') & link Verify mới cho ' + email, false);
+      } else if (data.is_forbidden) {
+        showToast('🔄 Đã cập nhật trạng thái cho ' + email + ' (máy chủ trả về 403 Forbidden)', false);
       } else {
         showToast('🔄 Đã kiểm tra Token & cập nhật Quota/Credits cho ' + email, false);
       }
@@ -1450,6 +1506,26 @@
         body: JSON.stringify({ enabled: !idleGateEnabled })
       });
       if (res.ok) refreshStatus();
+    }
+
+    async function hideToTray() {
+      try {
+        const res = await fetch('/api/window/hide', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: '{}'
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Không thể ẩn cửa sổ xuống khay hệ thống'), true);
+          return;
+        }
+        if (!data.acted && !data.window_exists) {
+          showToast('💡 Giao diện đang mở trong trình duyệt đa tab — hãy nhấp biểu tượng AGY dưới khay Taskbar để bật/tắt cửa sổ ứng dụng riêng!', false);
+        }
+      } catch (e) {
+        showToast('❌ Lỗi kết nối khi ẩn xuống khay: ' + e.message, true);
+      }
     }
 
     async function toggleAutostart() {
@@ -1486,6 +1562,47 @@
       refreshStatus();
     }
 
+    async function reOAuthAccount(email, el) {
+      if (!email) return;
+      const origHtml = el ? el.innerHTML : '';
+      if (el) {
+        if ('disabled' in el) el.disabled = true;
+        el.style.pointerEvents = 'none';
+        el.textContent = '⏳ Đang mở...';
+      }
+      const proxyEl = document.getElementById('proxyInput');
+      const proxy = proxyEl ? proxyEl.value.trim() : '';
+      showToast('🔑 Đang bật trình duyệt để xác thực lại OAuth cho ' + email + '...', false);
+      try {
+        const res = await fetch('/api/oauth/start', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ proxy_url: proxy, open_browser: true, login_hint: email })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Không thể khởi tạo phiên Re-OAuth'), true);
+          return;
+        }
+        const urlBox = document.getElementById('authUrlDisplay');
+        const pendBox = document.getElementById('pendingBox');
+        if (urlBox) urlBox.value = data.auth_url || '';
+        if (pendBox) pendBox.classList.add('active');
+        const where = data.matched_profile
+          ? (data.browser_name + ' · ' + data.profile_dir)
+          : 'trình duyệt mặc định';
+        showToast('🚀 Đã mở trang Re-OAuth cho ' + email + ' trên ' + where + ' — sau khi bấm Cho phép trên trình duyệt, tài khoản sẽ tự khôi phục ngay!', false);
+        ensureFastPoll();
+        setTimeout(stopFastPoll, 45000);
+      } finally {
+        if (el) {
+          if ('disabled' in el) el.disabled = false;
+          el.style.pointerEvents = '';
+          el.innerHTML = origHtml;
+        }
+      }
+    }
+
     async function startOAuth(openBrowser, loginHint) {
       const proxy = document.getElementById('proxyInput').value.trim();
       const res = await fetch('/api/oauth/start', {
@@ -1504,7 +1621,10 @@
         await navigator.clipboard.writeText(data.auth_url);
         showToast('📋 Đã copy Link OAuth vào Clipboard!', false);
       } else {
-        showToast('🚀 Đã mở trình duyệt đăng nhập Google!', false);
+        const where = data.matched_profile
+          ? (' trên ' + data.browser_name + ' · ' + data.profile_dir)
+          : '';
+        showToast('🚀 Đã mở trình duyệt đăng nhập Google' + where + '!', false);
       }
     }
 

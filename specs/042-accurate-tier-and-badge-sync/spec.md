@@ -1,0 +1,26 @@
+# Spec: Accurate Tier And Badge Sync
+
+- **Status:** `completed`
+- **Profile:** `refactor`
+- **Created:** `2026-12-08`
+
+## Objective (What & Why)
+- **What:** Chuẩn hóa toàn diện quy trình phân giải gói thuê bao trực tiếp (`ULTRA`, `PRO`, `TRIAL`, `FREE`), trạng thái sức khỏe khóa ủy quyền, huy hiệu trạng thái từng dòng trên bảng điều khiển trung tâm và việc dọn sạch các bản ghi hạn mức mồ côi trong mọi lượt làm mới toàn kho hoặc làm mới lẻ từng tài khoản.
+- **Why:** Khi một tài khoản hết gói dùng thử/trả phí và đồng thời gặp yêu cầu xác minh bảo mật tạm thời (`403`), hệ thống cũ giữ mồi nhãn gói cũ hoặc gán mặc định thành gói trả phí, báo lỗi đỏ khi người dùng bấm làm mới lẻ trên dòng cần xác minh, đánh dấu nhầm sức khỏe khóa ủy quyền thành lỗi mạng gây gọi làm mới thừa định kỳ, hiển thị nhầm tài khoản bị từ chối quyền `403` thành hạn mức thấp, che khuất cảnh báo nếu tài khoản đang hoạt động gặp sự cố, và lưu tồn đọng các bản ghi hạn mức của tài khoản đã xóa.
+- **Target Users:** Người vận hành dàn nhiều tài khoản cần mọi huy hiệu gói, bộ đếm tổng hợp đầu trang, trạng thái sẵn sàng/xác minh/bị chặn và sức khỏe khóa ủy quyền phản ánh chính xác 100% thực tế máy chủ sau mỗi lượt cập nhật mà không bật thanh cảnh báo tự động hóa trên trình duyệt.
+
+## Boundaries
+- **Always do:** Phân giải gói thuê bao dựa trên phản hồi trực tiếp mới nhất của máy chủ thay vì giữ mồi nhãn cũ; phân biệt chính xác gói trả phí đầy đủ và gói dùng thử/nhà mạng ngay cả khi tài khoản đang chờ xác minh bảo mật; giữ tắt chế độ quét nhóm gia đình qua cổng gỡ lỗi trình duyệt ở mặc định để trình duyệt không hiển thị thanh thông báo tự động hóa; chạy đầy đủ bộ kiểm thử tự động trước khi đánh dấu hoàn thành; bảo toàn mã hóa UTF-8 (`encoding="utf-8"`, `ensure_ascii=False`).
+- **Ask first:** Thay đổi cấu trúc lưu trữ tài khoản tương thích ngược, thêm thư viện ngoài mới, hoặc tự động xóa tài khoản người dùng khỏi kho.
+- **Never do:** Đưa địa chỉ thư điện tử cá nhân thật hoặc khóa bí mật vào mã nguồn/đặc tả; gán mặc định gói trả phí cho tài khoản miễn phí đang chờ xác minh; đánh dấu lỗi mạng cho khóa ủy quyền vẫn hợp lệ khi chỉ gặp yêu cầu xác minh `403`.
+
+## Acceptance Criteria (Given / When / Then)
+- **AC-1 (Hạ gói chính xác về Miễn phí kể cả khi dính yêu cầu xác minh hoặc nạp mới):** Cho trước một tài khoản từng mang nhãn trả phí/dùng thử hoặc vừa nạp mới chưa có nhãn, Khi máy chủ trả về thông tin gói trực tiếp không còn gói trả phí (`paidTier` rỗng và danh sách chờ xác minh không chứa gói trả phí/cao cấp), Thì hệ thống cập nhật ngay nhãn gói của tài khoản thành Miễn phí (`FREE`) trên bộ nhớ, kho lưu trữ đĩa và bộ đếm tổng hợp đầu trang.
+- **AC-2 (Phân biệt chính xác gói Trả phí đầy đủ và gói Dùng thử/Nhà mạng khi chờ xác minh 403):** Cho trước một tài khoản có gói trả phí nhưng đang bị tạm chặn hạn mức do yêu cầu xác minh tài khoản (`403`), Khi hệ thống làm mới hạn mức và kiểm tra danh mục mô hình khả dụng của tài khoản đó, Thì tài khoản mở đầy đủ nhóm mô hình cao cấp/đối tác được giữ nhãn trả phí (`PRO`), còn tài khoản bị khóa toàn bộ nhóm mô hình cao cấp/đối tác được gán chính xác nhãn dùng thử (`PRO_TRIAL`).
+- **AC-3 (Làm mới lẻ dòng 403 êm ái & không gây nhiễu sức khỏe khóa ủy quyền):** Cho trước một tài khoản có khóa ủy quyền hợp lệ nhưng gặp trạng thái yêu cầu xác minh hoặc từ chối quyền (`403`) trên nhánh hạn mức, Khi chạy làm mới toàn kho hoặc người dùng bấm nút làm mới lẻ trên dòng đó, Thì điểm cuối làm mới trả về thành công kèm gói và liên kết xác minh mới nhất để giao diện vẽ lại tức thời (không báo lỗi đỏ), đồng thời bộ theo dõi sức khỏe ghi nhận khóa ủy quyền ở trạng thái khỏe mạnh thay vì lỗi mạng.
+- **AC-4 (Hiển thị chuẩn xác huy hiệu trạng thái ca biên & giữ tắt quét trình duyệt mặc định):** Cho trước bảng điều khiển hiển thị danh sách tài khoản, Khi có tài khoản bị từ chối quyền `403` (không phải chờ xác minh) hoặc chính tài khoản đang chạy gặp trạng thái thu hồi quyền / chờ xác minh / bị chặn, Thì giao diện hiển thị đúng huy hiệu bị chặn (khóa nút chuyển) và hiển thị kèm huy hiệu cảnh báo/nút khắc phục ngay trên dòng đang chạy thay vì báo nhầm hạn mức thấp hoặc che mất lỗi; đồng thời nút cập nhật toàn bộ mặc định tuyệt đối không kích hoạt quét trình duyệt từ xa.
+- **AC-5 (Tự động dọn sạch bản ghi hạn mức và sức khỏe mồ côi):** Cho trước tệp nhật ký hạn mức đang lưu dư các tài khoản đã bị xóa khỏi kho hoặc người dùng thực hiện xóa tài khoản / bỏ qua ứng viên quét thử, Khi hệ thống khởi động, chạy cập nhật toàn kho hoặc xóa tài khoản, Thì mọi bản ghi mồ côi không thuộc kho tài khoản hiện hành được loại bỏ hoàn toàn khỏi bộ nhớ và tệp nhật ký hạn mức trên đĩa.
+
+## Clarifications & Open Questions
+- [x] Clarified: Đã xác minh trực tiếp phản hồi máy chủ thực tế — tài khoản mất gói nhà mạng kèm yêu cầu xác minh trả về `paidTier: null`, `currentTier: null`, `ineligibleTiers` chỉ chứa `free-tier`; trong khi các tài khoản trả phí chờ xác minh vẫn có `paidTier` gói trả phí và mở đủ 30/30 mô hình trên nhánh danh mục mô hình khả dụng.
+- [x] Clarified: Người dùng đã phê duyệt toàn bộ kế hoạch vá triệt để và yêu cầu giữ tắt mặc định việc quét vai trò gia đình qua cổng gỡ lỗi trình duyệt để trình duyệt không bao giờ hiện thanh thông báo điều khiển tự động.

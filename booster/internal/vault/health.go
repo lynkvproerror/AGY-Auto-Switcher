@@ -80,6 +80,55 @@ func (h *HealthMonitor) Snapshot() map[string]TokenHealth {
 	return out
 }
 
+// Remove deletes an account's cached TokenHealth entry when the account is removed from the store.
+func (h *HealthMonitor) Remove(email string) {
+	if h == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(email))
+	if key == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.states, key)
+	h.mu.Unlock()
+}
+
+// PruneCredentials removes any orphaned TokenHealth entries whose email is no longer present in creds.
+func (h *HealthMonitor) PruneCredentials(creds []StoredCredential) int {
+	if h == nil {
+		return 0
+	}
+	valid := make(map[string]bool, len(creds))
+	for _, c := range creds {
+		if key := strings.ToLower(strings.TrimSpace(c.Email)); key != "" {
+			valid[key] = true
+		}
+	}
+	removed := 0
+	h.mu.Lock()
+	for k := range h.states {
+		if !valid[k] {
+			delete(h.states, k)
+			removed++
+		}
+	}
+	h.mu.Unlock()
+	return removed
+}
+
+func isRevokedTokenError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var tokErr *oauthflow.TokenRefreshError
+	if errors.As(err, &tokErr) && tokErr.Revoked {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "invalid_grant") || strings.Contains(low, "http 401")
+}
+
 // RecordOutcome updates the live TokenHealth state for a single account after a refresh or quota check.
 func (h *HealthMonitor) RecordOutcome(email string, expiry time.Time, refreshed bool, err error) {
 	if h == nil {
@@ -106,13 +155,8 @@ func (h *HealthMonitor) RecordOutcome(email string, expiry time.Time, refreshed 
 			CheckedAt: now,
 		}
 	} else {
-		var tokErr *oauthflow.TokenRefreshError
-		low := strings.ToLower(err.Error())
-		isRevoked := (errors.As(err, &tokErr) && tokErr.Revoked) ||
-			strings.Contains(low, "invalid_grant") ||
-			strings.Contains(low, "http 401")
 		status := HealthNetworkError
-		if isRevoked {
+		if isRevokedTokenError(err) {
 			status = HealthRevoked
 		}
 		next = TokenHealth{
@@ -203,7 +247,7 @@ func (h *HealthMonitor) CheckAll(ctx context.Context, force bool) map[string]Tok
 		return h.Snapshot()
 	}
 
-	now := time.Now()
+	startedAt := time.Now()
 	nextStates := make(map[string]TokenHealth, len(creds))
 
 	h.mu.RLock()
@@ -214,30 +258,41 @@ func (h *HealthMonitor) CheckAll(ctx context.Context, force bool) map[string]Tok
 	h.mu.RUnlock()
 
 	for _, c := range creds {
-		prev := prevStates[c.Email]
+		key := strings.ToLower(strings.TrimSpace(c.Email))
+		if key == "" {
+			continue
+		}
+		prev := prevStates[key]
 		needsRefresh := force ||
 			c.AccessToken == "" ||
 			c.Expiry.IsZero() ||
-			now.Add(h.refreshMargin).After(c.Expiry) ||
+			startedAt.Add(h.refreshMargin).After(c.Expiry) ||
 			prev.Status == HealthRevoked ||
 			prev.Status == HealthNetworkError
 
 		if !needsRefresh || h.refreshFn == nil {
+			if h.refreshFn == nil && prev.Status == HealthRevoked {
+				nextStates[key] = prev
+				continue
+			}
 			status := HealthHealthy
 			if h.refreshFn == nil && (c.AccessToken == "" || c.Expiry.IsZero()) {
 				status = HealthUnchecked
 			}
-			nextStates[c.Email] = TokenHealth{
-				Email:     c.Email,
+			nextStates[key] = TokenHealth{
+				Email:     key,
 				Status:    status,
 				ExpiresAt: c.Expiry,
-				CheckedAt: now,
+				CheckedAt: time.Now(),
 			}
 			continue
 		}
 
 		refreshed, refErr := h.refreshFn(ctx, c.RefreshToken)
 		if refErr == nil {
+			if !h.store.HasAuthenticatedAccount(key) {
+				continue
+			}
 			finalRT := refreshed.RefreshToken
 			if finalRT == "" {
 				finalRT = c.RefreshToken
@@ -253,40 +308,63 @@ func (h *HealthMonitor) CheckAll(ctx context.Context, force bool) map[string]Tok
 				ProjectID:    c.ProjectID,
 				Status:       c.Status,
 			})
-			nextStates[c.Email] = TokenHealth{
-				Email:     c.Email,
+			nextStates[key] = TokenHealth{
+				Email:     key,
 				Status:    HealthRefreshed,
 				Message:   "Đã kiểm tra & làm mới token thành công",
 				ExpiresAt: refreshed.Expiry,
-				CheckedAt: now,
+				CheckedAt: time.Now(),
 			}
 			continue
 		}
 
-		var tokErr *oauthflow.TokenRefreshError
-		if errors.As(refErr, &tokErr) && tokErr.Revoked {
-			nextStates[c.Email] = TokenHealth{
-				Email:     c.Email,
-				Status:    HealthRevoked,
-				Message:   refErr.Error(),
-				ExpiresAt: c.Expiry,
-				CheckedAt: now,
+		status := HealthNetworkError
+		if isRevokedTokenError(refErr) {
+			status = HealthRevoked
+		}
+		nextStates[key] = TokenHealth{
+			Email:     key,
+			Status:    status,
+			Message:   refErr.Error(),
+			ExpiresAt: c.Expiry,
+			CheckedAt: time.Now(),
+		}
+	}
+
+	validNow := make(map[string]bool, len(creds))
+	if liveCreds, liveErr := h.store.ListAccountCredentials(); liveErr == nil {
+		for _, c := range liveCreds {
+			if key := strings.ToLower(strings.TrimSpace(c.Email)); key != "" {
+				validNow[key] = true
 			}
-		} else {
-			nextStates[c.Email] = TokenHealth{
-				Email:     c.Email,
-				Status:    HealthNetworkError,
-				Message:   refErr.Error(),
-				ExpiresAt: c.Expiry,
-				CheckedAt: now,
-			}
+		}
+	} else {
+		for k := range nextStates {
+			validNow[k] = true
 		}
 	}
 
 	h.mu.Lock()
-	h.states = nextStates
+	for k := range h.states {
+		if !validNow[k] {
+			delete(h.states, k)
+		}
+	}
+	for k, v := range nextStates {
+		if !validNow[k] {
+			continue
+		}
+		if cur, ok := h.states[k]; ok && cur.CheckedAt.After(startedAt) {
+			continue
+		}
+		h.states[k] = v
+	}
+	out := make(map[string]TokenHealth, len(h.states))
+	for k, v := range h.states {
+		out[k] = v
+	}
 	h.mu.Unlock()
-	return nextStates
+	return out
 }
 
 func shouldRetryTransientBatch(snap map[string]TokenHealth) bool {

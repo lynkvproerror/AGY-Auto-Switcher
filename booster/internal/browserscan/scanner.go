@@ -538,6 +538,9 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 					return
 				}
 
+				if sc.cfg.Store == nil || !sc.cfg.Store.HasAuthenticatedAccount(email) {
+					sc.cfg.Quotas.Delete(email)
+				}
 				sc.mu.Lock()
 				if qErr != nil || q.IsForbidden {
 					sc.verdicts[email] = cachedVerdict{
@@ -727,6 +730,9 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 				}, nil
 			}
 
+			if sc.cfg.Store == nil || !sc.cfg.Store.HasAuthenticatedAccount(actualEm) {
+				sc.cfg.Quotas.Delete(actualEm)
+			}
 			verdictCode := "skipped_free"
 			tierLabel := "FREE"
 			note := "Gói FREE — đã tự động bỏ qua, không nạp vào Switcher"

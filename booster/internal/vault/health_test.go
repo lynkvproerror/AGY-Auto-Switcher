@@ -226,4 +226,55 @@ func TestHealthMonitor_CheckAllPreservesOffStatusAndStoreSyncsOffAcrossMirrors(t
 	if err != nil || credAfterCheckAll.Status != "off" {
 		t.Fatalf("expected status=off to survive HealthMonitor.CheckAll token refresh, got %+v err=%v", credAfterCheckAll, err)
 	}
+
+	mon.Remove("disabled@example.com")
+	if _, exists := mon.Snapshot()["disabled@example.com"]; exists {
+		t.Fatal("expected HealthMonitor.Remove to purge deleted account from Snapshot")
+	}
 }
+
+func TestHealthMonitor_CheckAllPreservesConcurrentOutcomes_AndDetectsWrappedInvalidGrant(t *testing.T) {
+	tmp := t.TempDir()
+	ms := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"revoked.plain@example.com", "concurrent@example.com", "removed.midflight@example.com"} {
+		if err := ms.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29.exp",
+			RefreshToken: "rt-" + em,
+			Expiry:       time.Now().Add(-time.Minute),
+			Tier:         "PRO",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var mon *vault.HealthMonitor
+	didConcurrentHook := false
+	mon = vault.NewHealthMonitor(ms, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+		if !didConcurrentHook {
+			didConcurrentHook = true
+			// Simulate concurrent account deletion + concurrent quota-check revocation while CheckAll is mid-flight
+			_, _ = ms.DeleteAccountEverywhere("removed.midflight@example.com")
+			mon.Remove("removed.midflight@example.com")
+			mon.RecordOutcome("concurrent@example.com", time.Now(), false, errors.New("HTTP 401 unauthorized invalid_grant"))
+		}
+		if rt == "rt-revoked.plain@example.com" {
+			return oauthflow.AuthorizedAccount{}, errors.New("oauth2: token refresh failed: invalid_grant")
+		}
+		return oauthflow.AuthorizedAccount{
+			AccessToken:  "ya29.fresh",
+			RefreshToken: rt,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+		}, nil
+	})
+
+	snap := mon.CheckAll(context.Background(), false)
+	if snap["revoked.plain@example.com"].Status != vault.HealthRevoked {
+		t.Fatalf("expected plain invalid_grant error in CheckAll to mark HealthRevoked, got %+v", snap["revoked.plain@example.com"])
+	}
+	if _, exists := mon.Snapshot()["removed.midflight@example.com"]; exists {
+		t.Fatalf("expected account deleted & removed mid-CheckAll NOT to be resurrected in Snapshot, got %+v", mon.Snapshot()["removed.midflight@example.com"])
+	}
+}
+

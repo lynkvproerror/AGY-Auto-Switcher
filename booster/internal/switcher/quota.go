@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -23,6 +24,10 @@ import (
 )
 
 const defaultCloudCodeBaseURL = "https://daily-cloudcode-pa.googleapis.com"
+
+// ErrQuotaForbidden indicates that Cloud Code rejected retrieveUserQuotaSummary with HTTP 403 (VerifyRequired or Forbidden/ToS)
+// while the OAuth access_token itself was accepted by Google.
+var ErrQuotaForbidden = errors.New("quota forbidden (403)")
 
 // TokenRefresher exchanges a refresh_token for a fresh access_token when an account's cached token is expired.
 type TokenRefresher func(ctx context.Context, refreshToken string) (oauthflow.AuthorizedAccount, error)
@@ -120,6 +125,42 @@ func (qs *QuotaStore) Get(email string) (AccountQuota, bool) {
 	return q, ok
 }
 
+// Delete removes a single account entry from QuotaStore in memory.
+func (qs *QuotaStore) Delete(email string) bool {
+	em := strings.ToLower(strings.TrimSpace(email))
+	if em == "" {
+		return false
+	}
+	qs.mu.Lock()
+	_, existed := qs.byEmail[em]
+	delete(qs.byEmail, em)
+	qs.mu.Unlock()
+	return existed
+}
+
+// PruneCredentials removes any orphaned AccountQuota entries whose email is not present in creds.
+func (qs *QuotaStore) PruneCredentials(creds []vault.StoredCredential) int {
+	if qs == nil {
+		return 0
+	}
+	valid := make(map[string]bool, len(creds))
+	for _, c := range creds {
+		if em := strings.ToLower(strings.TrimSpace(c.Email)); em != "" {
+			valid[em] = true
+		}
+	}
+	removed := 0
+	qs.mu.Lock()
+	for em := range qs.byEmail {
+		if !valid[em] {
+			delete(qs.byEmail, em)
+			removed++
+		}
+	}
+	qs.mu.Unlock()
+	return removed
+}
+
 // Snapshot returns a copy of all cached AccountQuota entries.
 func (qs *QuotaStore) Snapshot() map[string]AccountQuota {
 	qs.mu.RLock()
@@ -131,6 +172,12 @@ func (qs *QuotaStore) Snapshot() map[string]AccountQuota {
 	return out
 }
 
+// ClassifyLivePaidTier returns "ULTRA", "PRO_TRIAL", or "PRO" when name/id explicitly denotes a paid or trial tier,
+// and "" when empty or representing Free / Starter / Plus base tiers.
+func ClassifyLivePaidTier(name string, id string) string {
+	return classifyExplicitPaidIneligibleTier(name, id, "")
+}
+
 // UpdateFromLiveSummary updates the active account's live MinModelFraction and Google One AI credits from localhost Connect-RPC GetUserStatus
 // without overwriting canonical Weekly/5h bucket fractions fetched from Cloud Code.
 func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummary) {
@@ -138,6 +185,7 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(sum.Email))
+	livePaidTier := ClassifyLivePaidTier(sum.UserTierName, sum.UserTierID)
 	qs.mu.Lock()
 	cur, exists := qs.byEmail[email]
 	if !exists {
@@ -149,9 +197,13 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 		if sum.HasClaudeQuota {
 			claudeMin = sum.ClaudeMinFraction
 		}
+		initTier := "PRO"
+		if livePaidTier != "" {
+			initTier = livePaidTier
+		}
 		cur = AccountQuota{
 			Email:                  email,
-			Tier:                   "PRO",
+			Tier:                   initTier,
 			WeeklyFraction:         gemMin,
 			FiveHourFraction:       gemMin,
 			ClaudeWeeklyFraction:   claudeMin,
@@ -165,6 +217,13 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 		}
 	} else {
 		cur.MinModelFraction = sum.MinModelFraction
+		if livePaidTier != "" && (strings.TrimSpace(cur.Tier) == "" || (strings.EqualFold(cur.Tier, "FREE") && !cur.IsForbidden && !cur.TosBlocked)) {
+			cur.Tier = livePaidTier
+			cur.TierVerified = false
+		}
+		if sum.HasClaudeQuota && !cur.HasClaudeQuota {
+			cur.HasClaudeQuota = true
+		}
 		// Keep synthetic RAM-only entries (where Cloud Code buckets have not yet been fetched) aligned with live summary
 		if cur.ProjectID == "" && cur.WeeklyReset == "" && cur.FiveHourReset == "" {
 			gemMin := sum.MinModelFraction
@@ -458,6 +517,9 @@ func parseCreditInt(v any) (int, bool) {
 func (qs *QuotaStore) FetchAccountQuota(ctx context.Context, cred vault.StoredCredential, refresher TokenRefresher) (AccountQuota, error) {
 	out, err := qs.FetchAccountQuotaNoSave(ctx, cred, refresher)
 	if err != nil {
+		if out.IsForbidden {
+			_ = qs.SaveToDisk()
+		}
 		return out, err
 	}
 	_ = qs.SaveToDisk()
@@ -499,7 +561,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 	}
 
 	projectID := strings.TrimSpace(cred.ProjectID)
-	tier := strings.ToUpper(strings.TrimSpace(cred.Tier))
+	liveTier := ""
 	aiCreditsAmt := 0
 	aiCreditsMinUse := 0
 
@@ -601,9 +663,24 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		}
 	}
 
-	if caErr == nil && caStatus == http.StatusOK {
-		_ = json.Unmarshal(caBody, &caResp)
-		switch v := caResp.CloudProject.(type) {
+	applyLoadCodeAssistBody := func(rawCA []byte) bool {
+		var parsedCA struct {
+			CloudProject    any      `json:"cloudaicompanionProject"`
+			CurrentTier     *rawTier `json:"currentTier"`
+			PaidTier        *rawTier `json:"paidTier"`
+			IneligibleTiers []struct {
+				ReasonCode    string   `json:"reasonCode"`
+				TierID        string   `json:"tierId"`
+				TierName      string   `json:"tierName"`
+				Tier          *rawTier `json:"tier"`
+				ValidationURL string   `json:"validationUrl"`
+			} `json:"ineligibleTiers"`
+		}
+		if json.Unmarshal(rawCA, &parsedCA) != nil {
+			return false
+		}
+		caResp = parsedCA
+		switch v := parsedCA.CloudProject.(type) {
 		case string:
 			if strings.TrimSpace(v) != "" {
 				projectID = strings.TrimSpace(v)
@@ -613,38 +690,46 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 				projectID = strings.TrimSpace(id)
 			}
 		}
-		if caResp.PaidTier != nil && (caResp.PaidTier.Name != "" || caResp.PaidTier.ID != "") {
-			tier = normalizeTierName(caResp.PaidTier.Name, caResp.PaidTier.ID)
-			if tier == "PRO" && strings.Contains(strings.ToUpper(caResp.PaidTier.UpgradeSubscriptionText), "TRIAL") {
-				tier = "PRO_TRIAL"
+		resolvedTier := ""
+		if parsedCA.PaidTier != nil && (parsedCA.PaidTier.Name != "" || parsedCA.PaidTier.ID != "") {
+			resolvedTier = normalizeTierName(parsedCA.PaidTier.Name, parsedCA.PaidTier.ID)
+			if resolvedTier == "PRO" && strings.Contains(strings.ToUpper(parsedCA.PaidTier.UpgradeSubscriptionText), "TRIAL") {
+				resolvedTier = "PRO_TRIAL"
 			}
 		} else {
-			// When VALIDATION_REQUIRED blocks paidTier, check ineligibleTiers for pending paid tier before falling back to currentTier
-			for _, inel := range caResp.IneligibleTiers {
-				if strings.EqualFold(strings.TrimSpace(inel.ReasonCode), "VALIDATION_REQUIRED") {
-					tName, tID := inel.TierName, inel.TierID
-					if inel.Tier != nil {
-						if tName == "" {
-							tName = inel.Tier.Name
-						}
-						if tID == "" {
-							tID = inel.Tier.ID
-						}
+			// When VALIDATION_REQUIRED blocks paidTier, check ONLY VALIDATION_REQUIRED entries in ineligibleTiers
+			// for an explicit pending paid tier (ULTRA / PRO / PRO_TRIAL) before falling back to currentTier / FREE.
+			// Never promote non-VALIDATION_REQUIRED ineligible entries (e.g. INELIGIBLE_ACCOUNT for g1-pro-tier)!
+			for _, inel := range parsedCA.IneligibleTiers {
+				if !strings.EqualFold(strings.TrimSpace(inel.ReasonCode), "VALIDATION_REQUIRED") {
+					continue
+				}
+				tName, tID := inel.TierName, inel.TierID
+				upgText := ""
+				if inel.Tier != nil {
+					if tName == "" {
+						tName = inel.Tier.Name
 					}
-					if tName != "" || tID != "" {
-						candTier := normalizeTierName(tName, tID)
-						if candTier == "PRO" || candTier == "ULTRA" {
-							tier = candTier
-							break
-						}
+					if tID == "" {
+						tID = inel.Tier.ID
 					}
+					upgText = inel.Tier.UpgradeSubscriptionText
+				}
+				if candTier := classifyExplicitPaidIneligibleTier(tName, tID, upgText); candTier != "" {
+					resolvedTier = candTier
+					break
 				}
 			}
-			if tier == "" && caResp.CurrentTier != nil && (caResp.CurrentTier.Name != "" || caResp.CurrentTier.ID != "") {
-				tier = normalizeTierName(caResp.CurrentTier.Name, caResp.CurrentTier.ID)
+			if resolvedTier == "" {
+				if parsedCA.CurrentTier != nil && (parsedCA.CurrentTier.Name != "" || parsedCA.CurrentTier.ID != "") {
+					resolvedTier = normalizeTierName(parsedCA.CurrentTier.Name, parsedCA.CurrentTier.ID)
+				} else {
+					resolvedTier = "FREE"
+				}
 			}
 		}
-		for _, t := range []*rawTier{caResp.PaidTier, caResp.CurrentTier} {
+		liveTier = resolvedTier
+		for _, t := range []*rawTier{parsedCA.PaidTier, parsedCA.CurrentTier} {
 			if t == nil || len(t.AvailableCredits) == 0 {
 				continue
 			}
@@ -673,9 +758,19 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 				break
 			}
 		}
+		return true
+	}
+
+	if caErr == nil && caStatus == http.StatusOK {
+		_ = applyLoadCodeAssistBody(caBody)
 	}
 	if projectID == "" {
 		projectID = "aicode-consumers"
+	}
+	tier := liveTier
+	tierVerified := liveTier != ""
+	if tier == "" {
+		tier = strings.ToUpper(strings.TrimSpace(cred.Tier))
 	}
 	if tier == "" {
 		tier = "PRO"
@@ -716,9 +811,22 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			}
 			valURL = extractGoogleValidationURL(body, caFallbackURL)
 		}
+		if tier == "PRO" {
+			refreshMu.Lock()
+			tokModels := accessToken
+			refreshMu.Unlock()
+			if refined := qs.classifyProVsTrialFromModels(ctx, tokModels, projectID); refined != "" {
+				tier = refined
+				tierVerified = true
+			} else if strings.EqualFold(strings.TrimSpace(cred.Tier), "PRO_TRIAL") {
+				// Preserve known PRO_TRIAL disambiguation if fetchAvailableModels also returned 403/error on a generic g1-pro-tier response
+				tier = "PRO_TRIAL"
+			}
+		}
 		q := AccountQuota{
 			Email:           email,
 			Tier:            tier,
+			TierVerified:    tierVerified,
 			AICreditsAmount: aiCreditsAmt,
 			AICreditsMinUse: aiCreditsMinUse,
 			ProjectID:       projectID,
@@ -729,7 +837,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			LastUpdated:     time.Now().UTC(),
 		}
 		qs.Set(q)
-		return q, fmt.Errorf("quota forbidden (403) for %s", email)
+		return q, fmt.Errorf("%w for %s", ErrQuotaForbidden, email)
 	}
 	if statusCode != http.StatusOK {
 		return AccountQuota{}, fmt.Errorf("retrieveUserQuotaSummary HTTP %d: %s", statusCode, strings.TrimSpace(string(body)))
@@ -842,8 +950,17 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			return AccountQuota{}, ctx.Err()
 		case <-time.After(backoff):
 		}
-		_, _, _ = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", accessToken, caReq)
-		rCode, rBody, rErr := qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", accessToken, map[string]any{"project": projectID})
+		refreshMu.Lock()
+		tokRetry := accessToken
+		refreshMu.Unlock()
+		rCAStatus, rCABody, rCAErr := qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", tokRetry, caReq)
+		if rCAErr == nil && rCAStatus == http.StatusOK && (liveTier == "" || strings.EqualFold(liveTier, "FREE")) {
+			if applyLoadCodeAssistBody(rCABody) && liveTier != "" {
+				tier = liveTier
+				tierVerified = true
+			}
+		}
+		rCode, rBody, rErr := qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", tokRetry, map[string]any{"project": projectID})
 		if rErr == nil && rCode == http.StatusOK {
 			fetchedNow = time.Now().UTC()
 			if rWk, rFh, rCwk, rCfh, rWkRst, rFhRst, rCwkRst, rCfhRst, rHasWk, rHasFh, rHasCwk, rHasCfh, rDesc, err2 := parseBuckets(rBody, fetchedNow); err2 == nil && (rHasWk || rHasFh) {
@@ -860,12 +977,48 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 	}
 
 	hasClaude := hasCwk || hasCfh
+	lowGemDesc := strings.ToLower(gemDesc)
+	hasPaidGeminiModels := strings.Contains(lowGemDesc, "carbon") || strings.Contains(lowGemDesc, "neon")
+
+	// Cross-check both degraded loadCodeAssist shapes (Shape A paidTier=free-tier and Shape B paidTier=null, currentTier=free-tier)
+	// against live paid quota buckets from retrieveUserQuotaSummary: genuine FREE accounts only receive gemini-weekly (never gemini-5h,
+	// never Claude·GPT, never Carbon/Neon). Reject transient false FREE downgrades (and self-heal previously mislabeled accounts
+	// whenever Claude·GPT or Carbon/Neon buckets are returned) so ULTRA/PRO accounts are never falsely downgraded or evacuated!
+	knownPaidTier := ClassifyLivePaidTier("", cred.Tier)
+	if knownPaidTier == "" {
+		if prev, ok := qs.Get(email); ok {
+			knownPaidTier = ClassifyLivePaidTier("", prev.Tier)
+		}
+	}
+	explicitlyStoredFree := knownPaidTier == "" && strings.EqualFold(strings.TrimSpace(cred.Tier), "FREE")
+	shouldCrossCheckPaid := hasPaidGeminiModels || (!explicitlyStoredFree && (hasClaude || (hasFh && knownPaidTier != "")))
+	if strings.EqualFold(tier, "FREE") && shouldCrossCheckPaid {
+		refreshMu.Lock()
+		tokProbe := accessToken
+		refreshMu.Unlock()
+		if ctx.Err() == nil {
+			rCAStatus, rCABody, rCAErr := qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", tokProbe, caReq)
+			if rCAErr == nil && rCAStatus == http.StatusOK && applyLoadCodeAssistBody(rCABody) && liveTier != "" && !strings.EqualFold(liveTier, "FREE") {
+				tier = liveTier
+				tierVerified = true
+			}
+		}
+		if strings.EqualFold(tier, "FREE") && (knownPaidTier != "" || hasPaidGeminiModels || (!explicitlyStoredFree && hasClaude)) {
+			fallbackPaid := knownPaidTier
+			if fallbackPaid == "" {
+				fallbackPaid = "PRO"
+			}
+			tier = fallbackPaid
+			tierVerified = false
+		}
+	}
+
 	// Deterministic Jio / Trial Pro detection: even if loadCodeAssist returned generic "Google AI Pro",
 	// a Pro account that has 5h+weekly Gemini buckets restricted ONLY to Hydrogen (no Carbon, no Neon, no Claude group) is PRO_TRIAL!
 	if tier == "PRO" && hasWk && hasFh && !hasClaude && gemDesc != "" {
-		lowDesc := strings.ToLower(gemDesc)
-		if strings.Contains(lowDesc, "hydrogen") && !strings.Contains(lowDesc, "carbon") && !strings.Contains(lowDesc, "neon") {
+		if strings.Contains(lowGemDesc, "hydrogen") && !hasPaidGeminiModels {
 			tier = "PRO_TRIAL"
+			tierVerified = true
 		}
 	}
 
@@ -906,6 +1059,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 	out := AccountQuota{
 		Email:                  email,
 		Tier:                   tier,
+		TierVerified:           tierVerified,
 		WeeklyFraction:         wk,
 		FiveHourFraction:       fh,
 		ClaudeWeeklyFraction:   cwk,
@@ -1024,6 +1178,90 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func (qs *QuotaStore) classifyProVsTrialFromModels(ctx context.Context, accessToken string, projectID string) string {
+	if strings.TrimSpace(accessToken) == "" {
+		return ""
+	}
+	proj := strings.TrimSpace(projectID)
+	if proj == "" {
+		proj = "aicode-consumers"
+	}
+	code, body, err := qs.postCloudCode(ctx, "/v1internal:fetchAvailableModels", accessToken, map[string]any{"project": proj})
+	if err != nil || code != http.StatusOK {
+		return ""
+	}
+	var resp struct {
+		Models map[string]struct {
+			Disabled bool `json:"disabled"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(body, &resp) != nil || len(resp.Models) == 0 {
+		return ""
+	}
+	hasHydrogen := false
+	hasEnabledPaid := false
+	hasDisabledPaid := false
+	hasOtherEnabledAdvanced := false
+	for key, meta := range resp.Models {
+		trimmed := strings.TrimSpace(key)
+		low := strings.ToLower(trimmed)
+		if low == "" {
+			continue
+		}
+		isDisabled := meta.Disabled || strings.HasSuffix(low, "-disabled")
+		baseKey := trimmed
+		if len(trimmed) > len("-disabled") && strings.HasSuffix(low, "-disabled") {
+			baseKey = trimmed[:len(trimmed)-len("-disabled")]
+		}
+		if strings.Contains(low, "hydrogen") && !isDisabled {
+			hasHydrogen = true
+		}
+		if isBlockedOnProTrial(baseKey) {
+			if isDisabled {
+				hasDisabledPaid = true
+			} else {
+				hasEnabledPaid = true
+			}
+			continue
+		}
+		if !isDisabled && !strings.Contains(low, "hydrogen") && !strings.Contains(low, "flash") &&
+			!strings.Contains(low, "lite") && !strings.Contains(low, "embedding") && !strings.Contains(low, "tab") &&
+			!strings.Contains(low, "2.5") && !strings.Contains(low, "2.0") && !strings.Contains(low, "1.5") {
+			hasOtherEnabledAdvanced = true
+		}
+	}
+	if hasEnabledPaid {
+		return "PRO"
+	}
+	if hasDisabledPaid || (hasHydrogen && !hasOtherEnabledAdvanced) {
+		return "PRO_TRIAL"
+	}
+	return ""
+}
+
+func classifyExplicitPaidIneligibleTier(name string, id string, upgradeText string) string {
+	comb := strings.ToUpper(strings.TrimSpace(name + " " + id))
+	if comb == "" {
+		return ""
+	}
+	if strings.Contains(comb, "FREE") || strings.Contains(comb, "STARTER") || strings.Contains(comb, "PLUS") {
+		return ""
+	}
+	switch {
+	case strings.Contains(comb, "ULTRA"):
+		return "ULTRA"
+	case strings.Contains(comb, "TRIAL"):
+		return "PRO_TRIAL"
+	case strings.Contains(comb, "PRO") || strings.Contains(comb, "STANDARD") || strings.Contains(comb, "ENTERPRISE"):
+		if strings.Contains(strings.ToUpper(upgradeText), "TRIAL") {
+			return "PRO_TRIAL"
+		}
+		return "PRO"
+	default:
+		return ""
+	}
 }
 
 func normalizeTierName(name string, id string) string {

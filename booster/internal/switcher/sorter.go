@@ -14,6 +14,7 @@ import (
 type AccountQuota struct {
 	Email                  string    `json:"email"`
 	Tier                   string    `json:"tier,omitempty"`
+	TierVerified           bool      `json:"-"`
 	WeeklyFraction         float64   `json:"weekly_fraction"`
 	FiveHourFraction       float64   `json:"five_hour_fraction"`
 	ClaudeWeeklyFraction   float64   `json:"claude_weekly_fraction"`
@@ -123,6 +124,7 @@ type Candidate struct {
 	LastUpdated            time.Time `json:"last_updated,omitempty"`
 	IsActive               bool      `json:"is_active"`
 	Eligible               bool      `json:"eligible"`
+	IsForbidden            bool      `json:"is_forbidden,omitempty"`
 	SkipReason             string    `json:"skip_reason,omitempty"`
 	ValidationURL          string    `json:"validation_url,omitempty"`
 	runwayTier             int
@@ -526,6 +528,10 @@ func BuildAccountViewsForPool(
 			}
 		}
 
+		qStatus := q.Status
+		if (q.IsForbidden || q.TosBlocked) && strings.TrimSpace(qStatus) == "" {
+			qStatus = "Forbidden"
+		}
 		cand := Candidate{
 			Email:                  email,
 			Tier:                   tier,
@@ -541,7 +547,7 @@ func BuildAccountViewsForPool(
 			MinModelFraction:       minMod,
 			AICreditsAmount:        q.AICreditsAmount,
 			AICreditsMinUse:        q.AICreditsMinUse,
-			QuotaStatus:            q.Status,
+			QuotaStatus:            qStatus,
 			WeeklyReset:            q.WeeklyReset,
 			FiveHourReset:          q.FiveHourReset,
 			ClaudeWeeklyReset:      q.ClaudeWeeklyReset,
@@ -549,6 +555,7 @@ func BuildAccountViewsForPool(
 			LastUpdated:            q.LastUpdated,
 			IsActive:               email == activeNorm,
 			Eligible:               true,
+			IsForbidden:            q.IsForbidden || q.TosBlocked,
 			ValidationURL:          q.ValidationURL,
 		}
 
@@ -672,4 +679,141 @@ func RankCandidatesForPoolAndModels(
 		return lessFn(fallback[i], fallback[j])
 	})
 	return fallback
+}
+
+// FilterCandidatesAboveRuntimeExit filters an ordered candidate slice against the live workload's window-separated
+// (Weekly, 5h) exit thresholds so auto-switches never select a candidate whose 5h pool would immediately re-trigger
+// EvaluateAutoSwitchTriggerWithContext on the next tick (Ping-Pong), falling back to highest-margin ordering if none clear it.
+func FilterCandidatesAboveRuntimeExit(
+	ranked []Candidate,
+	quotas map[string]AccountQuota,
+	cfg Config,
+	activeModelPool string,
+	activeAgents int,
+	activeSubagents int,
+	maxPromptTokens int,
+	now time.Time,
+) []Candidate {
+	return FilterCandidatesAboveRuntimeExitForModels(ranked, quotas, cfg, activeModelPool, nil, activeAgents, activeSubagents, maxPromptTokens, now)
+}
+
+// FilterCandidatesAboveRuntimeExitForModels applies window-separated (Weekly, 5h) runtime exit filtering while strictly
+// preserving model-compatible candidates ahead of incompatible tail fallbacks (e.g. PRO_TRIAL or 404 cohort accounts),
+// honoring mega-context Last-Mile Drain floors from ComputePoolWindowThresholds, and sorting all-below-burst fallbacks
+// by highest remaining window runway relative to (wkThr, fhThr).
+func FilterCandidatesAboveRuntimeExitForModels(
+	ranked []Candidate,
+	quotas map[string]AccountQuota,
+	cfg Config,
+	activeModelPool string,
+	requiredModels []string,
+	activeAgents int,
+	activeSubagents int,
+	maxPromptTokens int,
+	now time.Time,
+) []Candidate {
+	if len(ranked) <= 1 {
+		return ranked
+	}
+	if activeAgents <= 1 && activeSubagents <= 0 && maxPromptTokens < 150000 {
+		return ranked
+	}
+	pool := ResolveEffectivePool(cfg.QuotaPoolMode, activeModelPool)
+
+	quotaForCandidate := func(c Candidate) AccountQuota {
+		if quotas != nil {
+			if cq, ok := quotas[strings.ToLower(strings.TrimSpace(c.Email))]; ok {
+				return cq
+			}
+		}
+		return AccountQuota{
+			Email:                  c.Email,
+			Tier:                   c.Tier,
+			WeeklyFraction:         c.WeeklyFraction,
+			FiveHourFraction:       c.FiveHourFraction,
+			ClaudeWeeklyFraction:   c.ClaudeWeeklyFraction,
+			ClaudeFiveHourFraction: c.ClaudeFiveHourFraction,
+			HasClaudeQuota:         c.HasClaudeQuota,
+			WeeklyReset:            c.WeeklyReset,
+			FiveHourReset:          c.FiveHourReset,
+			ClaudeWeeklyReset:      c.ClaudeWeeklyReset,
+			ClaudeFiveHourReset:    c.ClaudeFiveHourReset,
+		}
+	}
+
+	windowMargin := func(c Candidate) float64 {
+		cq := quotaForCandidate(c)
+		wkThr, fhThr := ComputePoolWindowThresholds(c.Tier, cq, true, pool, cfg, activeAgents, activeSubagents, maxPromptTokens, now)
+		switch pool {
+		case PoolModeClaude:
+			return math.Min(c.ClaudeWeeklyFraction-wkThr, c.ClaudeFiveHourFraction-fhThr)
+		case PoolModeBoth:
+			gemMin := math.Min(c.WeeklyFraction-wkThr, c.FiveHourFraction-fhThr)
+			cldMin := math.Min(c.ClaudeWeeklyFraction-wkThr, c.ClaudeFiveHourFraction-fhThr)
+			return math.Min(gemMin, cldMin)
+		default:
+			return math.Min(c.WeeklyFraction-wkThr, c.FiveHourFraction-fhThr)
+		}
+	}
+
+	filterGroup := func(group []Candidate) []Candidate {
+		if len(group) <= 1 {
+			return group
+		}
+		var withCushion []Candidate
+		var strictAbove []Candidate
+		for _, c := range group {
+			m := windowMargin(c)
+			if m > 0.02 {
+				withCushion = append(withCushion, c)
+			}
+			if m > 0.0 {
+				strictAbove = append(strictAbove, c)
+			}
+		}
+		if len(withCushion) > 0 {
+			return withCushion
+		}
+		if len(strictAbove) > 0 {
+			return strictAbove
+		}
+		fallback := append([]Candidate(nil), group...)
+		sort.SliceStable(fallback, func(i, j int) bool {
+			ti := effectiveTierRank(fallback[i].Tier, cfg.PreferUltra)
+			tj := effectiveTierRank(fallback[j].Tier, cfg.PreferUltra)
+			if ti != tj {
+				return ti > tj
+			}
+			mi, mj := windowMargin(fallback[i]), windowMargin(fallback[j])
+			if math.Abs(mi-mj) > 1e-6 {
+				return mi > mj
+			}
+			return false
+		})
+		return fallback
+	}
+
+	if len(requiredModels) > 0 && quotas != nil {
+		var compat, incompat []Candidate
+		for _, c := range ranked {
+			q, ok := quotas[strings.ToLower(strings.TrimSpace(c.Email))]
+			if !ok || q.SupportsRequiredModels(requiredModels) {
+				compat = append(compat, c)
+			} else {
+				incompat = append(incompat, c)
+			}
+		}
+		if len(compat) > 0 {
+			filteredCompat := filterGroup(compat)
+			if len(incompat) == 0 {
+				return filteredCompat
+			}
+			out := make([]Candidate, 0, len(filteredCompat)+len(incompat))
+			out = append(out, filteredCompat...)
+			out = append(out, filterGroup(incompat)...)
+			return out
+		}
+	}
+
+	return filterGroup(ranked)
 }

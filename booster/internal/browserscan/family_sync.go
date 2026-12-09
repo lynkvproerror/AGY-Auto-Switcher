@@ -2,6 +2,7 @@ package browserscan
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,14 +12,18 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"as-oauth-booster/internal/vault"
 )
 
 var (
-	reEmailInPage   = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10})`)
-	reWizMember     = regexp.MustCompile(`(?i)"([a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10}))"\s*\]\s*,\s*([0-9]+)`)
-	reSignedInLabel = regexp.MustCompile(`(?i)(?:Tài khoản Google|Google Account)[^"<>]{0,80}\(([a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10}))\)`)
+	reEmailInPage      = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10})`)
+	reWizMember        = regexp.MustCompile(`(?i)"([a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10}))"\s*\]\s*,\s*([0-9]+)`)
+	reSignedInLabel    = regexp.MustCompile(`(?i)(?:Tài khoản Google|Google Account)[^"<>]{0,80}\(([a-z0-9._%+\-]+@(?:gmail\.com|googlemail\.com|[a-z0-9.\-]+\.[a-z]{2,10}))\)`)
+	reUnicodeHexPrefix = regexp.MustCompile(`(?i)^(?:\\?u00[0-9a-f]{2}|%3d|%22)+`)
+	reGaiaMemberAnchor = regexp.MustCompile(`(?is)/?family/member/g/([0-9]{15,25})["'?][^>]*>(.*?)</a>`)
+	reGaiaMemberHref   = regexp.MustCompile(`(?i)/?family/member/g/([0-9]{15,25})`)
 )
 
 // FamilyPageResult captures the parsed live Google Family state for a specific signed-in account.
@@ -27,6 +32,8 @@ type FamilyPageResult struct {
 	Role            string   `json:"role"` // "owner", "member", "individual", or ""
 	OwnerEmail      string   `json:"owner_email,omitempty"`
 	MemberEmails    []string `json:"member_emails,omitempty"`
+	MemberGaiaIDs   []string `json:"member_gaia_ids,omitempty"`
+	TotalMembers    int      `json:"total_members,omitempty"`
 	Unauthenticated bool     `json:"unauthenticated,omitempty"`
 }
 
@@ -40,25 +47,73 @@ type FamilySyncSummary struct {
 	Note            string    `json:"note,omitempty"`
 }
 
-func isLikelyRealAccountEmail(em string) bool {
+var vietRuneFold = strings.NewReplacer(
+	"à", "a", "á", "a", "ả", "a", "ã", "a", "ạ", "a",
+	"ă", "a", "ằ", "a", "ắ", "a", "ẳ", "a", "ẵ", "a", "ặ", "a",
+	"â", "a", "ầ", "a", "ấ", "a", "ẩ", "a", "ẫ", "a", "ậ", "a",
+	"è", "e", "é", "e", "ẻ", "e", "ẽ", "e", "ẹ", "e",
+	"ê", "e", "ề", "e", "ế", "e", "ể", "e", "ễ", "e", "ệ", "e",
+	"ì", "i", "í", "i", "ỉ", "i", "ĩ", "i", "ị", "i",
+	"ò", "o", "ó", "o", "ỏ", "o", "õ", "o", "ọ", "o",
+	"ô", "o", "ồ", "o", "ố", "o", "ổ", "o", "ỗ", "o", "ộ", "o",
+	"ơ", "o", "ờ", "o", "ớ", "o", "ở", "o", "ỡ", "o", "ợ", "o",
+	"ù", "u", "ú", "u", "ủ", "u", "ũ", "u", "ụ", "u",
+	"ư", "u", "ừ", "u", "ứ", "u", "ử", "u", "ữ", "u", "ự", "u",
+	"ỳ", "y", "ý", "y", "ỷ", "y", "ỹ", "y", "ỵ", "y",
+	"đ", "d",
+)
+
+func foldVietnameseASCII(s string) string {
+	low := vietRuneFold.Replace(strings.ToLower(s))
+	var b strings.Builder
+	b.Grow(len(low))
+	for _, r := range low {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func cleanCandidateEmail(em string) string {
 	e := strings.ToLower(strings.TrimSpace(em))
+	e = reUnicodeHexPrefix.ReplaceAllString(e, "")
+	return strings.Trim(e, ". \t\r\n\"'<>=")
+}
+
+func isLikelyRealAccountEmail(em string) bool {
+	e := cleanCandidateEmail(em)
 	if e == "" || !strings.Contains(e, "@") {
 		return false
 	}
-	for _, badSuffix := range []string{".png", ".jpg", ".jpeg", ".svg", ".webp", ".js", ".css", "@google.com", "@gstatic.com"} {
+	for _, badSuffix := range []string{
+		".png", ".jpg", ".jpeg", ".svg", ".webp", ".js", ".css",
+		"@google.com", "@gstatic.com",
+		"@group.calendar.google.com", "@calendar.google.com", "@resource.calendar.google.com",
+		"@noreply.google.com", "@accounts.google.com",
+	} {
 		if strings.HasSuffix(e, badSuffix) {
 			return false
 		}
+	}
+	if strings.HasPrefix(e, "family") && strings.Contains(e, "calendar.google.com") {
+		return false
 	}
 	return true
 }
 
 // ParseGoogleFamilyPage classifies a Google Family page DOM/HTML snapshot into "owner", "member", "individual", or unauthenticated.
 func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, rawHTML string) FamilyPageResult {
-	self := strings.ToLower(strings.TrimSpace(selfEmail))
+	return ParseGoogleFamilyPageWithGaia(selfEmail, finalURL, innerText, rawHTML, nil)
+}
+
+// ParseGoogleFamilyPageWithGaia classifies a Google Family page DOM/HTML snapshot and maps `/family/member/g/<gaia_id>` links using gaiaToEmail.
+func ParseGoogleFamilyPageWithGaia(selfEmail string, finalURL string, innerText string, rawHTML string, gaiaToEmail map[string]string) FamilyPageResult {
+	self := cleanCandidateEmail(selfEmail)
 	if self == "" {
 		if m := reSignedInLabel.FindStringSubmatch(rawHTML); len(m) >= 2 {
-			self = strings.ToLower(strings.TrimSpace(m[1]))
+			self = cleanCandidateEmail(m[1])
 		}
 	}
 	res := FamilyPageResult{SelfEmail: self}
@@ -71,32 +126,32 @@ func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, 
 		return res
 	}
 
-	txtLow := strings.ToLower(innerText)
-	hasDeleteGroup := strings.Contains(txtLow, "xóa nhóm gia đình") ||
-		strings.Contains(txtLow, "delete family group") ||
-		strings.Contains(txtLow, "gửi lời mời") ||
-		strings.Contains(txtLow, "send invitations")
-	hasLeaveGroup := strings.Contains(txtLow, "rời khỏi nhóm gia đình") ||
-		strings.Contains(txtLow, "leave family group")
-	hasManagerLabel := strings.Contains(txtLow, "người quản lý gia đình") ||
-		strings.Contains(txtLow, "family manager")
+	foldedTxt := foldVietnameseASCII(innerText)
+	hasDeleteGroup := strings.Contains(foldedTxt, "xoa nhom gia dinh") ||
+		strings.Contains(foldedTxt, "delete family group") ||
+		strings.Contains(foldedTxt, "gui loi moi") ||
+		strings.Contains(foldedTxt, "send invitations")
+	hasLeaveGroup := strings.Contains(foldedTxt, "roi khoi nhom gia dinh") ||
+		strings.Contains(foldedTxt, "leave family group")
+	hasManagerLabel := strings.Contains(foldedTxt, "nguoi quan ly gia dinh") ||
+		strings.Contains(foldedTxt, "family manager")
 	hasCreatePrompt := strings.Contains(uLow, "/family/create") ||
 		strings.Contains(uLow, "families.google") ||
-		strings.Contains(txtLow, "tạo nhóm gia đình") ||
-		strings.Contains(txtLow, "create a family group") ||
-		strings.Contains(txtLow, "bắt đầu sử dụng nhóm gia đình")
+		strings.Contains(foldedTxt, "tao nhom gia dinh") ||
+		strings.Contains(foldedTxt, "create a family group") ||
+		strings.Contains(foldedTxt, "bat dau su dung nhom gia dinh")
 
 	if !hasDeleteGroup && !hasLeaveGroup && !hasManagerLabel && hasCreatePrompt {
 		res.Role = "individual"
 		return res
 	}
 
-	// Extract emails & manager markers from both visible lines and Wiz AF_initDataCallback HTML
+	// Extract emails & manager markers from Wiz AF_initDataCallback HTML, Gaia ID anchors, and visible text
 	allEmailsSet := map[string]bool{}
 	var wizardOwner string
 
 	for _, m := range reWizMember.FindAllStringSubmatch(rawHTML, -1) {
-		em := strings.ToLower(strings.TrimSpace(m[1]))
+		em := cleanCandidateEmail(m[1])
 		roleCode := strings.TrimSpace(m[2])
 		if !isLikelyRealAccountEmail(em) {
 			continue
@@ -108,9 +163,47 @@ func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, 
 	}
 
 	for _, rawEm := range reEmailInPage.FindAllString(innerText+"\n"+rawHTML, -1) {
-		em := strings.ToLower(strings.TrimSpace(rawEm))
+		em := cleanCandidateEmail(rawEm)
 		if isLikelyRealAccountEmail(em) {
 			allEmailsSet[em] = true
+		}
+	}
+
+	// Parse `/family/member/g/<gaia_id>` links so members whose Gmail is hidden on family/details still resolve via gaiaToEmail!
+	gaiaOrder := []string{}
+	gaiaSeen := map[string]bool{}
+	var gaiaOwnerEmail string
+	var ownerGaiaID string
+
+	for _, gm := range reGaiaMemberAnchor.FindAllStringSubmatch(rawHTML, -1) {
+		gid := strings.TrimSpace(gm[1])
+		anchorFold := foldVietnameseASCII(gm[2])
+		if gid == "" {
+			continue
+		}
+		if !gaiaSeen[gid] {
+			gaiaSeen[gid] = true
+			gaiaOrder = append(gaiaOrder, gid)
+		}
+		isMgrAnchor := strings.Contains(anchorFold, "nguoi quan ly gia dinh") || strings.Contains(anchorFold, "family manager")
+		if isMgrAnchor && ownerGaiaID == "" {
+			ownerGaiaID = gid
+		}
+		if mapped := cleanCandidateEmail(gaiaToEmail[gid]); isLikelyRealAccountEmail(mapped) {
+			allEmailsSet[mapped] = true
+			if isMgrAnchor && gaiaOwnerEmail == "" {
+				gaiaOwnerEmail = mapped
+			}
+		}
+	}
+	for _, gm := range reGaiaMemberHref.FindAllStringSubmatch(rawHTML, -1) {
+		gid := strings.TrimSpace(gm[1])
+		if gid != "" && !gaiaSeen[gid] {
+			gaiaSeen[gid] = true
+			gaiaOrder = append(gaiaOrder, gid)
+		}
+		if mapped := cleanCandidateEmail(gaiaToEmail[gid]); isLikelyRealAccountEmail(mapped) {
+			allEmailsSet[mapped] = true
 		}
 	}
 
@@ -118,11 +211,11 @@ func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, 
 	lines := strings.Split(innerText, "\n")
 	textOwner := ""
 	for idx, line := range lines {
-		ll := strings.ToLower(strings.TrimSpace(line))
-		if strings.Contains(ll, "người quản lý gia đình") || strings.Contains(ll, "family manager") {
+		ll := foldVietnameseASCII(strings.TrimSpace(line))
+		if strings.Contains(ll, "nguoi quan ly gia dinh") || strings.Contains(ll, "family manager") {
 			for back := idx; back >= 0 && back >= idx-3; back-- {
 				if found := reEmailInPage.FindString(lines[back]); found != "" {
-					em := strings.ToLower(strings.TrimSpace(found))
+					em := cleanCandidateEmail(found)
 					if isLikelyRealAccountEmail(em) {
 						textOwner = em
 						break
@@ -130,8 +223,8 @@ func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, 
 				}
 			}
 			if textOwner == "" && idx >= 1 {
-				prevLine := strings.ToLower(lines[idx-1])
-				if strings.Contains(prevLine, "(bạn)") || strings.Contains(prevLine, "(you)") {
+				prevLine := foldVietnameseASCII(lines[idx-1])
+				if strings.Contains(prevLine, "(ban)") || strings.Contains(prevLine, "(you)") {
 					textOwner = self
 				}
 			}
@@ -140,6 +233,9 @@ func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, 
 	}
 
 	ownerEm := wizardOwner
+	if ownerEm == "" {
+		ownerEm = gaiaOwnerEmail
+	}
 	if ownerEm == "" {
 		ownerEm = textOwner
 	}
@@ -157,7 +253,6 @@ func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, 
 		res.Role = "member"
 		res.OwnerEmail = ownerEm
 	case hasManagerLabel:
-		// Has family page with manager label: check if "(Bạn)" / "(You)" precedes manager label
 		res.Role = "owner"
 		res.OwnerEmail = self
 	default:
@@ -176,6 +271,24 @@ func ParseGoogleFamilyPage(selfEmail string, finalURL string, innerText string, 
 	}
 	sort.Strings(members)
 	res.MemberEmails = members
+
+	var memGaias []string
+	for _, gid := range gaiaOrder {
+		if gid == ownerGaiaID {
+			continue
+		}
+		if mapped := cleanCandidateEmail(gaiaToEmail[gid]); mapped != "" && (mapped == res.OwnerEmail || (res.Role == "owner" && mapped == self)) {
+			continue
+		}
+		memGaias = append(memGaias, gid)
+	}
+	res.MemberGaiaIDs = memGaias
+
+	nonOwnerCount := len(members)
+	if len(memGaias) > nonOwnerCount {
+		nonOwnerCount = len(memGaias)
+	}
+	res.TotalMembers = 1 + nonOwnerCount
 	return res
 }
 
@@ -242,12 +355,25 @@ func ApplyFamilySyncResults(store *vault.MultiStore, results []FamilyPageResult)
 			ownerEm := r.SelfEmail
 			activeMemSet := make(map[string]bool, len(r.MemberEmails))
 			for _, m := range r.MemberEmails {
-				activeMemSet[strings.ToLower(strings.TrimSpace(m))] = true
+				em := cleanCandidateEmail(m)
+				if isLikelyRealAccountEmail(em) && em != ownerEm {
+					activeMemSet[em] = true
+				}
 			}
 
-			ownerNote := fmt.Sprintf("Chủ Fam (%d/6 thành viên)", 1+len(r.MemberEmails))
-			if len(r.MemberEmails) > 0 {
-				ownerNote = fmt.Sprintf("Chủ Fam (%d/6 · share: %s)", 1+len(r.MemberEmails), strings.Join(r.MemberEmails, ", "))
+			var cleanMemList []string
+			for m := range activeMemSet {
+				cleanMemList = append(cleanMemList, m)
+			}
+			sort.Strings(cleanMemList)
+
+			totalCount := r.TotalMembers
+			if totalCount < 1+len(cleanMemList) {
+				totalCount = 1 + len(cleanMemList)
+			}
+			ownerNote := fmt.Sprintf("Chủ Fam (%d/6 thành viên)", totalCount)
+			if len(cleanMemList) > 0 {
+				ownerNote = fmt.Sprintf("Chủ Fam (%d/6 · share: %s)", totalCount, strings.Join(cleanMemList, ", "))
 			}
 			if _, ok := credByEmail[ownerEm]; ok {
 				if chg, sErr := store.SetAccountFamilyInfo(ownerEm, "owner", "", ownerNote, true); sErr == nil && chg {
@@ -266,20 +392,155 @@ func ApplyFamilySyncResults(store *vault.MultiStore, results []FamilyPageResult)
 			}
 
 			// Revoke stale member links for any store account previously claiming ownerEm as its FamilyOwner
-			// that is NO LONGER in ownerEm's live family roster!
-			for storeEm, existing := range credByEmail {
-				if storeEm == ownerEm || activeMemSet[storeEm] {
-					continue
-				}
-				if strings.EqualFold(existing.FamilyOwner, ownerEm) {
-					if chg, sErr := store.SetAccountFamilyInfo(storeEm, "", "", "", true); sErr == nil && chg {
-						updated++
+			// that is NO LONGER in ownerEm's live family roster (only when all member emails in roster were resolved!)
+			allRosterEmailsKnown := len(r.MemberGaiaIDs) == 0 || len(cleanMemList) >= len(r.MemberGaiaIDs)
+			if allRosterEmailsKnown {
+				for storeEm, existing := range credByEmail {
+					if storeEm == ownerEm || activeMemSet[storeEm] {
+						continue
+					}
+					if strings.EqualFold(existing.FamilyOwner, ownerEm) {
+						if chg, sErr := store.SetAccountFamilyInfo(storeEm, "", "", "", true); sErr == nil && chg {
+							updated++
+						}
 					}
 				}
 			}
 		}
 	}
 	return updated
+}
+
+func decodeJWTSubEmail(idToken string) (sub string, email string) {
+	parts := strings.Split(strings.TrimSpace(idToken), ".")
+	if len(parts) < 2 {
+		return "", ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", ""
+	}
+	var claims struct {
+		Sub   string `json:"sub"`
+		Email string `json:"email"`
+	}
+	if json.Unmarshal(raw, &claims) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(claims.Sub), cleanCandidateEmail(claims.Email)
+}
+
+func (sc *Scanner) collectKnownGaiaEmails(browsers []BrowserSpec) map[string]string {
+	out := make(map[string]string)
+	if sc.cfg.Store != nil {
+		for _, dir := range sc.cfg.Store.StoreDirs() {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+					continue
+				}
+				raw, rErr := os.ReadFile(filepath.Join(dir, ent.Name()))
+				if rErr != nil {
+					continue
+				}
+				var obj struct {
+					Email   string `json:"email"`
+					IDToken string `json:"id_token"`
+				}
+				if json.Unmarshal(raw, &obj) == nil && obj.IDToken != "" {
+					sub, em := decodeJWTSubEmail(obj.IDToken)
+					if em == "" {
+						em = cleanCandidateEmail(obj.Email)
+					}
+					if sub != "" && isLikelyRealAccountEmail(em) {
+						out[sub] = em
+					}
+				}
+			}
+		}
+	}
+	for _, b := range browsers {
+		if strings.TrimSpace(b.UserDataDir) == "" {
+			continue
+		}
+		var profDirs []string
+		if rawLS, err := os.ReadFile(filepath.Join(b.UserDataDir, "Local State")); err == nil {
+			var ls struct {
+				Profile struct {
+					InfoCache map[string]struct {
+						GaiaID   string `json:"gaia_id"`
+						UserName string `json:"user_name"`
+					} `json:"info_cache"`
+				} `json:"profile"`
+			}
+			if json.Unmarshal(rawLS, &ls) == nil {
+				for pd, ic := range ls.Profile.InfoCache {
+					profDirs = append(profDirs, pd)
+					gid := strings.TrimSpace(ic.GaiaID)
+					em := cleanCandidateEmail(ic.UserName)
+					if gid != "" && isLikelyRealAccountEmail(em) {
+						out[gid] = em
+					}
+				}
+			}
+		}
+		for _, pd := range profDirs {
+			rawPref, err := os.ReadFile(filepath.Join(b.UserDataDir, pd, "Preferences"))
+			if err != nil {
+				continue
+			}
+			var pref struct {
+				AccountInfo []struct {
+					Gaia  string `json:"gaia"`
+					Email string `json:"email"`
+				} `json:"account_info"`
+			}
+			if json.Unmarshal(rawPref, &pref) == nil {
+				for _, ai := range pref.AccountInfo {
+					gid := strings.TrimSpace(ai.Gaia)
+					em := cleanCandidateEmail(ai.Email)
+					if gid != "" && isLikelyRealAccountEmail(em) {
+						out[gid] = em
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// RunPeriodicFamilySync runs non-intrusive silent background Family synchronization at a regular interval
+// without ever launching new browser windows (0 window flicker).
+func (sc *Scanner) RunPeriodicFamilySync(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 3 * time.Minute
+	}
+	initTimer := time.NewTimer(15 * time.Second)
+	select {
+	case <-ctx.Done():
+		initTimer.Stop()
+		return
+	case <-initTimer.C:
+		sCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		_, _ = sc.SyncFamilyRolesWithOptions(sCtx, false)
+		cancel()
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+			_, _ = sc.SyncFamilyRolesWithOptions(sCtx, false)
+			cancel()
+		}
+	}
 }
 
 func readBrowserDevToolsEndpoint(userDataDir string) (hostPort string, wsPath string, ok bool) {
@@ -410,12 +671,14 @@ func (sc *Scanner) SyncFamilyRolesWithOptions(ctx context.Context, allowLaunch b
 		credMap[strings.ToLower(strings.TrimSpace(c.Email))] = true
 	}
 
+	gaiaMap := sc.collectKnownGaiaEmails(browsers)
 	var pageResults []FamilyPageResult
 	checked := 0
 	resolved := make(map[string]bool)
 
 	if !allowLaunch {
-		// 100% SILENT MODE: Only inspect already-open BrowserContexts via background CDP tabs (ZERO new windows!)
+		// 100% SILENT MODE: Inspect all already-open BrowserContexts (including default "" context + Target.getBrowserContexts)
+		// via background CDP tabs (`background: true`) with ZERO new browser windows!
 		var cur struct {
 			TargetInfos []struct {
 				TargetID         string `json:"targetId"`
@@ -427,9 +690,20 @@ func (sc *Scanner) SyncFamilyRolesWithOptions(ctx context.Context, allowLaunch b
 		seenCtx := make(map[string]bool)
 		var ctxIDs []string
 		for _, ti := range cur.TargetInfos {
-			if ti.Type == "page" && ti.BrowserContextID != "" && !seenCtx[ti.BrowserContextID] {
+			if ti.Type == "page" && !seenCtx[ti.BrowserContextID] {
 				seenCtx[ti.BrowserContextID] = true
 				ctxIDs = append(ctxIDs, ti.BrowserContextID)
+			}
+		}
+		var bcResp struct {
+			BrowserContextIDs []string `json:"browserContextIds"`
+		}
+		if client.call(ctx, "Target.getBrowserContexts", "", nil, &bcResp) == nil {
+			for _, bcID := range bcResp.BrowserContextIDs {
+				if bcID != "" && !seenCtx[bcID] {
+					seenCtx[bcID] = true
+					ctxIDs = append(ctxIDs, bcID)
+				}
 			}
 		}
 
@@ -437,7 +711,7 @@ func (sc *Scanner) SyncFamilyRolesWithOptions(ctx context.Context, allowLaunch b
 			if ctx.Err() != nil {
 				break
 			}
-			res, ok := sc.inspectBrowserContextFamilySilently(ctx, client, bcID, idx)
+			res, ok := sc.inspectBrowserContextFamilySilently(ctx, client, bcID, idx, gaiaMap)
 			if !ok || res.Unauthenticated || res.SelfEmail == "" {
 				continue
 			}
@@ -484,7 +758,7 @@ func (sc *Scanner) SyncFamilyRolesWithOptions(ctx context.Context, allowLaunch b
 				continue
 			}
 
-			res, ok := sc.inspectProfileFamilyViaCDP(ctx, client, spec, profDir, em, idx)
+			res, ok := sc.inspectProfileFamilyViaCDP(ctx, client, spec, profDir, em, idx, gaiaMap)
 			if !ok {
 				continue
 			}
@@ -516,16 +790,19 @@ func (sc *Scanner) SyncFamilyRolesWithOptions(ctx context.Context, allowLaunch b
 	return sum, nil
 }
 
-func (sc *Scanner) inspectBrowserContextFamilySilently(ctx context.Context, client *cdpClient, browserContextID string, seq int) (FamilyPageResult, bool) {
+func (sc *Scanner) inspectBrowserContextFamilySilently(ctx context.Context, client *cdpClient, browserContextID string, seq int, gaiaMap map[string]string) (FamilyPageResult, bool) {
 	targetURL := fmt.Sprintf("https://myaccount.google.com/family/details?hl=vi&agy_bg=%d_%d", time.Now().UnixNano(), seq)
 	var created struct {
 		TargetID string `json:"targetId"`
 	}
-	err := client.call(ctx, "Target.createTarget", "", map[string]any{
-		"url":              targetURL,
-		"browserContextId": browserContextID,
-		"background":       true,
-	}, &created)
+	params := map[string]any{
+		"url":        targetURL,
+		"background": true,
+	}
+	if browserContextID != "" {
+		params["browserContextId"] = browserContextID
+	}
+	err := client.call(ctx, "Target.createTarget", "", params, &created)
 	if err != nil || created.TargetID == "" {
 		return FamilyPageResult{}, false
 	}
@@ -535,7 +812,7 @@ func (sc *Scanner) inspectBrowserContextFamilySilently(ctx context.Context, clie
 		_ = client.call(cCtx, "Target.closeTarget", "", map[string]any{"targetId": created.TargetID}, nil)
 	}()
 
-	return sc.readFamilyResultFromTarget(ctx, client, created.TargetID, "")
+	return sc.readFamilyResultFromTarget(ctx, client, created.TargetID, "", gaiaMap)
 }
 
 func (sc *Scanner) ensureCDPClient(ctx context.Context, hostPort string, wsPath string) (*cdpClient, error) {
@@ -563,6 +840,7 @@ func (sc *Scanner) inspectProfileFamilyViaCDP(
 	profDir string,
 	email string,
 	seq int,
+	gaiaMap map[string]string,
 ) (FamilyPageResult, bool) {
 	marker := fmt.Sprintf("agy_fs=%d_%d", time.Now().UnixNano(), seq)
 	targetURL := "https://myaccount.google.com/family/details?hl=vi&" + marker
@@ -641,10 +919,10 @@ func (sc *Scanner) inspectProfileFamilyViaCDP(
 		}
 	}()
 
-	return sc.readFamilyResultFromTarget(ctx, client, targetID, email)
+	return sc.readFamilyResultFromTarget(ctx, client, targetID, email, gaiaMap)
 }
 
-func (sc *Scanner) readFamilyResultFromTarget(ctx context.Context, client *cdpClient, targetID string, email string) (FamilyPageResult, bool) {
+func (sc *Scanner) readFamilyResultFromTarget(ctx context.Context, client *cdpClient, targetID string, email string, gaiaMap map[string]string) (FamilyPageResult, bool) {
 	var attachOut struct {
 		SessionID string `json:"sessionId"`
 	}
@@ -675,16 +953,18 @@ func (sc *Scanner) readFamilyResultFromTarget(ctx context.Context, client *cdpCl
 		}, &evalOut); err == nil && evalOut.Result.Value != "" {
 			if json.Unmarshal([]byte(evalOut.Result.Value), &snap) == nil {
 				uLow := strings.ToLower(snap.URL)
-				tLow := strings.ToLower(snap.Text)
+				tFold := foldVietnameseASCII(snap.Text)
 				isSettledFamily := (strings.Contains(uLow, "myaccount.google.com/family") || strings.Contains(uLow, "families.google")) &&
-					(strings.Contains(tLow, "người quản lý gia đình") ||
-						strings.Contains(tLow, "family manager") ||
-						strings.Contains(tLow, "rời khỏi nhóm gia đình") ||
-						strings.Contains(tLow, "leave family group") ||
-						strings.Contains(tLow, "xóa nhóm gia đình") ||
-						strings.Contains(tLow, "delete family group") ||
-						strings.Contains(tLow, "tạo nhóm gia đình") ||
-						strings.Contains(tLow, "create a family group") ||
+					(strings.Contains(tFold, "nguoi quan ly gia dinh") ||
+						strings.Contains(tFold, "family manager") ||
+						strings.Contains(tFold, "roi khoi nhom gia dinh") ||
+						strings.Contains(tFold, "leave family group") ||
+						strings.Contains(tFold, "xoa nhom gia dinh") ||
+						strings.Contains(tFold, "delete family group") ||
+						strings.Contains(tFold, "gui loi moi") ||
+						strings.Contains(tFold, "send invitations") ||
+						strings.Contains(tFold, "tao nhom gia dinh") ||
+						strings.Contains(tFold, "create a family group") ||
 						strings.Contains(uLow, "/family/create"))
 				isSettledSignIn := strings.Contains(uLow, "v3/signin/identifier") ||
 					strings.Contains(uLow, "v3/signin/rejected") ||
@@ -704,5 +984,5 @@ func (sc *Scanner) readFamilyResultFromTarget(ctx context.Context, client *cdpCl
 	if snap.URL == "" {
 		return FamilyPageResult{}, false
 	}
-	return ParseGoogleFamilyPage(email, snap.URL, snap.Text, snap.HTML), true
+	return ParseGoogleFamilyPageWithGaia(email, snap.URL, snap.Text, snap.HTML, gaiaMap), true
 }

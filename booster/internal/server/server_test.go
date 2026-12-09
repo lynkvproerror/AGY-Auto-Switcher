@@ -21,6 +21,7 @@ import (
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/server"
 	"as-oauth-booster/internal/switcher"
+	"as-oauth-booster/internal/systray"
 	"as-oauth-booster/internal/uisync"
 	"as-oauth-booster/internal/vault"
 )
@@ -1407,7 +1408,7 @@ func TestServer_RefreshAllQuotaAlsoTriggersRealtimeFamilySyncEndpoint(t *testing
 	}
 	_ = respSync.Body.Close()
 
-	// 2. POST /api/switcher/refresh-quota with empty email ("Cập nhật toàn bộ") triggers family sync alongside quota refresh
+	// 2. POST /api/switcher/refresh-quota with empty email ("Cập nhật toàn bộ") does NOT hook Chrome CDP by default (prevents Chrome automation banner!)
 	respAll, err := http.Post(ts.URL+"/api/switcher/refresh-quota", "application/json", strings.NewReader(`{"email":""}`))
 	if err != nil || respAll.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/switcher/refresh-quota (all) failed: %v %v", respAll, err)
@@ -1415,7 +1416,392 @@ func TestServer_RefreshAllQuotaAlsoTriggersRealtimeFamilySyncEndpoint(t *testing
 	var allDoc map[string]any
 	_ = json.NewDecoder(respAll.Body).Decode(&allDoc)
 	_ = respAll.Body.Close()
-	if allDoc["family_sync_triggered"] != true {
-		t.Fatalf("expected family_sync_triggered=true on refresh-all, got %+v", allDoc)
+	if allDoc["family_sync_triggered"] != false {
+		t.Fatalf("expected family_sync_triggered=false by default on refresh-all so Chrome CDP banner never appears, got %+v", allDoc)
+	}
+}
+
+func TestServer_OAuthStartWithLoginHintOpensMatchedBrowserProfileAndUIHasClickableReOAuth(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+
+	chromeUD := filepath.Join(tmp, "ChromeUD")
+	_ = os.MkdirAll(filepath.Join(chromeUD, "Profile 77"), 0o755)
+	lsRaw, _ := json.Marshal(map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 77": map[string]any{
+					"name":      "P77",
+					"user_name": "revoked.pro@gmail.com",
+				},
+			},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(chromeUD, "Local State"), lsRaw, 0o644)
+	_ = os.WriteFile(filepath.Join(chromeUD, "Profile 77", "Preferences"), []byte(`{}`), 0o644)
+
+	var openedProfileDir, openedURL string
+	fallbackCalled := false
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: true},
+		},
+		OpenProfileURL: func(_ browserscan.BrowserSpec, profileDir string, targetURL string) error {
+			openedProfileDir = profileDir
+			openedURL = targetURL
+			return nil
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid-reoauth", ClientSecret: "sec-reoauth"})
+	defer flowMgr.CancelPending()
+
+	appSrv := server.New(vStore, flowMgr, func(u string) error {
+		fallbackCalled = true
+		return nil
+	})
+	appSrv.SetBrowserScanner(sc)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(
+		ts.URL+"/api/oauth/start",
+		"application/json",
+		strings.NewReader(`{"open_browser":true,"login_hint":"revoked.pro@gmail.com"}`),
+	)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/oauth/start failed: %v %v", resp, err)
+	}
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+
+	if out["matched_profile"] != true || out["profile_dir"] != "Profile 77" || openedProfileDir != "Profile 77" {
+		t.Fatalf("expected matched_profile=true and Profile 77 opened, got out=%+v openedProfileDir=%q", out, openedProfileDir)
+	}
+	if fallbackCalled {
+		t.Fatal("expected generic fallback openBrowser NOT called when matched browser profile opened")
+	}
+	if !strings.Contains(openedURL, "login_hint=revoked.pro%40gmail.com") {
+		t.Fatalf("expected auth URL to include login_hint, got %q", openedURL)
+	}
+
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil || uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v %v", uiResp, err)
+	}
+	var uiBuf bytes.Buffer
+	_, _ = uiBuf.ReadFrom(uiResp.Body)
+	_ = uiResp.Body.Close()
+	html := uiBuf.String()
+	if !strings.Contains(html, "async function reOAuthAccount(") || !strings.Contains(html, "reOAuthAccount(") {
+		t.Fatal("expected UI HTML to wire clickable reOAuthAccount handler on ⚠️ Cần Re-OAuth badge")
+	}
+}
+
+func TestServer_SingleRefreshOnVerifyRequiredReturns200WithUpdatedTierAndDeletePurgesQuotaAndHealth(t *testing.T) {
+	wantValURL := "https://accounts.google.com/v3/signin/continue?plt=fresh_single_refresh"
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			// Account lost paid subscription while locked by VALIDATION_REQUIRED
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"paidTier":                nil,
+				"currentTier":             nil,
+				"ineligibleTiers": []map[string]any{
+					{
+						"reasonCode":    "VALIDATION_REQUIRED",
+						"tierId":        "free-tier",
+						"tierName":      "Antigravity",
+						"validationUrl": wantValURL,
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    403,
+					"message": "Verify your account to continue.",
+					"details": []map[string]any{
+						{"reason": "VALIDATION_REQUIRED", "metadata": map[string]any{"validation_url": wantValURL}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "single.verify@example.com",
+		AccessToken:  "tok-sv",
+		RefreshToken: "rt-sv",
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO_TRIAL",
+		Status:       "on",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qLogDir := filepath.Join(tmp, "qlog")
+	qs := switcher.NewQuotaStore(qLogDir, cloudSrv.URL)
+	healthMon := vault.NewHealthMonitor(vStore, nil)
+	var revokeNextRefresh bool
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		Health:           healthMon,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+			if revokeNextRefresh {
+				return oauthflow.AuthorizedAccount{}, fmt.Errorf("oauth2: invalid_grant")
+			}
+			return oauthflow.AuthorizedAccount{
+				AccessToken:  "tok-sv",
+				RefreshToken: rt,
+				ExpiresIn:    3600,
+				Expiry:       time.Now().Add(time.Hour),
+			}, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary { return nil },
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetHealthMonitor(healthMon)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Single-row refresh button POST /api/switcher/refresh-quota on a 403 VerifyRequired account MUST return HTTP 200 (not HTTP 400!)
+	resp, err := http.Post(ts.URL+"/api/switcher/refresh-quota", "application/json", strings.NewReader(`{"email":"single.verify@example.com"}`))
+	if err != nil {
+		t.Fatalf("POST /api/switcher/refresh-quota failed: %v", err)
+	}
+	var refreshOut map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&refreshOut)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 for single-row refresh on VerifyRequired account, got %d body=%+v", resp.StatusCode, refreshOut)
+	}
+	if refreshOut["tier"] != "FREE" || refreshOut["quota_status"] != "VerifyRequired" || refreshOut["validation_url"] != wantValURL {
+		t.Fatalf("expected tier=FREE quota_status=VerifyRequired validation_url=%q, got %+v", wantValURL, refreshOut)
+	}
+	if th := healthMon.Snapshot()["single.verify@example.com"]; th.Status != vault.HealthHealthy {
+		t.Fatalf("expected TokenHealth=healthy after 403 single refresh, got %+v", th)
+	}
+
+	// 1b. If the previously-403 account's token later expires & is REVOKED (invalid_grant), single-row refresh MUST NOT return fake HTTP 200 from stale cached IsForbidden!
+	revokeNextRefresh = true
+	if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "single.verify@example.com",
+		AccessToken:  "",
+		RefreshToken: "rt-sv",
+		Expiry:       time.Now().Add(-time.Minute),
+		Tier:         "FREE",
+		Status:       "on",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revResp, err := http.Post(ts.URL+"/api/switcher/refresh-quota", "application/json", strings.NewReader(`{"email":"single.verify@example.com"}`))
+	if err != nil {
+		t.Fatalf("POST /api/switcher/refresh-quota (revoked) failed: %v", err)
+	}
+	_ = revResp.Body.Close()
+	if revResp.StatusCode == http.StatusOK {
+		t.Fatal("expected HTTP 400 (not fake HTTP 200 from stale IsForbidden cache) when previously-403 account fails with invalid_grant")
+	}
+	if th := healthMon.Snapshot()["single.verify@example.com"]; th.Status != vault.HealthRevoked {
+		t.Fatalf("expected TokenHealth=revoked after invalid_grant on previously-403 account, got %+v", th)
+	}
+
+	// 2. Deleting the account via POST /api/accounts/delete MUST purge both QuotaStore (RAM + disk) and HealthMonitor
+	delResp, err := http.Post(ts.URL+"/api/accounts/delete", "application/json", strings.NewReader(`{"email":"single.verify@example.com"}`))
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/accounts/delete failed: %v %v", delResp, err)
+	}
+	_ = delResp.Body.Close()
+
+	if _, ok := eng.GetAccountQuota("single.verify@example.com"); ok {
+		t.Fatal("expected deleted account to be purged from QuotaStore RAM")
+	}
+	if _, ok := healthMon.Snapshot()["single.verify@example.com"]; ok {
+		t.Fatal("expected deleted account to be purged from HealthMonitor Snapshot")
+	}
+	qsReload := switcher.NewQuotaStore(qLogDir, cloudSrv.URL)
+	if n := qsReload.HydrateFromDisk(); n != 0 {
+		t.Fatalf("expected on-disk quota_log to have 0 entries after deleting sole account, got %d", n)
+	}
+}
+
+func TestControlCenterUI_ForbiddenBadge_ActiveRowErrorSurface_AndDefaultCdpSyncOff(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v %v", resp, err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	_ = resp.Body.Close()
+	html := buf.String()
+
+	for _, required := range []string{
+		"isForbiddenOrTos",
+		"🚫 Bị chặn (403)",
+		"🚫 Không có quyền (403)",
+		"a.is_active && isRevoked",
+		"a.is_active && isVerifyReq",
+		"a.is_active && isForbiddenOrTos",
+		"data.quota_status === 'VerifyRequired'",
+	} {
+		if !strings.Contains(html, required) {
+			t.Fatalf("expected Control Center UI HTML to contain %q", required)
+		}
+	}
+	if strings.Contains(html, "sync_family: true") || strings.Contains(html, "sync_family:true") {
+		t.Fatal("expected Control Center UI NOT to enable Chrome CDP sync_family by default")
+	}
+}
+
+type fakeTrayController struct {
+	mu            sync.Mutex
+	windowVisible bool
+	windowExists  bool
+}
+
+func (f *fakeTrayController) Status() systray.Status {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return systray.Status{
+		Supported:     true,
+		Running:       true,
+		WindowExists:  f.windowExists,
+		WindowVisible: f.windowVisible,
+	}
+}
+
+func (f *fakeTrayController) ShowWindow() (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windowExists = true
+	f.windowVisible = true
+	return true, nil
+}
+
+func (f *fakeTrayController) HideWindow() (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windowVisible = false
+	return true, nil
+}
+
+func (f *fakeTrayController) ToggleWindow() (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windowExists = true
+	f.windowVisible = !f.windowVisible
+	return f.windowVisible, nil
+}
+
+func TestServer_SystrayStatus_WindowEndpoints_AndHeaderHideButton(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+
+	fakeTray := &fakeTrayController{windowExists: true, windowVisible: true}
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSystrayController(fakeTray)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. GET /api/status exposes systray block
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %v %v", stResp, err)
+	}
+	var stPayload struct {
+		Systray *systray.Status `json:"systray"`
+	}
+	_ = json.NewDecoder(stResp.Body).Decode(&stPayload)
+	_ = stResp.Body.Close()
+	if stPayload.Systray == nil || !stPayload.Systray.Running || !stPayload.Systray.WindowVisible {
+		t.Fatalf("expected running systray with window_visible=true in /api/status, got %+v", stPayload.Systray)
+	}
+
+	// 2. Method guard (GET on POST-only window endpoint -> 405)
+	badResp, err := http.Get(ts.URL + "/api/window/toggle")
+	if err != nil {
+		t.Fatalf("GET /api/window/toggle failed: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 Method Not Allowed on GET /api/window/toggle, got %d", badResp.StatusCode)
+	}
+
+	// 3. POST /api/window/hide -> window_visible=false
+	hideResp, err := http.Post(ts.URL+"/api/window/hide", "application/json", strings.NewReader(`{}`))
+	if err != nil || hideResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/window/hide failed: %v %v", hideResp, err)
+	}
+	var winOut systray.Status
+	_ = json.NewDecoder(hideResp.Body).Decode(&winOut)
+	_ = hideResp.Body.Close()
+	if winOut.WindowVisible {
+		t.Fatalf("expected window_visible=false after /api/window/hide, got %+v", winOut)
+	}
+
+	// 4. POST /api/window/toggle -> flips false -> true -> false
+	tog1, err := http.Post(ts.URL+"/api/window/toggle", "application/json", strings.NewReader(`{}`))
+	if err != nil || tog1.StatusCode != http.StatusOK {
+		t.Fatalf("first POST /api/window/toggle failed: %v %v", tog1, err)
+	}
+	_ = json.NewDecoder(tog1.Body).Decode(&winOut)
+	_ = tog1.Body.Close()
+	if !winOut.WindowVisible {
+		t.Fatalf("expected window_visible=true after first toggle, got %+v", winOut)
+	}
+
+	// 5. POST /api/window/hide then POST /api/window/show -> window_visible=true
+	_, _ = fakeTray.HideWindow()
+	showResp, err := http.Post(ts.URL+"/api/window/show", "application/json", strings.NewReader(`{}`))
+	if err != nil || showResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/window/show failed: %v %v", showResp, err)
+	}
+	_ = json.NewDecoder(showResp.Body).Decode(&winOut)
+	_ = showResp.Body.Close()
+	if !winOut.WindowVisible {
+		t.Fatalf("expected window_visible=true after /api/window/show, got %+v", winOut)
+	}
+
+	// 6. Control Center HTML includes #btnHideToTray and hideToTray()
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil || uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(uiResp.Body)
+	_ = uiResp.Body.Close()
+	html := buf.String()
+	for _, want := range []string{`id="btnHideToTray"`, `hideToTray()`, `Thu xuống khay`, `/api/window/hide`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected Control Center HTML to contain %q", want)
+		}
 	}
 }

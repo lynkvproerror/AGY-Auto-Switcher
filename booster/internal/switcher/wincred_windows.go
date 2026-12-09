@@ -218,23 +218,22 @@ func readWinCredBlob(target string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var credPtr uintptr
+	var credPtr *winCredentialW
 	ok, _, callErr := procCredReadW.Call(
 		uintptr(unsafe.Pointer(targetUTF16)),
 		uintptr(credTypeGeneric),
 		0,
 		uintptr(unsafe.Pointer(&credPtr)),
 	)
-	if ok == 0 || credPtr == 0 {
+	if ok == 0 || credPtr == nil {
 		return nil, fmt.Errorf("CredReadW(%s): %w", target, callErr)
 	}
-	defer procCredFree.Call(credPtr)
+	defer procCredFree.Call(uintptr(unsafe.Pointer(credPtr)))
 
-	wc := (*winCredentialW)(unsafe.Pointer(credPtr))
-	if wc.CredentialBlob == nil || wc.CredentialBlobSize == 0 {
+	if credPtr.CredentialBlob == nil || credPtr.CredentialBlobSize == 0 {
 		return nil, fmt.Errorf("CredReadW(%s): empty blob", target)
 	}
-	raw := unsafe.Slice(wc.CredentialBlob, wc.CredentialBlobSize)
+	raw := unsafe.Slice(credPtr.CredentialBlob, credPtr.CredentialBlobSize)
 	out := make([]byte, len(raw))
 	copy(out, raw)
 	return out, nil
@@ -383,6 +382,9 @@ func DefaultRecycleLanguageServer(ctx context.Context, targetEmail string) (stri
 // sweeps dead hub/ls descriptors, re-asserts WinCred to defeat any shutdown token flush, and verifies targetEmail in RAM
 // with automatic self-healing retry if Antigravity spawned a hub in a race window.
 func DefaultRecycleLanguageServerWithReassert(ctx context.Context, targetEmail string, reassert func() error) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	desktopAlive, _ := idlegate.HasProcessRunning("Antigravity.exe")
 	daemonDir := idlegate.DefaultDaemonDir()
 

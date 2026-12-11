@@ -20,8 +20,10 @@ import (
 	"as-oauth-booster/internal/idlegate"
 )
 
-// BridgeMarker identifies preload bundles already configured with the UI status observer.
-const BridgeMarker = "/* AGY_ZERO_RELOAD_UI_SYNC_V1 */"
+// BridgeMarker identifies preload bundles configured with the V2 preventive IPC storage + UI status observer.
+const BridgeMarker = "/* AGY_ZERO_RELOAD_UI_SYNC_V2 */"
+
+const bridgeMarkerPrefix = "/* AGY_ZERO_RELOAD_UI_SYNC_V"
 
 const asarBlockSize = 4 * 1024 * 1024
 
@@ -64,6 +66,46 @@ func DefaultAntigravityAsarPath() string {
 		return p
 	}
 	return p
+}
+
+// isCurrentBridgeOnly reports true strictly when the V2 BridgeMarker is present with no legacy V1 block.
+func isCurrentBridgeOnly(preload string) bool {
+	return strings.Contains(preload, BridgeMarker) && strings.Count(preload, bridgeMarkerPrefix) == 1
+}
+
+// isExactBridgeInstalled reports true strictly when preload contains the exact rendered V2 observer snippet
+// for boosterURL with no duplicate or legacy bridge blocks.
+func isExactBridgeInstalled(preload string, boosterURL string) bool {
+	if !isCurrentBridgeOnly(preload) {
+		return false
+	}
+	return strings.Contains(preload, strings.TrimSpace(renderPreloadObserverSnippet(boosterURL)))
+}
+
+// stripAnyBridgeBlock defensively removes any existing AGY_ZERO_RELOAD_UI_SYNC_V* block through EOF
+// so V1 and V2 can never execute concurrently inside the same dist/preload.js.
+func stripAnyBridgeBlock(preload string) string {
+	idx := strings.Index(preload, bridgeMarkerPrefix)
+	if idx < 0 {
+		return preload
+	}
+	cleaned := strings.TrimRight(preload[:idx], "\r\n")
+	if cleaned == "" {
+		return ""
+	}
+	return cleaned + "\n"
+}
+
+// IsBridgeInstalled reports whether asarPath currently contains the latest V2 UI Sync bridge (and no legacy V1 block).
+func IsBridgeInstalled(asarPath string) bool {
+	if strings.TrimSpace(asarPath) == "" {
+		return false
+	}
+	preload, err := ReadAsarFile(asarPath, "dist/preload.js")
+	if err != nil {
+		return false
+	}
+	return isCurrentBridgeOnly(string(preload))
 }
 
 // NewBridgeManager creates a BridgeManager with production defaults for omitted callbacks.
@@ -124,6 +166,10 @@ func ReadAsarFile(asarPath string, relPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readAsarFileFromBytes(raw, relPath)
+}
+
+func readAsarFileFromBytes(raw []byte, relPath string) ([]byte, error) {
 	meta, baseOffset, err := parseAsarHeader(raw)
 	if err != nil {
 		return nil, err
@@ -255,11 +301,12 @@ func buildUpdatedAsarBytes(origRaw []byte, boosterURL string) ([]byte, bool, err
 		return nil, false, errors.New("preload.js nằm ngoài phạm vi payload")
 	}
 	origPreload := string(origRaw[start:end])
-	if strings.Contains(origPreload, BridgeMarker) {
+	if isExactBridgeInstalled(origPreload, boosterURL) {
 		return origRaw, true, nil
 	}
 
-	newPreload := []byte(origPreload + "\n" + renderPreloadObserverSnippet(boosterURL) + "\n")
+	cleanPreload := stripAnyBridgeBlock(origPreload)
+	newPreload := []byte(cleanPreload + "\n" + renderPreloadObserverSnippet(boosterURL) + "\n")
 	payload := origRaw[baseOffset:]
 	newOffset := len(payload)
 
@@ -314,14 +361,16 @@ func (m *BridgeManager) statusLocked() BridgeStatus {
 		st.StagedReady = true
 	}
 	if preload, err := ReadAsarFile(m.cfg.AsarPath, "dist/preload.js"); err == nil {
-		st.AsarPatched = strings.Contains(string(preload), BridgeMarker)
+		st.AsarPatched = isExactBridgeInstalled(string(preload), m.cfg.BoosterURL)
 	}
 	return st
 }
 
-// EnsureBridge prepares the UI status observer bundle safely:
-// - If already configured on disk, cleans up any leftover staged file and returns immediately.
-// - Always saves a clean backup of the unmodified archive (refreshing the backup automatically after app updates).
+// EnsureBridge prepares the V2 UI status observer bundle safely:
+// - If V2 is already active on disk (with no legacy V1 block), removes any leftover staged file and returns immediately.
+// - NEVER overwrites .agy-orig.bak when app.asar contains any AGY_ZERO_RELOAD_UI_SYNC_V* marker; upgrades V1 -> V2
+//   directly from clean .agy-orig.bak (and defensively strips any V* block to EOF if .bak is absent).
+// - Saves/refreshes .agy-orig.bak ONLY when app.asar is a clean unpatched upstream archive.
 // - If Antigravity.exe is running, writes ONLY to .agy-staged without touching the open archive.
 // - If Antigravity.exe is not running, atomically swaps the updated archive into place.
 func (m *BridgeManager) EnsureBridge() (BridgeStatus, error) {
@@ -331,7 +380,7 @@ func (m *BridgeManager) EnsureBridge() (BridgeStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	raw, err := os.ReadFile(m.cfg.AsarPath)
+	diskRaw, err := os.ReadFile(m.cfg.AsarPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return BridgeStatus{}, nil
@@ -339,23 +388,51 @@ func (m *BridgeManager) EnsureBridge() (BridgeStatus, error) {
 		return BridgeStatus{}, err
 	}
 
-	built, alreadyPatched, err := buildUpdatedAsarBytes(raw, m.cfg.BoosterURL)
-	if err != nil {
-		return m.statusLocked(), err
+	diskPreloadBytes, preloadErr := readAsarFileFromBytes(diskRaw, "dist/preload.js")
+	if preloadErr != nil {
+		return m.statusLocked(), preloadErr
 	}
-	if alreadyPatched {
+	diskPreload := string(diskPreloadBytes)
+	if isExactBridgeInstalled(diskPreload, m.cfg.BoosterURL) {
 		_ = os.Remove(m.stagedPath())
 		st := m.statusLocked()
 		st.AsarPatched = true
 		st.StagedReady = false
-		st.LastMessage = "Đã kích hoạt cầu nối UI Live-Sync"
+		st.LastMessage = "Đã kích hoạt cầu nối UI Live-Sync V2"
 		return st, nil
 	}
 
-	// Unpatched archive on disk (fresh install or newly updated Antigravity release) -> save exact original backup!
-	tmpBak := m.backupPath() + ".tmp"
-	if err := os.WriteFile(tmpBak, raw, 0o644); err == nil {
-		_ = os.Rename(tmpBak, m.backupPath())
+	diskHasAnyBridge := strings.Contains(diskPreload, bridgeMarkerPrefix)
+	bakRaw, bakErr := os.ReadFile(m.backupPath())
+	hasValidBak := false
+	if bakErr == nil && len(bakRaw) > 0 {
+		if bakPl, bPlErr := readAsarFileFromBytes(bakRaw, "dist/preload.js"); bPlErr == nil && !strings.Contains(string(bakPl), bridgeMarkerPrefix) {
+			hasValidBak = true
+		}
+	}
+
+	var sourceRaw []byte
+	if diskHasAnyBridge {
+		// Legacy V1 (or mixed) archive on disk: NEVER overwrite .agy-orig.bak with bridge-tainted bytes!
+		if hasValidBak {
+			sourceRaw = bakRaw
+		} else {
+			sourceRaw = diskRaw
+		}
+	} else {
+		// Clean upstream archive (fresh install or newly updated Antigravity release): refresh .agy-orig.bak if changed.
+		sourceRaw = diskRaw
+		if !hasValidBak || !bytes.Equal(bakRaw, diskRaw) {
+			tmpBak := m.backupPath() + ".tmp"
+			if wErr := os.WriteFile(tmpBak, diskRaw, 0o644); wErr == nil {
+				_ = os.Rename(tmpBak, m.backupPath())
+			}
+		}
+	}
+
+	built, _, err := buildUpdatedAsarBytes(sourceRaw, m.cfg.BoosterURL)
+	if err != nil {
+		return m.statusLocked(), err
 	}
 
 	staged := m.stagedPath()
@@ -365,21 +442,21 @@ func (m *BridgeManager) EnsureBridge() (BridgeStatus, error) {
 
 	if m.cfg.IsAppRunning != nil && m.cfg.IsAppRunning() {
 		st := m.statusLocked()
-		st.LastMessage = "Đã dựng sẵn cầu nối UI Live-Sync (tự kích hoạt ở lần mở lại Antigravity kế tiếp)"
+		st.LastMessage = "Đã dựng sẵn cầu nối UI Live-Sync V2 (tự kích hoạt ở lần mở lại Antigravity kế tiếp)"
 		return st, nil
 	}
 
 	if err := os.Rename(staged, m.cfg.AsarPath); err != nil {
 		// Windows sharing violation if app just started -> keep staged file safely for next exit
 		st := m.statusLocked()
-		st.LastMessage = "Đang chờ cửa sổ Antigravity đóng để áp dụng cầu nối UI Live-Sync"
+		st.LastMessage = "Đang chờ cửa sổ Antigravity đóng để áp dụng cầu nối UI Live-Sync V2"
 		return st, nil
 	}
 
 	st := m.statusLocked()
 	st.AsarPatched = true
 	st.StagedReady = false
-	st.LastMessage = "Đã áp dụng cầu nối UI Live-Sync thành công"
+	st.LastMessage = "Đã áp dụng cầu nối UI Live-Sync V2 thành công"
 	return st, nil
 }
 

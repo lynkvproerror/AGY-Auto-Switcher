@@ -12,8 +12,8 @@
 
 ## Tính năng chính của AGY Auto Switcher (Pure-Go Engine)
 
-- **Pure-Go Autonomous Switcher & Smart Burn-Rate:** Tự động nhận diện model đang chạy (`Gemini` / `Claude·GPT`), xếp hạng thông minh theo áp lực hạn Reset Tuần + bình 5h, tách biệt chuẩn ngưỡng bình Tuần và bình 5h chống chuyển sớm / Ping-Pong, đối chiếu chéo đa tầng chống nhận nhầm gói `FREE` tạm thời, ưu tiên gói `ULTRA`, vét cạn phút chót (`Last-Mile Drain`), và tự mồi đồng hồ chu kỳ.
-- **Safe Idle-Gate & Zero-Reload UI Live-Sync:** Theo dõi tiến trình `language_server` + phiên Agent đang chạy để chỉ chuyển tài khoản ở nhịp an toàn và đồng bộ tức thì tên tài khoản trên giao diện IDE không cần tải lại cửa sổ.
+- **Pure-Go Autonomous Switcher & Smart Burn-Rate:** Tự động nhận diện model đang chạy (`Gemini` / `Claude·GPT`), xếp hạng thông minh theo áp lực hạn Reset Tuần + bình 5h, tách biệt độc lập ngưỡng bình Giờ/5h (`10%`) và bình Tuần (`2%`) cho mọi gói chống chuyển sớm / Ping-Pong, đối chiếu chéo đa tầng chống nhận nhầm gói `FREE` tạm thời, ưu tiên gói `ULTRA`, vét cạn phút chót (`Last-Mile Drain`), và tự mồi đồng hồ chu kỳ.
+- **Safe Idle-Gate & Zero-Reload UI Live-Sync V2:** Theo dõi tiến trình `language_server` + phiên Agent đang chạy để chỉ chuyển tài khoản ở nhịp an toàn, đồng bộ IPC `0ms` (`storage:update-items` chặn trước ConnectRPC `GetUserStatus`) triệt tiêu tận gốc popup Onboarding không cần tải lại cửa sổ, kèm chốt chặn Win32 `JobObject` UIA siêu nhẹ (`<35 MB` RAM).
 - **Windows 11 System Tray Icon (Khay hệ thống Taskbar):** Tự động hiển thị icon chính thức dưới góc phải thanh Taskbar (`Shell_NotifyIconW`, Per-Monitor V2 DPI), click chuột trái để bật/ẩn tức thì cửa sổ Control Center và click chuột phải để bật/tắt nhanh Auto-Switch, đổi tài khoản tối ưu, làm mới Quota hoặc thoát dịch vụ nền.
 - **Quản lý Vai trò Family (`👑 Chủ Fam` / `👨‍👩‍👧 Fam` / `👤 Cá nhân`) & Đồng bộ Nhãn Gói Chính Xác:** Cập nhật chính xác nhãn `✦ ULTRA` / `● PRO` / `◐ TRIAL` / `○ FREE` trên mọi ca biên (kể cả khi tài khoản đang chờ `🔐 Mở Verify`), tắt mặc định kết nối Chrome CDP để trình duyệt không bao giờ hiện thanh cảnh báo tự động hóa.
 - **Khởi động ngầm cùng Windows (Windowless Autostart):** Biên dịch chuẩn `WINDOWS_GUI` (`-H=windowsgui`, 0 cửa sổ Terminal đen), bật/tắt tự khởi động ngay trên Control Center (`127.0.0.1:18990`), menu chuột phải khay Taskbar hoặc cờ `--enable-autostart` / `--disable-autostart`.
@@ -33,7 +33,7 @@
   - `internal/oauthflow/` & `internal/pecred/` — Luồng OAuth PKCE & nạp thông số runtime.
   - `internal/server/` — Giao diện Control Center (`http://127.0.0.1:18990`) + REST API.
 - `assets/` — Bộ logo chính thức (`agy-logo.svg`, `agy-logo.png`, `agy-logo.ico`).
-- `specs/` — Bộ đặc tả kỹ thuật Spec-Driven Development (`001` → `044`).
+- `specs/` — Bộ đặc tả kỹ thuật Spec-Driven Development (`001` → `047`).
 
 ## Build & Kiểm thử (Windows)
 

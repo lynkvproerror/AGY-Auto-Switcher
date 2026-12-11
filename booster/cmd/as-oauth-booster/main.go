@@ -283,6 +283,9 @@ func main() {
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	defer cancelWatch()
 
+	// Sweep any orphaned legacy onboarding PowerShell watchers immediately on daemon startup (~3.9 GB RAM leak guard).
+	_, _ = switcher.CleanupOrphanOnboardingWatchers()
+
 	_, _ = vStore.SyncExistingAccountsAcrossStores()
 	delTracker := vault.NewDeleteSyncTracker(vStore)
 
@@ -341,6 +344,7 @@ func main() {
 			}
 		},
 	})
+	uiSyncHub.SeedEmail(swEngine.InitialActiveEmail())
 	go swEngine.Run(watchCtx)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)

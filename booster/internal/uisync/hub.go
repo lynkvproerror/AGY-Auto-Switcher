@@ -25,22 +25,74 @@ type Hub struct {
 	lastSeenAt    time.Time
 }
 
-// NewHub constructs a ready-to-use UI synchronization Hub.
+// NewHub constructs a ready-to-use UI synchronization Hub seeded with a monotonic UnixMilli sequence
+// so daemon restarts never reset seq below a long-running Antigravity renderer's cached seq.
 func NewHub() *Hub {
+	now := time.Now().UTC()
+	nowMs := uint64(now.UnixMilli())
+	if nowMs == 0 {
+		nowMs = 1
+	}
 	return &Hub{
-		notifyCh: make(chan struct{}),
+		seq:       nowMs,
+		updatedAt: now,
+		notifyCh:  make(chan struct{}),
 	}
 }
 
-// Notify increments the sequence counter and immediately wakes all waiting UI listeners.
+func (h *Hub) advanceSeqLocked(now time.Time) {
+	nowMs := uint64(now.UnixMilli())
+	if nowMs > h.seq {
+		h.seq = nowMs
+	} else {
+		h.seq++
+	}
+	h.updatedAt = now
+}
+
+// SeedEmail populates the initial active/pinned email on daemon boot and wakes any already-parked
+// UI listeners if lastEmail changed after they connected.
+func (h *Hub) SeedEmail(email string) {
+	if h == nil {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" {
+		return
+	}
+	now := time.Now().UTC()
+	h.mu.Lock()
+	if h.lastEmail == norm {
+		h.mu.Unlock()
+		return
+	}
+	wasEmpty := h.lastEmail == ""
+	waiters := h.activeWaiters
+	h.lastEmail = norm
+	h.updatedAt = now
+	if !wasEmpty || waiters > 0 {
+		h.advanceSeqLocked(now)
+		oldCh := h.notifyCh
+		h.notifyCh = make(chan struct{})
+		h.mu.Unlock()
+		close(oldCh)
+		return
+	}
+	h.mu.Unlock()
+}
+
+// Notify advances the monotonic sequence counter and immediately wakes all waiting UI listeners.
 func (h *Hub) Notify(email string) {
 	if h == nil {
 		return
 	}
+	now := time.Now().UTC()
+	norm := strings.ToLower(strings.TrimSpace(email))
 	h.mu.Lock()
-	h.seq++
-	h.lastEmail = strings.ToLower(strings.TrimSpace(email))
-	h.updatedAt = time.Now().UTC()
+	h.advanceSeqLocked(now)
+	if norm != "" || h.lastEmail == "" {
+		h.lastEmail = norm
+	}
 	oldCh := h.notifyCh
 	h.notifyCh = make(chan struct{})
 	h.mu.Unlock()
@@ -84,7 +136,9 @@ func (h *Hub) IsClientConnected() bool {
 	return !h.lastSeenAt.IsZero() && time.Since(h.lastSeenAt) < 35*time.Second
 }
 
-// Wait blocks until Seq > sinceSeq, timeout elapses, or ctx is canceled.
+// Wait blocks until Seq changes from sinceSeq, timeout elapses, or ctx is canceled.
+// Returns immediately whenever h.seq > 0 && h.seq != sinceSeq so out-of-sync clients
+// resynchronize to h.seq in one poll and park cleanly on the subsequent poll.
 func (h *Hub) Wait(ctx context.Context, sinceSeq uint64, timeout time.Duration) SyncEvent {
 	if h == nil {
 		return SyncEvent{}
@@ -95,7 +149,7 @@ func (h *Hub) Wait(ctx context.Context, sinceSeq uint64, timeout time.Duration) 
 
 	h.mu.Lock()
 	h.lastSeenAt = time.Now().UTC()
-	if h.seq > sinceSeq {
+	if h.seq > 0 && h.seq != sinceSeq && (sinceSeq > 0 || h.lastEmail != "") {
 		ev := SyncEvent{Seq: h.seq, Email: h.lastEmail, UpdatedAt: h.updatedAt}
 		h.mu.Unlock()
 		return ev

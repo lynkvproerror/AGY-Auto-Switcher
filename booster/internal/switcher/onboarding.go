@@ -27,6 +27,34 @@ func DefaultAppStoragePath() string {
 	return filepath.Join(appData, "Antigravity", "app_storage.json")
 }
 
+// ReadAppStorageOnboardingEmail reads agy.onboarding.lastLoginUsername (or legacy jetski.onboarding.lastLoginUsername)
+// from app_storage.json without modifying the file.
+func ReadAppStorageOnboardingEmail(storagePath string) string {
+	pathTrim := strings.TrimSpace(storagePath)
+	if pathTrim == "" {
+		return ""
+	}
+	appStorageMu.Lock()
+	defer appStorageMu.Unlock()
+
+	raw, err := os.ReadFile(pathTrim)
+	if err != nil {
+		return ""
+	}
+	var items map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil || items == nil {
+		return ""
+	}
+	for _, key := range []string{"agy.onboarding.lastLoginUsername", "jetski.onboarding.lastLoginUsername"} {
+		if v, ok := items[key].(string); ok {
+			if em := strings.ToLower(strings.TrimSpace(v)); em != "" && strings.Contains(em, "@") {
+				return em
+			}
+		}
+	}
+	return ""
+}
+
 // SyncAppStorageOnboardingEmail atomically updates agy.onboarding.lastLoginUsername and
 // agy.onboarding.lastLoginIsGcpTos in app_storage.json while preserving all other keys intact.
 func SyncAppStorageOnboardingEmail(storagePath string, email string) (bool, error) {

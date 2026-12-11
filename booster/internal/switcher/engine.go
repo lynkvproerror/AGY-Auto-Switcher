@@ -220,6 +220,30 @@ func (e *Engine) appendEvent(ev SwitchEvent) {
 	e.stateMu.Unlock()
 }
 
+// InitialActiveEmail resolves the currently active IDE account email on daemon boot,
+// preferring live Language Server RAM and falling back to stored WinCred metadata.
+func (e *Engine) InitialActiveEmail() string {
+	if e == nil {
+		return ""
+	}
+	if e.deps.QueryActiveSummary != nil {
+		if sum := e.deps.QueryActiveSummary(); sum != nil {
+			if em := strings.ToLower(strings.TrimSpace(sum.Email)); em != "" {
+				return em
+			}
+		}
+	}
+	if e.deps.ReadStoredEmail != nil {
+		if em := strings.ToLower(strings.TrimSpace(e.deps.ReadStoredEmail())); em != "" {
+			return em
+		}
+	}
+	if em := ReadAppStorageOnboardingEmail(e.deps.AppStoragePath); em != "" {
+		return em
+	}
+	return ""
+}
+
 // Status returns a complete live snapshot of the switcher engine and ranked account list.
 func (e *Engine) Status() EngineStatus {
 	cfg := e.deps.Config.Get()
@@ -877,6 +901,7 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 
 	// 2. Try zero-restart RAM Hot-Swap immediately (no need to wait on child commands since LS is NOT killed!)
 	hotSwapped := false
+	uiSyncedEarly := false
 	snapCount := 0
 	var verifiedEmail string
 	if e.deps.HotSwapLS != nil {
@@ -884,6 +909,13 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 			hotSwapped = true
 			verifiedEmail = em
 			e.logTimeline(start, time.Since(start), "HOT_SWAP_RAM", fmt.Sprintf("Đổi nóng trực tiếp trên RAM không tắt Language Server: %s", verifiedEmail))
+			// Immediately sync onboarding storage + notify UI Sync Hub before secondary summary RPCs so renderer
+			// updates fze.cache in 0ms ahead of any focus or status refresh event.
+			e.syncOnboardingState(targetEmail, true)
+			if e.deps.OnUISync != nil {
+				e.deps.OnUISync(targetEmail)
+			}
+			uiSyncedEarly = true
 			if sum := e.deps.QueryActiveSummary(); sum != nil {
 				e.updateActiveQuotaSummaryIfManaged(sum)
 			}
@@ -923,8 +955,10 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 	}
 	e.logTimeline(start, time.Since(start), "RAM_CHECK_DONE", fmt.Sprintf("Xác thực RAM thành công: %s", verifiedEmail))
 
-	// Auto-dismiss post-onboarding terms modal in background if in-memory UI cache triggered it during Hot-Swap
-	e.syncOnboardingState(targetEmail, true)
+	// Auto-dismiss post-onboarding terms modal in background if in-memory UI cache triggered it during switch
+	if !uiSyncedEarly {
+		e.syncOnboardingState(targetEmail, true)
+	}
 
 	dur := time.Since(start)
 	e.logTimeline(start, dur, "SWITCH_SUCCESS", fmt.Sprintf("Chuyển sang %s thành công hoàn tất", targetEmail))
@@ -961,7 +995,7 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		}
 	}
 
-	if e.deps.OnUISync != nil {
+	if !uiSyncedEarly && e.deps.OnUISync != nil {
 		e.deps.OnUISync(targetEmail)
 	}
 
@@ -2053,6 +2087,7 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	if e.deps.PreSwapLogoutLS != nil {
 		e.deps.PreSwapLogoutLS(ctx)
 	}
+	e.syncOnboardingState(pinned, false)
 	if e.deps.WriteCredentials != nil {
 		_ = e.deps.WriteCredentials(cred)
 	}
@@ -2062,6 +2097,7 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	if ok && strings.EqualFold(strings.TrimSpace(em), pinned) {
 		now := time.Now()
 		e.logTimeline(now, 0, "RAM_DRIFT_HEAL", fmt.Sprintf("Đã khôi phục phiên RAM bị trôi từ %s về %s", live, pinned))
+		e.syncOnboardingState(pinned, true)
 		if e.deps.Config.Get().AutoResumeStalled && e.deps.OnHotSwitched != nil {
 			e.deps.OnHotSwitched(pinned)
 		}
@@ -2122,6 +2158,9 @@ func (e *Engine) Run(ctx context.Context) {
 
 	if initSum := e.deps.QueryActiveSummary(); initSum != nil && strings.TrimSpace(initSum.Email) != "" {
 		e.syncOnboardingState(initSum.Email, true)
+		if e.deps.OnUISync != nil {
+			e.deps.OnUISync(initSum.Email)
+		}
 	}
 	if e.deps.DismissOnboarding != nil {
 		go RunOnboardingPopupWatcher(ctx)
@@ -2409,4 +2448,7 @@ func (e *Engine) ensureOnboardingForActiveEmail(email string) {
 		return
 	}
 	e.syncOnboardingState(em, true)
+	if e.deps.OnUISync != nil {
+		e.deps.OnUISync(em)
+	}
 }

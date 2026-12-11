@@ -13,9 +13,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -470,5 +473,227 @@ func TestScanner_SyncFamilyRoles_LiveCDPReuseAndTargetCleanup(t *testing.T) {
 	}
 	if openedWindows != 0 {
 		t.Fatalf("expected 0 browser window launches when allowLaunch=false, got %d", openedWindows)
+	}
+}
+
+func TestScanner_NeverDialsHostDefaultDevToolsActivePort_OrIgnoresEmptyCustomBrowsers(t *testing.T) {
+	tmp := t.TempDir()
+	fakeLocalApp := filepath.Join(tmp, "FakeLocalAppData")
+	t.Setenv("LOCALAPPDATA", fakeLocalApp)
+	t.Setenv("AGY_ALLOW_HOST_CDP", "")
+
+	var hostDialAttempts atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock host cdp: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			hostDialAttempts.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	_, mockPort, _ := net.SplitHostPort(ln.Addr().String())
+
+	hostChromeUD := filepath.Join(fakeLocalApp, "Google", "Chrome", "User Data")
+	writeJSONFile(t, filepath.Join(hostChromeUD, "Local State"), map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Default": map[string]any{"name": "LiveHostUser", "user_name": "live.host@gmail.com"},
+			},
+		},
+	})
+	_ = os.MkdirAll(filepath.Join(hostChromeUD, "Default"), 0o755)
+	_ = os.WriteFile(filepath.Join(hostChromeUD, "Default", "Preferences"), []byte(`{}`), 0o644)
+	_ = os.WriteFile(
+		filepath.Join(hostChromeUD, "DevToolsActivePort"),
+		[]byte(mockPort+"\n/devtools/browser/fake-host-guid\n"),
+		0o644,
+	)
+
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email:        "live.host@gmail.com",
+		AccessToken:  "ya29.live",
+		RefreshToken: "1//rt_live",
+		ExpiresIn:    3600,
+		Expiry:       time.Now().Add(time.Hour),
+		Tier:         "PRO",
+	})
+
+	// Case 1: Explicit empty CustomBrowsers ([]BrowserSpec{}) MUST mean 0 browsers (never fall back to discoverInstalledBrowsers!)
+	scEmpty := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:          vStore,
+		AuxDirs:        []string{},
+		CustomBrowsers: []browserscan.BrowserSpec{},
+	})
+	scanSnap, err := scEmpty.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("scEmpty.Scan failed: %v", err)
+	}
+	if scanSnap.BrowsersFound != 0 || scanSnap.ProfilesScanned != 0 {
+		t.Fatalf("expected 0 browsers scanned when CustomBrowsers is empty slice, got %+v", scanSnap)
+	}
+	if _, _, matched, _ := scEmpty.OpenURLForEmail(context.Background(), "live.host@gmail.com", "https://example.com"); matched {
+		t.Fatal("expected OpenURLForEmail NOT to fall back to installed host browsers when CustomBrowsers is empty slice")
+	}
+	sumEmpty, err := scEmpty.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("scEmpty.SyncFamilyRoles failed: %v", err)
+	}
+	if sumEmpty.Available || hostDialAttempts.Load() != 0 {
+		t.Fatalf("expected 0 DevToolsActivePort dial attempts for empty CustomBrowsers, got attempts=%d sum=%+v", hostDialAttempts.Load(), sumEmpty)
+	}
+
+	// Case 2: Nil CustomBrowsers during go test MUST also never discover or dial live host browsers
+	scNilInTest := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+	})
+	sumNil, err := scNilInTest.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("scNilInTest.SyncFamilyRoles failed: %v", err)
+	}
+	if sumNil.Available || hostDialAttempts.Load() != 0 {
+		t.Fatalf("expected 0 DevToolsActivePort dial attempts for nil CustomBrowsers in test binary, got attempts=%d sum=%+v", hostDialAttempts.Load(), sumNil)
+	}
+
+	// Case 3: Even if a caller points directly at the host default %LOCALAPPDATA%\Google\Chrome\User Data without opt-in,
+	// SyncFamilyRoles MUST refuse to dial DevToolsActivePort so Chrome never pops up "Cho phép gỡ lỗi từ xa?" dialogs!
+	scHostDefault := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: hostChromeUD, IsDefaultUserData: true},
+		},
+	})
+	sumHost, err := scHostDefault.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("scHostDefault.SyncFamilyRoles failed: %v", err)
+	}
+	if sumHost.Available || hostDialAttempts.Load() != 0 {
+		t.Fatalf("expected 0 DevToolsActivePort dial attempts against live host default User Data dir without explicit opt-in, got attempts=%d sum=%+v", hostDialAttempts.Load(), sumHost)
+	}
+
+	// Case 4: RunPeriodicFamilySync MUST NOT automatically dial DevToolsActivePort in background
+	pCtx, pCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer pCancel()
+	scHostDefault.RunPeriodicFamilySync(pCtx, 10*time.Millisecond)
+	if hostDialAttempts.Load() != 0 {
+		t.Fatalf("expected RunPeriodicFamilySync never to dial host DevToolsActivePort, got attempts=%d", hostDialAttempts.Load())
+	}
+
+	// Case 5: Win32 extended-length path prefix (\\?\) pointing at host default User Data MUST NOT bypass block
+	scExtendedPath := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: `\\?\` + hostChromeUD, IsDefaultUserData: true},
+		},
+	})
+	sumExt, err := scExtendedPath.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("scExtendedPath.SyncFamilyRoles failed: %v", err)
+	}
+	if sumExt.Available || hostDialAttempts.Load() != 0 {
+		t.Fatalf("expected 0 DevToolsActivePort dial attempts for \\\\?\\ extended host path, got attempts=%d sum=%+v", hostDialAttempts.Load(), sumExt)
+	}
+
+	// Case 6: Other Chromium channels under %LOCALAPPDATA% (e.g. Chrome Canary / Beta / Chromium / Vivaldi) MUST NOT dial
+	canaryUD := filepath.Join(fakeLocalApp, "Google", "Chrome SxS", "User Data")
+	_ = os.MkdirAll(filepath.Join(canaryUD, "Default"), 0o755)
+	_ = os.WriteFile(filepath.Join(canaryUD, "Default", "Preferences"), []byte(`{}`), 0o644)
+	_ = os.WriteFile(filepath.Join(canaryUD, "DevToolsActivePort"), []byte(mockPort+"\n/devtools/browser/fake-canary-guid\n"), 0o644)
+	scCanary := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome Canary", ExePath: "chrome.exe", UserDataDir: canaryUD, IsDefaultUserData: true},
+		},
+	})
+	sumCanary, err := scCanary.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("scCanary.SyncFamilyRoles failed: %v", err)
+	}
+	if sumCanary.Available || hostDialAttempts.Load() != 0 {
+		t.Fatalf("expected 0 DevToolsActivePort dial attempts for Chrome SxS host default User Data, got attempts=%d sum=%+v", hostDialAttempts.Load(), sumCanary)
+	}
+
+	// Case 7: Unset LOCALAPPDATA while USERPROFILE points to host user home (%USERPROFILE%\AppData\Local\Google\Chrome\User Data)
+	fakeHome := filepath.Join(tmp, "FakeUserHome")
+	homeChromeUD := filepath.Join(fakeHome, "AppData", "Local", "Google", "Chrome", "User Data")
+	_ = os.MkdirAll(filepath.Join(homeChromeUD, "Default"), 0o755)
+	_ = os.WriteFile(filepath.Join(homeChromeUD, "Default", "Preferences"), []byte(`{}`), 0o644)
+	_ = os.WriteFile(filepath.Join(homeChromeUD, "DevToolsActivePort"), []byte(mockPort+"\n/devtools/browser/fake-home-guid\n"), 0o644)
+	t.Setenv("LOCALAPPDATA", "")
+	t.Setenv("USERPROFILE", fakeHome)
+	scNoLocalAppEnv := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: homeChromeUD, IsDefaultUserData: true},
+		},
+	})
+	sumNoEnv, err := scNoLocalAppEnv.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("scNoLocalAppEnv.SyncFamilyRoles failed: %v", err)
+	}
+	if sumNoEnv.Available || hostDialAttempts.Load() != 0 {
+		t.Fatalf("expected 0 DevToolsActivePort dial attempts when LOCALAPPDATA is unset, got attempts=%d sum=%+v", hostDialAttempts.Load(), sumNoEnv)
+	}
+
+	// Case 8: NTFS directory junction / symlink alias pointing to host default User Data MUST NOT bypass block
+	t.Setenv("LOCALAPPDATA", fakeLocalApp)
+	if runtime.GOOS == "windows" {
+		junctionUD := filepath.Join(tmp, "ChromeJunctionAlias")
+		if err := exec.Command("cmd", "/c", "mklink", "/J", junctionUD, hostChromeUD).Run(); err == nil {
+			defer os.Remove(junctionUD)
+			scJunction := browserscan.NewScanner(browserscan.ScannerConfig{
+				Store: vStore,
+				CustomBrowsers: []browserscan.BrowserSpec{
+					{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: junctionUD, IsDefaultUserData: false},
+				},
+			})
+			sumJunction, jErr := scJunction.SyncFamilyRoles(context.Background())
+			if jErr != nil {
+				t.Fatalf("scJunction.SyncFamilyRoles failed: %v", jErr)
+			}
+			if sumJunction.Available || hostDialAttempts.Load() != 0 {
+				t.Fatalf("expected 0 DevToolsActivePort dial attempts via NTFS junction alias, got attempts=%d sum=%+v", hostDialAttempts.Load(), sumJunction)
+			}
+		}
+	}
+
+	// Case 9: Any custom/portable directory whose DevToolsActivePort points to port 9222 MUST NEVER dial 127.0.0.1:9222
+	portable9222UD := filepath.Join(tmp, "PortableChrome9222")
+	_ = os.MkdirAll(filepath.Join(portable9222UD, "Default"), 0o755)
+	_ = os.WriteFile(filepath.Join(portable9222UD, "Default", "Preferences"), []byte(`{}`), 0o644)
+	_ = os.WriteFile(filepath.Join(portable9222UD, "DevToolsActivePort"), []byte("9222\n/devtools/browser/fake-9222-guid\n"), 0o644)
+	scPort9222 := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store: vStore,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Portable Chrome", ExePath: "chrome.exe", UserDataDir: portable9222UD, IsDefaultUserData: false},
+		},
+	})
+	t09222 := time.Now()
+	sum9222, err := scPort9222.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("scPort9222.SyncFamilyRoles failed: %v", err)
+	}
+	if elapsed9222 := time.Since(t09222); elapsed9222 > 500*time.Millisecond {
+		t.Fatalf("expected port 9222 block to reject immediately before TCP dial, took %v", elapsed9222)
+	}
+	if sum9222.Available || !strings.Contains(sum9222.Note, "Đã tắt kết nối tự động") {
+		t.Fatalf("expected port 9222 DevToolsActivePort to be blocked with safety note, got %+v", sum9222)
+	}
+
+	// Case 10: Setting AGY_ALLOW_HOST_CDP=1 in environment MUST NOT re-enable dialing host default User Data
+	t.Setenv("AGY_ALLOW_HOST_CDP", "1")
+	sumEnvBypass, err := scHostDefault.SyncFamilyRoles(context.Background())
+	if err != nil {
+		t.Fatalf("scHostDefault with AGY_ALLOW_HOST_CDP=1 failed: %v", err)
+	}
+	if sumEnvBypass.Available || hostDialAttempts.Load() != 0 {
+		t.Fatalf("expected AGY_ALLOW_HOST_CDP=1 NOT to dial host default User Data, got attempts=%d sum=%+v", hostDialAttempts.Load(), sumEnvBypass)
 	}
 }

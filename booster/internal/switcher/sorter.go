@@ -15,6 +15,7 @@ type AccountQuota struct {
 	Email                  string    `json:"email"`
 	Tier                   string    `json:"tier,omitempty"`
 	TierVerified           bool      `json:"-"`
+	FromLiveSummaryOnly    bool      `json:"-"`
 	WeeklyFraction         float64   `json:"weekly_fraction"`
 	FiveHourFraction       float64   `json:"five_hour_fraction"`
 	ClaudeWeeklyFraction   float64   `json:"claude_weekly_fraction"`
@@ -211,11 +212,11 @@ func compareWindowPair(wkA, fhA, wkB, fhB float64, preferHighWeekly bool) (decid
 }
 
 type singlePoolSmartMetrics struct {
-	burnPerDay float64
-	score      float64
-	runwayTier int
-	bottleneck float64
-	hint       string
+	burnPerDay     float64
+	score          float64
+	runwayTier     int
+	survivalMargin float64
+	hint           string
 }
 
 func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg Config, now time.Time) singlePoolSmartMetrics {
@@ -234,55 +235,83 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 		hrsFh = tFh.Sub(now).Hours()
 	}
 
-	baseThr := cfg.QuotaThreshold
-	if baseThr <= 0 {
-		baseThr = 0.20
-	}
-	ultFloor := baseThr
+	wkBase := cfg.EffectiveWeeklyThreshold()
+	fhBase := cfg.EffectiveFiveHourThreshold()
+	ultWkFloor := wkBase
+	ultFhFloor := fhBase
 	if cfg.LastMileDrain {
-		ultFloor = math.Min(baseThr, 0.06)
+		if wkBase < 0.10 {
+			ultWkFloor = math.Min(wkBase, math.Max(0.01, wkBase*0.4))
+		} else {
+			ultWkFloor = math.Min(wkBase, 0.06)
+		}
+		ultFhFloor = math.Min(fhBase, 0.06)
 	}
 
 	rawBurnPerDay := (wk * 100.0) / (hrsWk / 24.0)
 	roundedBurn := math.Round(rawBurnPerDay*10) / 10
 
-	usableWk := math.Max(0, wk-ultFloor)
+	usableWk := math.Max(0, wk-ultWkFloor)
 	usableBurnPerDay := (usableWk * 100.0) / (hrsWk / 24.0)
 
 	bottleneck := math.Min(wk, fh)
-	isLastMileWk := cfg.LastMileDrain && hasOpenWk && hrsWk > 0 && hrsWk <= 6.0 && bottleneck >= 0.12
-	isLastMile5h := cfg.LastMileDrain && hrsFh > 0 && hrsFh <= 0.75 && wk >= math.Max(baseThr+0.15, 0.35) && fh >= 0.12
+	lastMileWkMin := 0.12
+	if wkBase < 0.10 {
+		lastMileWkMin = math.Max(0.02, ultWkFloor+0.01)
+	}
+	lastMileFhMin := math.Min(fhBase, 0.12)
+	isLastMileWk := cfg.LastMileDrain && hasOpenWk && hrsWk > 0 && hrsWk <= 6.0 && wk >= lastMileWkMin && fh >= lastMileFhMin
+	isLastMile5h := cfg.LastMileDrain && hrsFh > 0 && hrsFh <= 0.75 && wk >= math.Max(wkBase+0.15, 0.35) && fh >= math.Max(0.03, ultFhFloor+0.01)
 
-	exitNow := baseThr
-	if isLastMileWk || isLastMile5h {
-		exitNow = 0.06
+	wkExit := wkBase
+	if isLastMileWk {
+		wkExit = ultWkFloor
 	}
-	sessionRunway := bottleneck - exitNow
-	minRequiredRunway := 0.12
+	fhExit := fhBase
 	if isLastMileWk || isLastMile5h {
-		minRequiredRunway = 0.06
-	}
-	runwayTier := 0
-	if sessionRunway >= minRequiredRunway-1e-6 {
-		runwayTier = 1
+		fhExit = ultFhFloor
 	}
 
-	entryFloor := math.Min(0.50, math.Max(baseThr+0.12, 0.32))
+	wkRunway := wk - wkExit
+	fhRunway := fh - fhExit
+	minReqWkRunway := math.Min(0.12, math.Max(0.03, wkExit*0.6))
+	if isLastMileWk && minReqWkRunway > 0.06 {
+		minReqWkRunway = 0.06
+	}
+	minReqFhRunway := 0.12
+	if isLastMileWk || isLastMile5h {
+		minReqFhRunway = 0.06
+	}
+	wkConstrained := wkRunway < minReqWkRunway-1e-6
+	fhConstrained := fhRunway < minReqFhRunway-1e-6
+	runwayTier := 1
+	if wkConstrained || fhConstrained {
+		runwayTier = 0
+	}
+
+	entryWkFloor := math.Min(0.50, math.Max(wkBase+minReqWkRunway, wkBase*1.6))
+	entryScale := math.Max(entryWkFloor, 0.32)
 	score := usableBurnPerDay * (0.85 + 0.15*fh)
 	if !hasOpenWk && wk >= 0.999 {
 		// Gently conserve pristine 100% accounts whose 7-day timer hasn't started yet
 		score *= 0.92
 	}
-	has5hHarvest := hrsFh > 0 && hrsFh <= 1.0 && runwayTier == 1 && wk >= entryFloor
+	has5hHarvest := hrsFh > 0 && hrsFh <= 1.0 && runwayTier == 1 && wk >= entryWkFloor
 	if has5hHarvest {
 		score += 10.0 * (1.0 - hrsFh/1.0)
 	}
 	if isLastMileWk {
-		score += 35.0 + 40.0*math.Max(0, bottleneck-0.06)
+		score += 35.0 + 40.0*math.Max(0, bottleneck-ultWkFloor)
+	}
+	var survivalMargin float64
+	if wkRunway > 0 && fhRunway > 0 {
+		survivalMargin = math.Min(wkRunway, fhRunway)
+	} else {
+		survivalMargin = math.Min(wk-0.01, fh-0.02)
 	}
 	if runwayTier == 0 {
-		effCap := math.Max(0.005, bottleneck-0.02)
-		score *= effCap / math.Max(entryFloor, 0.32)
+		effCap := math.Max(0.005, survivalMargin)
+		score *= effCap / entryScale
 	}
 
 	var hint string
@@ -291,10 +320,10 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 		hint = "🔥 Vét tuần <6h"
 	case has5hHarvest:
 		hint = fmt.Sprintf("⚡ Vét 5h · %.0f%%/ngày", roundedBurn)
-	case runwayTier == 0 && fh < wk && fh > 0:
+	case runwayTier == 0 && fhConstrained && (!wkConstrained || fhRunway < wkRunway) && fh > 0:
 		hint = fmt.Sprintf("⏳ Hồi 5h · %.0f%%/ngày", roundedBurn)
-	case runwayTier == 0 && wk <= fh && wk > 0:
-		hint = fmt.Sprintf("⏳ Sát ngưỡng · %.0f%%/ngày", roundedBurn)
+	case runwayTier == 0 && wk > 0:
+		hint = fmt.Sprintf("⏳ Sát ngưỡng Tuần · %.0f%%/ngày", roundedBurn)
 	case !hasOpenWk && wk >= 0.999:
 		hint = "🛡️ Chưa khui tuần"
 	case roundedBurn >= 15.5:
@@ -304,11 +333,11 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 	}
 
 	return singlePoolSmartMetrics{
-		burnPerDay: roundedBurn,
-		score:      math.Round(score*100) / 100,
-		runwayTier: runwayTier,
-		bottleneck: bottleneck,
-		hint:       hint,
+		burnPerDay:     roundedBurn,
+		score:          math.Round(score*100) / 100,
+		runwayTier:     runwayTier,
+		survivalMargin: survivalMargin,
+		hint:           hint,
 	}
 }
 
@@ -334,17 +363,15 @@ func computeSmartMetricsAt(c *Candidate, pool string, cfg Config, now time.Time)
 				chosen = mCld
 			}
 		} else {
-			// When constrained in runwayTier 0, bottleneck across both pools governs survival
-			minBot := math.Min(mGem.bottleneck, mCld.bottleneck)
-			baseThr := cfg.QuotaThreshold
-			if baseThr <= 0 {
-				baseThr = 0.20
-			}
-			entryFloor := math.Min(0.50, math.Max(baseThr+0.12, 0.32))
+			// When constrained in runwayTier 0, window survival margin across both pools governs survival
+			minSurvival := math.Min(mGem.survivalMargin, mCld.survivalMargin)
+			wkBase := cfg.EffectiveWeeklyThreshold()
+			minReqWk := math.Min(0.12, math.Max(0.03, wkBase*0.6))
+			entryScale := math.Max(math.Min(0.50, math.Max(wkBase+minReqWk, wkBase*1.6)), 0.32)
 			maxBurn := math.Max(mGem.burnPerDay, mCld.burnPerDay)
 			chosen.burnPerDay = maxBurn
-			chosen.score = math.Round((maxBurn*(math.Max(0.005, minBot-0.02)/math.Max(entryFloor, 0.32)))*100) / 100
-			if mCld.bottleneck < mGem.bottleneck {
+			chosen.score = math.Round((maxBurn*(math.Max(0.005, minSurvival)/entryScale))*100) / 100
+			if mCld.survivalMargin < mGem.survivalMargin {
 				chosen.hint = mCld.hint
 			}
 		}
@@ -360,9 +387,20 @@ func computeSmartMetricsAt(c *Candidate, pool string, cfg Config, now time.Time)
 	}
 }
 
-func isCandidateLastMileEligible(c Candidate, pool string, now time.Time) bool {
+func isCandidateLastMileEligible(c Candidate, pool string, cfg Config, now time.Time) bool {
+	wkBase := cfg.EffectiveWeeklyThreshold()
+	fhBase := cfg.EffectiveFiveHourThreshold()
+	ultWkFloor := math.Min(wkBase, 0.06)
+	if wkBase < 0.10 {
+		ultWkFloor = math.Min(wkBase, math.Max(0.01, wkBase*0.4))
+	}
+	lastMileWkMin := 0.12
+	if wkBase < 0.10 {
+		lastMileWkMin = math.Max(0.02, ultWkFloor+0.01)
+	}
+	lastMileFhMin := math.Min(fhBase, 0.12)
 	check := func(wk, fh float64, wkReset string) bool {
-		if math.Min(wk, fh) < 0.12 {
+		if wk < lastMileWkMin || fh < lastMileFhMin {
 			return false
 		}
 		tWk, ok := ParseResetTimestamp(wkReset)
@@ -378,8 +416,8 @@ func isCandidateLastMileEligible(c Candidate, pool string, now time.Time) bool {
 	case PoolModeBoth:
 		return (check(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset) ||
 			check(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset)) &&
-			math.Min(c.WeeklyFraction, c.FiveHourFraction) >= 0.12 &&
-			math.Min(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction) >= 0.12
+			c.WeeklyFraction >= lastMileWkMin && c.FiveHourFraction >= lastMileFhMin &&
+			c.ClaudeWeeklyFraction >= lastMileWkMin && c.ClaudeFiveHourFraction >= lastMileFhMin
 	default:
 		return check(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset)
 	}
@@ -412,25 +450,30 @@ func compareCandidatesForPoolWithConfig(a, b Candidate, cfg Config, pool string)
 	return a.Email < b.Email
 }
 
-func isBelowPoolThreshold(wk, fh, cwk, cfh, threshold float64, pool string) bool {
+func isBelowPoolWindowThresholds(wk, fh, cwk, cfh, wkThr, fhThr float64, pool string) bool {
 	switch pool {
 	case PoolModeClaude:
-		return cwk <= threshold || cfh <= threshold
+		return cwk <= wkThr || cfh <= fhThr
 	case PoolModeBoth:
-		return wk <= threshold || fh <= threshold || cwk <= threshold || cfh <= threshold
+		return wk <= wkThr || fh <= fhThr || cwk <= wkThr || cfh <= fhThr
 	default:
-		return wk <= threshold || fh <= threshold
+		return wk <= wkThr || fh <= fhThr
 	}
 }
 
 func isAboveFallbackFloor(c Candidate, pool string) bool {
+	const (
+		wkFloor = 0.01
+		fhFloor = 0.02
+	)
 	switch pool {
 	case PoolModeClaude:
-		return c.ClaudeWeeklyFraction > 0.02 && c.ClaudeFiveHourFraction > 0.02
+		return c.ClaudeWeeklyFraction > wkFloor && c.ClaudeFiveHourFraction > fhFloor
 	case PoolModeBoth:
-		return c.WeeklyFraction > 0.02 && c.FiveHourFraction > 0.02 && c.ClaudeWeeklyFraction > 0.02 && c.ClaudeFiveHourFraction > 0.02
+		return c.WeeklyFraction > wkFloor && c.FiveHourFraction > fhFloor &&
+			c.ClaudeWeeklyFraction > wkFloor && c.ClaudeFiveHourFraction > fhFloor
 	default:
-		return c.WeeklyFraction > 0.02 && c.FiveHourFraction > 0.02
+		return c.WeeklyFraction > wkFloor && c.FiveHourFraction > fhFloor
 	}
 }
 
@@ -560,6 +603,16 @@ func BuildAccountViewsForPool(
 		}
 
 		computeSmartMetricsAt(&cand, pool, cfg, now)
+		if hasQ && q.FromLiveSummaryOnly && strings.HasPrefix(cand.PriorityHint, "⏳ Hồi 5h") {
+			cand.PriorityHint = strings.Replace(cand.PriorityHint, "⏳ Hồi 5h", "⏳ Chờ tách bình", 1)
+		}
+
+		evalWkThr := cfg.EffectiveWeeklyThreshold()
+		evalFhThr := cfg.EffectiveFiveHourThreshold()
+		if hasQ && q.FromLiveSummaryOnly && cfg.WeeklyQuotaThreshold > 0 {
+			minThr := math.Min(evalWkThr, evalFhThr)
+			evalWkThr, evalFhThr = minThr, minThr
+		}
 
 		switch {
 		case cand.IsActive:
@@ -584,7 +637,7 @@ func BuildAccountViewsForPool(
 		case tier == "PRO_TRIAL" && (pool == PoolModeClaude || pool == PoolModeBoth):
 			cand.Eligible = false
 			cand.SkipReason = "no_claude_on_trial"
-		case hasQ && isBelowPoolThreshold(wk, fh, cwk, cfh, cfg.QuotaThreshold, pool) && !(cfg.LastMileDrain && isCandidateLastMileEligible(cand, pool, now)):
+		case hasQ && isBelowPoolWindowThresholds(wk, fh, cwk, cfh, evalWkThr, evalFhThr, pool) && !(cfg.LastMileDrain && !q.FromLiveSummaryOnly && isCandidateLastMileEligible(cand, pool, cfg, now)):
 			cand.Eligible = false
 			cand.SkipReason = "below_threshold"
 		}

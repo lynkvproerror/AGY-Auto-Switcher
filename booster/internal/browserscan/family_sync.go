@@ -512,35 +512,20 @@ func (sc *Scanner) collectKnownGaiaEmails(browsers []BrowserSpec) map[string]str
 	return out
 }
 
-// RunPeriodicFamilySync runs non-intrusive silent background Family synchronization at a regular interval
-// without ever launching new browser windows (0 window flicker).
-func (sc *Scanner) RunPeriodicFamilySync(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		interval = 3 * time.Minute
-	}
-	initTimer := time.NewTimer(15 * time.Second)
-	select {
-	case <-ctx.Done():
-		initTimer.Stop()
-		return
-	case <-initTimer.C:
-		sCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-		_, _ = sc.SyncFamilyRolesWithOptions(sCtx, false)
-		cancel()
-	}
+// RunPeriodicFamilySync waits until ctx cancellation without dialing DevToolsActivePort automatically,
+// preventing Chrome 136+ "Cho phép gỡ lỗi từ xa?" ("Allow remote debugging?") permission modal popups.
+func (sc *Scanner) RunPeriodicFamilySync(ctx context.Context, _ time.Duration) {
+	<-ctx.Done()
+}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			sCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-			_, _ = sc.SyncFamilyRolesWithOptions(sCtx, false)
-			cancel()
-		}
+func (sc *Scanner) canDialBrowserDevToolsEndpoint(spec BrowserSpec, hostPort string) bool {
+	if isBlockedHostDebugPort(hostPort) {
+		return false
 	}
+	if isHostDefaultBrowserUserDataDir(spec.UserDataDir) {
+		return false
+	}
+	return true
 }
 
 func readBrowserDevToolsEndpoint(userDataDir string) (hostPort string, wsPath string, ok bool) {
@@ -620,28 +605,36 @@ func (sc *Scanner) SyncFamilyRolesWithOptions(ctx context.Context, allowLaunch b
 		_, _ = sc.Scan(ctx)
 	}
 
-	browsers := sc.cfg.CustomBrowsers
-	if len(browsers) == 0 {
-		browsers = discoverInstalledBrowsers()
-	}
+	browsers := sc.resolvedBrowsers()
 
 	var activeSpec BrowserSpec
 	var hostPort, wsPath string
 	foundCDP := false
+	blockedHostCDP := false
 	for _, b := range browsers {
-		if hp, wp, ok := readBrowserDevToolsEndpoint(b.UserDataDir); ok {
-			activeSpec = b
-			hostPort = hp
-			wsPath = wp
-			foundCDP = true
-			break
+		hp, wp, ok := readBrowserDevToolsEndpoint(b.UserDataDir)
+		if !ok {
+			continue
 		}
+		if !sc.canDialBrowserDevToolsEndpoint(b, hp) {
+			blockedHostCDP = true
+			continue
+		}
+		activeSpec = b
+		hostPort = hp
+		wsPath = wp
+		foundCDP = true
+		break
 	}
 	if !foundCDP {
+		note := "Trình duyệt chưa bật cổng gỡ lỗi cục bộ"
+		if blockedHostCDP {
+			note = "Đã tắt kết nối tự động vào cổng gỡ lỗi Chrome gốc để tránh hộp thoại Cho phép gỡ lỗi từ xa"
+		}
 		sum := FamilySyncSummary{
 			Available:    false,
 			LastSyncedAt: time.Now().UTC(),
-			Note:         "Trình duyệt chưa bật cổng gỡ lỗi cục bộ",
+			Note:         note,
 		}
 		sc.mu.Lock()
 		sc.lastFamSync = sum

@@ -39,7 +39,24 @@ type cdpClient struct {
 	closed  atomic.Bool
 }
 
+func isBlockedHostDebugPort(hostPort string) bool {
+	trimmed := strings.TrimSpace(hostPort)
+	if trimmed == "" {
+		return false
+	}
+	port := trimmed
+	if _, p, err := net.SplitHostPort(trimmed); err == nil {
+		port = p
+	} else if idx := strings.LastIndex(trimmed, ":"); idx >= 0 {
+		port = trimmed[idx+1:]
+	}
+	return strings.TrimSpace(port) == "9222"
+}
+
 func dialCDPClient(ctx context.Context, hostPort string, wsPath string) (*cdpClient, error) {
+	if isBlockedHostDebugPort(hostPort) {
+		return nil, errors.New("refusing to dial reserved host browser DevTools port 9222")
+	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", hostPort)
 	if err != nil {

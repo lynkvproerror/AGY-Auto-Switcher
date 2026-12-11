@@ -199,16 +199,20 @@
       display: inline-flex; align-items: center; background: #050912; border: 1px solid var(--border);
       border-radius: 7px; overflow: hidden; height: 28px;
     }
+    .stepper-box.weekly-stepper { border-color: rgba(52, 211, 153, 0.45); }
     .step-btn {
       background: transparent; color: #cbd5e1; border: none; border-radius: 0; padding: 0 8px;
       height: 100%; font-size: 14px; font-weight: 700; justify-content: center;
     }
     .step-btn:hover:not(:disabled) { background: rgba(56, 189, 248, 0.16); color: #fff; }
-    #cfgThresholdPct {
+    .weekly-stepper .step-btn:hover:not(:disabled) { background: rgba(16, 185, 129, 0.22); color: #fff; }
+    #cfgThresholdPct, #cfgWeeklyThresholdPct {
       width: 42px; border: none; background: transparent; text-align: center; padding: 0 2px;
       font-size: 12.5px; font-weight: 700; color: #f8fafc; -moz-appearance: textfield;
     }
-    #cfgThresholdPct::-webkit-outer-spin-button, #cfgThresholdPct::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    #cfgWeeklyThresholdPct { color: #d1fae5; }
+    #cfgThresholdPct::-webkit-outer-spin-button, #cfgThresholdPct::-webkit-inner-spin-button,
+    #cfgWeeklyThresholdPct::-webkit-outer-spin-button, #cfgWeeklyThresholdPct::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
     .step-unit { font-size: 11.5px; color: #94a3b8; padding-right: 6px; font-weight: 700; }
     .preset-chips { display: inline-flex; align-items: center; gap: 4px; }
     .preset-chip {
@@ -217,6 +221,7 @@
     }
     .preset-chip:hover:not(:disabled) { color: #e2e8f0; border-color: #475569; }
     .preset-chip.active { background: rgba(14, 165, 233, 0.18); border-color: rgba(56, 189, 248, 0.6); color: #7dd3fc; }
+    .preset-chip.weekly-chip.active { background: rgba(16, 185, 129, 0.22); border-color: rgba(52, 211, 153, 0.65); color: #a7f3d0; }
     .stat-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .pill {
       background: #080d19; border: 1px solid var(--border); border-radius: 8px;
@@ -353,7 +358,7 @@
             <label class="switch-tile" id="tileAutoSwitch">
               <span class="st-copy">
                 <span class="st-title">⚡ Tự động đổi tài khoản</span>
-                <span class="st-sub">Chuyển ngầm khi Quota chạm mức ngưỡng bên dưới</span>
+                <span class="st-sub">Chuyển ngầm khi Quota Giờ (5h) hoặc Quota Tuần chạm ngưỡng riêng bên dưới</span>
               </span>
               <input type="checkbox" id="cfgAutoSwitch" onchange="onConfigControlChange()">
               <span class="switch-slider"></span>
@@ -394,18 +399,33 @@
             </select>
           </label>
           <div class="param-group" id="thresholdControlGroup">
-            <span>Đổi khi ≤</span>
+            <span style="color:#7dd3fc;font-weight:700;" title="Ngưỡng tự động chuyển theo lượng Quota Giờ (chu kỳ 5h ngắn hạn, áp dụng cho mọi tài khoản): chuyển sang tài khoản khác chờ hồi khi bình 5h chạm mức này">⏱️ Giờ (5h) ≤</span>
             <div class="stepper-box">
-              <button type="button" class="step-btn" id="btnThrDec" onclick="stepThreshold(-2)" title="Giảm ngưỡng 2%">−</button>
-              <input type="number" id="cfgThresholdPct" min="2" max="95" step="1" value="20" aria-label="Ngưỡng phần trăm đổi tài khoản">
+              <button type="button" class="step-btn" id="btnThrDec" onclick="stepThreshold(-2)" title="Giảm ngưỡng Quota Giờ (5h) 2%">−</button>
+              <input type="number" id="cfgThresholdPct" min="2" max="95" step="0.5" value="20" aria-label="Ngưỡng phần trăm đổi tài khoản theo Quota Giờ 5h">
               <span class="step-unit">%</span>
-              <button type="button" class="step-btn" id="btnThrInc" onclick="stepThreshold(2)" title="Tăng ngưỡng 2%">+</button>
+              <button type="button" class="step-btn" id="btnThrInc" onclick="stepThreshold(2)" title="Tăng ngưỡng Quota Giờ (5h) 2%">+</button>
             </div>
             <div class="preset-chips">
               <button type="button" class="preset-chip" data-pct="10" onclick="setThresholdPreset(10)">10%</button>
               <button type="button" class="preset-chip" data-pct="15" onclick="setThresholdPreset(15)">15%</button>
               <button type="button" class="preset-chip" data-pct="20" onclick="setThresholdPreset(20)">20%</button>
               <button type="button" class="preset-chip" data-pct="30" onclick="setThresholdPreset(30)">30%</button>
+            </div>
+          </div>
+          <div class="param-group" id="weeklyThresholdControlGroup">
+            <span style="color:#6ee7b7;font-weight:700;" title="Ngưỡng tự động chuyển theo tổng Quota Tuần (chu kỳ 7 ngày dài hạn, áp dụng cho mọi tài khoản): giữ phiên không bị đổi sớm khi Quota Giờ (5h) vẫn còn dồi dào, vét sâu Quota Tuần tới 1%–2%">📅 Tuần ≤</span>
+            <div class="stepper-box weekly-stepper">
+              <button type="button" class="step-btn" id="btnWeeklyThrDec" onclick="stepWeeklyThreshold(-1)" title="Giảm ngưỡng Quota Tuần 1%">−</button>
+              <input type="number" id="cfgWeeklyThresholdPct" min="1" max="95" step="0.5" value="2" aria-label="Ngưỡng phần trăm đổi tài khoản theo Quota Tuần">
+              <span class="step-unit">%</span>
+              <button type="button" class="step-btn" id="btnWeeklyThrInc" onclick="stepWeeklyThreshold(1)" title="Tăng ngưỡng Quota Tuần 1%">+</button>
+            </div>
+            <div class="preset-chips">
+              <button type="button" class="preset-chip weekly-chip" data-weekly-pct="1" onclick="setWeeklyThresholdPreset(1)">1%</button>
+              <button type="button" class="preset-chip weekly-chip" data-weekly-pct="2" onclick="setWeeklyThresholdPreset(2)">2%</button>
+              <button type="button" class="preset-chip weekly-chip" data-weekly-pct="5" onclick="setWeeklyThresholdPreset(5)">5%</button>
+              <button type="button" class="preset-chip weekly-chip" data-weekly-pct="10" onclick="setWeeklyThresholdPreset(10)">10%</button>
             </div>
           </div>
         </div>
@@ -624,12 +644,25 @@
 
     let configSaveTimer = null;
     let saveBadgeResetTimer = null;
+    let configEditSeq = 0;
+    let configInFlightCount = 0;
+    let configSaveQueued = false;
+    let currentFhThresholdPct = 20;
+    let currentWkThresholdPct = 2;
     const thrInput = document.getElementById('cfgThresholdPct');
+    const weeklyThrInput = document.getElementById('cfgWeeklyThresholdPct');
     const stratInput = document.getElementById('cfgRankStrategy');
-    [thrInput, stratInput].forEach(el => {
+    [thrInput, weeklyThrInput, stratInput].forEach(el => {
       if (el) {
         el.addEventListener('focus', () => { configDirty = true; });
         el.addEventListener('mousedown', () => { configDirty = true; });
+        el.addEventListener('blur', () => {
+          if (el === thrInput) clampThresholdInput(true);
+          if (el === weeklyThrInput) clampWeeklyThresholdInput(true);
+          if (!configSaveTimer && configInFlightCount === 0) {
+            configDirty = false;
+          }
+        });
       }
     });
     if (thrInput) {
@@ -639,33 +672,78 @@
         scheduleSaveSwitcherConfig(420);
       });
       thrInput.addEventListener('change', () => {
-        clampThresholdInput();
+        clampThresholdInput(true);
         scheduleSaveSwitcherConfig(0);
       });
       thrInput.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter') {
           ev.preventDefault();
-          clampThresholdInput();
+          clampThresholdInput(true);
           scheduleSaveSwitcherConfig(0);
           thrInput.blur();
         }
       });
     }
+    if (weeklyThrInput) {
+      weeklyThrInput.addEventListener('input', () => {
+        configDirty = true;
+        syncPresetChips();
+        scheduleSaveSwitcherConfig(420);
+      });
+      weeklyThrInput.addEventListener('change', () => {
+        clampWeeklyThresholdInput(true);
+        scheduleSaveSwitcherConfig(0);
+      });
+      weeklyThrInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          clampWeeklyThresholdInput(true);
+          scheduleSaveSwitcherConfig(0);
+          weeklyThrInput.blur();
+        }
+      });
+    }
 
-    function clampThresholdInput() {
+    function roundPctInput(rawVal, fallback) {
+      const parsed = parseFloat(rawVal);
+      if (isNaN(parsed)) return fallback;
+      return Math.round(parsed * 10) / 10;
+    }
+
+    function clampThresholdInput(writeBack) {
       if (!thrInput) return 20;
-      let v = Math.round(parseFloat(thrInput.value || '20'));
-      if (isNaN(v)) v = 20;
+      let v = roundPctInput(thrInput.value || '20', 20);
       v = Math.max(2, Math.min(95, v));
-      thrInput.value = v;
+      if (writeBack !== false && document.activeElement !== thrInput) {
+        thrInput.value = v;
+      } else if (writeBack === true) {
+        thrInput.value = v;
+      }
+      syncPresetChips();
+      return v;
+    }
+
+    function clampWeeklyThresholdInput(writeBack) {
+      if (!weeklyThrInput) return 2;
+      let v = roundPctInput(weeklyThrInput.value || '2', 2);
+      v = Math.max(1, Math.min(95, v));
+      if (writeBack !== false && document.activeElement !== weeklyThrInput) {
+        weeklyThrInput.value = v;
+      } else if (writeBack === true) {
+        weeklyThrInput.value = v;
+      }
       syncPresetChips();
       return v;
     }
 
     function syncPresetChips() {
-      const cur = Math.round(parseFloat((thrInput && thrInput.value) || '20'));
+      const cur = roundPctInput((thrInput && thrInput.value) || '20', 20);
       document.querySelectorAll('.preset-chip[data-pct]').forEach(btn => {
-        btn.classList.toggle('active', parseInt(btn.getAttribute('data-pct'), 10) === cur);
+        btn.classList.toggle('active', Math.abs(parseFloat(btn.getAttribute('data-pct')) - cur) < 1e-6);
+      });
+      const curWk = roundPctInput((weeklyThrInput && weeklyThrInput.value) || '2', 2);
+      document.querySelectorAll('.preset-chip[data-weekly-pct]').forEach(btn => {
+        btn.classList.toggle('active', Math.abs(parseFloat(btn.getAttribute('data-weekly-pct')) - curWk) < 1e-6);
       });
     }
 
@@ -681,9 +759,11 @@
         if (tile && chk) tile.classList.toggle('is-on', !!chk.checked);
       });
       const thrGrp = document.getElementById('thresholdControlGroup');
+      const wkGrp = document.getElementById('weeklyThresholdControlGroup');
       const autoChk = document.getElementById('cfgAutoSwitch');
-      if (thrGrp && autoChk) {
-        thrGrp.classList.toggle('dimmed', !autoChk.checked);
+      if (autoChk) {
+        if (thrGrp) thrGrp.classList.toggle('dimmed', !autoChk.checked);
+        if (wkGrp) wkGrp.classList.toggle('dimmed', !autoChk.checked);
       }
       syncPresetChips();
     }
@@ -706,6 +786,8 @@
     }
 
     function scheduleSaveSwitcherConfig(delayMs) {
+      configDirty = true;
+      configEditSeq += 1;
       syncSwitchTileVisuals();
       setSaveBadgeState('saving', '⏳ Đang lưu...');
       if (configSaveTimer) clearTimeout(configSaveTimer);
@@ -727,8 +809,8 @@
     function stepThreshold(delta) {
       if (!thrInput) return;
       configDirty = true;
-      const cur = Math.round(parseFloat(thrInput.value || '20')) || 20;
-      thrInput.value = Math.max(2, Math.min(95, cur + delta));
+      const cur = roundPctInput(thrInput.value || '20', 20) || 20;
+      thrInput.value = Math.max(2, Math.min(95, Math.round((cur + delta) * 10) / 10));
       scheduleSaveSwitcherConfig(120);
     }
 
@@ -736,6 +818,21 @@
       if (!thrInput) return;
       configDirty = true;
       thrInput.value = Math.max(2, Math.min(95, pct));
+      scheduleSaveSwitcherConfig(0);
+    }
+
+    function stepWeeklyThreshold(delta) {
+      if (!weeklyThrInput) return;
+      configDirty = true;
+      const cur = roundPctInput(weeklyThrInput.value || '2', 2) || 2;
+      weeklyThrInput.value = Math.max(1, Math.min(95, Math.round((cur + delta) * 10) / 10));
+      scheduleSaveSwitcherConfig(120);
+    }
+
+    function setWeeklyThresholdPreset(pct) {
+      if (!weeklyThrInput) return;
+      configDirty = true;
+      weeklyThrInput.value = Math.max(1, Math.min(95, pct));
       scheduleSaveSwitcherConfig(0);
     }
 
@@ -795,10 +892,11 @@
       el.textContent = msg;
     }
 
-    function barColor(pct) {
-      if (pct > 50) return '#22c55e';
-      if (pct > 20) return '#f59e0b';
-      return '#ef4444';
+    function barColor(pct, thrPct) {
+      const thr = (typeof thrPct === 'number' && !isNaN(thrPct)) ? thrPct : 20;
+      if (pct <= thr) return '#ef4444';
+      if (pct > Math.max(50, thr)) return '#22c55e';
+      return '#f59e0b';
     }
 
     function formatResetCountdown(isoStr) {
@@ -824,7 +922,29 @@
       return { text: '↻ ' + String(m).padStart(2, '0') + 'm ' + String(s).padStart(2, '0') + 's', soon: true, expiredSec: 0 };
     }
 
-    function formatLocalResetTooltip(label, pct, isoStr) {
+    function quotaPctValue(frac) {
+      const num = Number(frac ?? 0);
+      const raw = Math.max(0, Math.min(100, (isNaN(num) ? 0 : num) * 100));
+      if (raw > 0 && raw < 15) {
+        const tenth = Math.round(raw * 10) / 10;
+        if (tenth === 0) return 0.1;
+        if (tenth < 15) return tenth;
+      }
+      return Math.round(raw);
+    }
+
+    function formatQuotaPct(frac) {
+      const num = Number(frac ?? 0);
+      const raw = Math.max(0, Math.min(100, (isNaN(num) ? 0 : num) * 100));
+      if (raw > 0 && raw < 15) {
+        const tenth = Math.round(raw * 10) / 10;
+        if (tenth === 0) return '0.1';
+        if (tenth < 15) return tenth.toFixed(1);
+      }
+      return String(Math.round(raw));
+    }
+
+    function formatLocalResetTooltip(label, pctNum, pctText, isoStr) {
       if (isoStr) {
         const ts = Date.parse(isoStr);
         if (!isNaN(ts)) {
@@ -832,35 +952,62 @@
           const pad = n => String(n).padStart(2, '0');
           const localStr = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + ' ' +
             pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear();
-          return label + ': ' + pct + '% · Reset lúc ' + localStr;
+          return label + ': ' + pctText + '% · Reset lúc ' + localStr;
         }
       }
-      if (pct >= 100) {
+      if (pctNum >= 100) {
         return label + ': 100% · Sẵn sàng (chưa mở chu kỳ đếm ngược)';
       }
-      return label + ': ' + pct + '%';
+      return label + ': ' + pctText + '%';
     }
 
-    function renderSingleQuotaWindow(label, frac, resetIso, safeEmail, accStatus) {
-      const pct = Math.max(0, Math.min(100, Math.round((frac ?? 0) * 100)));
-      const col = barColor(pct);
+    function renderSingleQuotaWindow(label, frac, resetIso, safeEmail, accStatus, thrPct) {
+      const pctNum = quotaPctValue(frac ?? 0);
+      const pctText = formatQuotaPct(frac ?? 0);
+      const col = barColor(pctNum, thrPct);
       const cd = formatResetCountdown(resetIso);
-      const tip = formatLocalResetTooltip(label, pct, resetIso).replace(/"/g, '&quot;');
+      const tip = formatLocalResetTooltip(label, pctNum, pctText, resetIso).replace(/"/g, '&quot;');
       const safeIso = (resetIso || '').replace(/"/g, '&quot;');
       const rstHtml = cd
         ? '<span class="q-rst' + (cd.soon ? ' soon' : '') + '" data-reset-iso="' + safeIso + '" data-email="' + (safeEmail || '') + '" data-acc-status="' + (accStatus || 'on') + '">' + cd.text + '</span>'
         : '<span class="q-rst idle" title="Sẵn sàng">—</span>';
       return '<div class="qbar-row" title="' + tip + '">' +
-        '<div class="qbar-top"><span>' + label + ': <b style="color:' + col + ';">' + pct + '%</b></span>' + rstHtml + '</div>' +
-        '<div class="qbar-bg"><div class="qbar-fill" style="width:' + pct + '%;background:' + col + ';"></div></div>' +
+        '<div class="qbar-top"><span>' + label + ': <b style="color:' + col + ';">' + pctText + '%</b></span>' + rstHtml + '</div>' +
+        '<div class="qbar-bg"><div class="qbar-fill" style="width:' + pctNum + '%;background:' + col + ';"></div></div>' +
       '</div>';
     }
 
     function renderDualQuotaBar(wkFrac, fhFrac, wkReset, fhReset, safeEmail, accStatus) {
       return '<div class="qbar-wrap">' +
-        renderSingleQuotaWindow('Tuần', wkFrac, wkReset, safeEmail, accStatus) +
-        renderSingleQuotaWindow('5h', fhFrac, fhReset, safeEmail, accStatus) +
+        renderSingleQuotaWindow('Tuần', wkFrac, wkReset, safeEmail, accStatus, currentWkThresholdPct) +
+        renderSingleQuotaWindow('Giờ (5h)', fhFrac, fhReset, safeEmail, accStatus, currentFhThresholdPct) +
       '</div>';
+    }
+
+    function describeLowQuotaWindowBadge(acc, effPool, wkThrFrac, fhThrFrac) {
+      const poolLabel = effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini');
+      const gemWkLow = (acc.weekly_fraction ?? 0) <= wkThrFrac + 1e-9;
+      const gemFhLow = (acc.five_hour_fraction ?? 0) <= fhThrFrac + 1e-9;
+      const cldWkLow = (acc.claude_weekly_fraction ?? 1) <= wkThrFrac + 1e-9;
+      const cldFhLow = (acc.claude_five_hour_fraction ?? 1) <= fhThrFrac + 1e-9;
+      let wkLow = false, fhLow = false;
+      if (effPool === 'claude') {
+        wkLow = cldWkLow;
+        fhLow = cldFhLow;
+      } else if (effPool === 'both') {
+        wkLow = gemWkLow || cldWkLow;
+        fhLow = gemFhLow || cldFhLow;
+      } else {
+        wkLow = gemWkLow;
+        fhLow = gemFhLow;
+      }
+      if (wkLow && fhLow) {
+        return '<span class="badge badge-warn" title="Cả bình Quota Tuần lẫn bình Quota Giờ (5h) đều đã chạm ngưỡng chuyển">⚠️ Hết Tuần &amp; 5h (' + poolLabel + ')</span>';
+      }
+      if (wkLow) {
+        return '<span class="badge badge-warn" title="Quota Tuần đã chạm ngưỡng Tuần (chờ Reset chu kỳ 7 ngày)">⚠️ Chạm ngưỡng Tuần (' + poolLabel + ')</span>';
+      }
+      return '<span class="badge badge-warn" title="Quota Giờ (5h) đã chạm ngưỡng 5h (tạm nghỉ chờ hồi chu kỳ 5h, Quota Tuần vẫn còn)">⚠️ Chạm ngưỡng 5h (' + poolLabel + ')</span>';
     }
 
     async function triggerAutoExpiredRefresh(email) {
@@ -901,6 +1048,7 @@
     }
 
     async function refreshStatus() {
+      const pollStartEditSeq = configEditSeq;
       try {
         const res = await fetch('/api/status');
         const data = await res.json();
@@ -1001,6 +1149,19 @@
         if (stMsgEl) {
           stMsgEl.textContent = '· ' + humanizeEngineStatus(sw.status_message);
         }
+        const rawFhThr = (sw.config && sw.config.quota_threshold) ? sw.config.quota_threshold : 0.20;
+        const rawWkThr = (sw.config && sw.config.weekly_quota_threshold && sw.config.weekly_quota_threshold > 0)
+          ? sw.config.weekly_quota_threshold
+          : rawFhThr;
+        const canApplyServerConfig = !configDirty && configInFlightCount === 0 && !configSaveTimer && !configSaveQueued && pollStartEditSeq === configEditSeq;
+        if (canApplyServerConfig) {
+          currentFhThresholdPct = Math.round(rawFhThr * 1000) / 10;
+          currentWkThresholdPct = Math.round(rawWkThr * 1000) / 10;
+        } else {
+          currentFhThresholdPct = roundPctInput((thrInput && thrInput.value) || String(currentFhThresholdPct), currentFhThresholdPct);
+          currentWkThresholdPct = roundPctInput((weeklyThrInput && weeklyThrInput.value) || String(currentWkThresholdPct), currentWkThresholdPct);
+        }
+
         const qPillsWrap = document.getElementById('activeQuotaPills');
         if (qPillsWrap) {
           const activeBlocked = activeAcc && (
@@ -1011,14 +1172,18 @@
             activeAcc.skip_reason === 'forbidden_or_tos'
           );
           if (activeAcc && !activeBlocked) {
-            const gWk = Math.round((activeAcc.weekly_fraction ?? 0) * 100);
-            const g5h = Math.round((activeAcc.five_hour_fraction ?? 0) * 100);
-            let pillsHtml = '<span class="mini-qpill">Gemini: <b style="color:' + barColor(gWk) + ';">Tuần ' + gWk + '%</b> · <b style="color:' + barColor(g5h) + ';">5h ' + g5h + '%</b></span>';
+            const gWkNum = quotaPctValue(activeAcc.weekly_fraction ?? 0);
+            const gWkTxt = formatQuotaPct(activeAcc.weekly_fraction ?? 0);
+            const g5hNum = quotaPctValue(activeAcc.five_hour_fraction ?? 0);
+            const g5hTxt = formatQuotaPct(activeAcc.five_hour_fraction ?? 0);
+            let pillsHtml = '<span class="mini-qpill" title="Ngưỡng chuyển: Giờ (5h) ≤ ' + currentFhThresholdPct + '% · Tuần ≤ ' + currentWkThresholdPct + '%">Gemini: <b style="color:' + barColor(gWkNum, currentWkThresholdPct) + ';">Tuần ' + gWkTxt + '%</b> · <b style="color:' + barColor(g5hNum, currentFhThresholdPct) + ';">Giờ (5h) ' + g5hTxt + '%</b></span>';
             const tierNormAct = (activeAcc.tier || 'PRO').toUpperCase();
             if ((tierNormAct !== 'FREE' && tierNormAct !== 'PRO_TRIAL') || activeAcc.has_claude_quota) {
-              const cWk = Math.round((activeAcc.claude_weekly_fraction ?? 1) * 100);
-              const c5h = Math.round((activeAcc.claude_five_hour_fraction ?? 1) * 100);
-              pillsHtml += '<span class="mini-qpill">Claude·GPT: <b style="color:' + barColor(cWk) + ';">Tuần ' + cWk + '%</b> · <b style="color:' + barColor(c5h) + ';">5h ' + c5h + '%</b></span>';
+              const cWkNum = quotaPctValue(activeAcc.claude_weekly_fraction ?? 1);
+              const cWkTxt = formatQuotaPct(activeAcc.claude_weekly_fraction ?? 1);
+              const c5hNum = quotaPctValue(activeAcc.claude_five_hour_fraction ?? 1);
+              const c5hTxt = formatQuotaPct(activeAcc.claude_five_hour_fraction ?? 1);
+              pillsHtml += '<span class="mini-qpill" title="Ngưỡng chuyển: Giờ (5h) ≤ ' + currentFhThresholdPct + '% · Tuần ≤ ' + currentWkThresholdPct + '%">Claude·GPT: <b style="color:' + barColor(cWkNum, currentWkThresholdPct) + ';">Tuần ' + cWkTxt + '%</b> · <b style="color:' + barColor(c5hNum, currentFhThresholdPct) + ';">Giờ (5h) ' + c5hTxt + '%</b></span>';
             }
             qPillsWrap.innerHTML = pillsHtml;
           } else {
@@ -1075,13 +1240,17 @@
 
         const effPool = (sw.effective_pool || 'gemini').toLowerCase();
 
-        if (sw.config && !configDirty) {
+        if (sw.config && canApplyServerConfig) {
           document.getElementById('cfgAutoSwitch').checked = !!sw.config.auto_switch_enabled;
           document.getElementById('cfgLastMileDrain').checked = sw.config.last_mile_drain !== false;
           document.getElementById('cfgAutoResume').checked = !!sw.config.auto_resume_stalled;
           const prefUltraEl = document.getElementById('cfgPreferUltra');
           if (prefUltraEl) prefUltraEl.checked = sw.config.prefer_ultra !== false;
-          document.getElementById('cfgThresholdPct').value = Math.round((sw.config.quota_threshold || 0.20) * 100);
+          document.getElementById('cfgThresholdPct').value = currentFhThresholdPct;
+          const wkEl = document.getElementById('cfgWeeklyThresholdPct');
+          if (wkEl) {
+            wkEl.value = currentWkThresholdPct;
+          }
           const stratEl = document.getElementById('cfgRankStrategy');
           if (stratEl) {
             stratEl.value = sw.config.smart_burn_rate ? 'smart_burn' : (sw.config.prefer_high_weekly ? 'weekly_first' : 'fiveh_first');
@@ -1150,13 +1319,15 @@
           busy: switchingBusy,
           pool: effPool,
           smart: !!(sw.config && sw.config.smart_burn_rate),
+          fhThr: currentFhThresholdPct,
+          wkThr: currentWkThresholdPct,
           rows: list.map(a => [
             a.email, a.tier, a.status, a.is_active, a.eligible,
             a.family_role || '', a.family_owner || '', a.family_note || '',
-            Math.round((a.weekly_fraction ?? 0) * 100),
-            Math.round((a.five_hour_fraction ?? 0) * 100),
-            Math.round((a.claude_weekly_fraction ?? 1) * 100),
-            Math.round((a.claude_five_hour_fraction ?? 1) * 100),
+            formatQuotaPct(a.weekly_fraction ?? 0),
+            formatQuotaPct(a.five_hour_fraction ?? 0),
+            formatQuotaPct(a.claude_weekly_fraction ?? 1),
+            formatQuotaPct(a.claude_five_hour_fraction ?? 1),
             a.weekly_reset || '', a.five_hour_reset || '',
             a.claude_weekly_reset || '', a.claude_five_hour_reset || '',
             a.priority_hint || '', a.smart_score || 0,
@@ -1222,7 +1393,7 @@
               } else if (a.skip_reason === 'no_claude_on_trial') {
                 stBadgeHtml = '<span class="badge badge-muted" title="Gói Pro Trial/Jio không hỗ trợ model Claude">🔒 Không có Claude</span>';
               } else {
-                stBadgeHtml = '<span class="badge badge-warn">⚠️ Quota thấp (' + (effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini')) + ')</span>';
+                stBadgeHtml = describeLowQuotaWindowBadge(a, effPool, rawWkThr, rawFhThr);
               }
               if (a.priority_hint && a.status !== 'off' && !isRevoked && !isVerifyReq && !isForbiddenOrTos && !isFreeTier) {
                 const isSmartActive = !!(sw.config && sw.config.smart_burn_rate);
@@ -1330,7 +1501,15 @@
     }
 
     async function saveSwitcherConfig() {
-      const pct = clampThresholdInput();
+      if (configInFlightCount > 0) {
+        configSaveQueued = true;
+        return;
+      }
+      configSaveQueued = false;
+      const saveSeq = configEditSeq;
+      configInFlightCount += 1;
+      const pct = clampThresholdInput(false);
+      const wkPct = clampWeeklyThresholdInput(false);
       const strat = (document.getElementById('cfgRankStrategy') || {}).value || 'smart_burn';
       const payload = {
         auto_switch_enabled: document.getElementById('cfgAutoSwitch').checked,
@@ -1339,9 +1518,8 @@
         prefer_high_weekly: strat !== 'fiveh_first',
         last_mile_drain: document.getElementById('cfgLastMileDrain').checked,
         auto_resume_stalled: document.getElementById('cfgAutoResume').checked,
-        auto_prime_timers: true,
         quota_threshold: Math.max(0.02, Math.min(0.95, pct / 100.0)),
-        quota_pool_mode: 'auto'
+        weekly_quota_threshold: Math.max(0.01, Math.min(0.95, wkPct / 100.0))
       };
       try {
         const res = await fetch('/api/switcher/config', {
@@ -1351,21 +1529,40 @@
         });
         const data = await res.json();
         if (!res.ok) {
-          setSaveBadgeState('', '⚠️ Lỗi lưu cấu hình');
-          showToast('❌ ' + (data.error || 'Lưu cấu hình thất bại'), true);
+          if (saveSeq === configEditSeq) {
+            setSaveBadgeState('', '⚠️ Lỗi lưu cấu hình');
+            showToast('❌ ' + (data.error || 'Lưu cấu hình thất bại'), true);
+          }
           return;
         }
-        setSaveBadgeState('saved', '✓ Đã lưu & áp dụng (' + Math.round(data.quota_threshold * 100) + '%)');
+        if (saveSeq === configEditSeq && !configSaveTimer) {
+          const savedFhPct = Math.round(data.quota_threshold * 1000) / 10;
+          const savedWkPct = Math.round(((data.weekly_quota_threshold && data.weekly_quota_threshold > 0) ? data.weekly_quota_threshold : data.quota_threshold) * 1000) / 10;
+          setSaveBadgeState('saved', '✓ Đã lưu (Giờ 5h ≤ ' + savedFhPct + '% · Tuần ≤ ' + savedWkPct + '%)');
+        }
         if (data.prefer_ultra && data.auto_switch_enabled) {
           ensureFastPoll();
           setTimeout(stopFastPoll, 4500);
         }
       } catch (e) {
-        setSaveBadgeState('', '⚠️ Mất kết nối');
+        if (saveSeq === configEditSeq) {
+          setSaveBadgeState('', '⚠️ Mất kết nối');
+        }
       } finally {
-        configDirty = false;
-        syncSwitchTileVisuals();
-        refreshStatus();
+        configInFlightCount = Math.max(0, configInFlightCount - 1);
+        if ((configSaveQueued || saveSeq !== configEditSeq) && !configSaveTimer) {
+          configSaveQueued = false;
+          saveSwitcherConfig();
+          return;
+        }
+        const isEditingControl = document.activeElement === thrInput || document.activeElement === weeklyThrInput || document.activeElement === stratInput;
+        if (saveSeq === configEditSeq && !configSaveTimer && !configSaveQueued) {
+          if (!isEditingControl) {
+            configDirty = false;
+          }
+          syncSwitchTileVisuals();
+          refreshStatus();
+        }
       }
     }
 

@@ -145,6 +145,47 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write(raw)
 	})
 
+	buildUISyncSnapshot := func() map[string]any {
+		if s.uiSyncHub == nil && s.uiBridgeMgr == nil {
+			return nil
+		}
+		var bSt uisync.BridgeStatus
+		if s.uiBridgeMgr != nil {
+			bSt = s.uiBridgeMgr.Status()
+		}
+		conn := s.uiSyncHub != nil && s.uiSyncHub.IsClientConnected()
+		clients := 0
+		var curEv uisync.SyncEvent
+		if s.uiSyncHub != nil {
+			clients = s.uiSyncHub.ConnectedClients()
+			curEv = s.uiSyncHub.Current()
+		}
+		curEmail := curEv.Email
+		if curEmail == "" && s.switcherEngine != nil {
+			curEmail = s.switcherEngine.Status().ActiveEmail
+		}
+		mode := "unavailable"
+		switch {
+		case conn:
+			mode = "connected"
+		case bSt.AsarPatched:
+			mode = "patched_awaiting_window"
+		case bSt.StagedReady:
+			mode = "staged_pending_restart"
+		}
+		return map[string]any{
+			"state":             mode,
+			"connected_clients": clients,
+			"asar_patched":      bSt.AsarPatched,
+			"staged_ready":      bSt.StagedReady,
+			"backup_ready":      bSt.BackupReady,
+			"last_message":      bSt.LastMessage,
+			"seq":               curEv.Seq,
+			"email":             curEmail,
+			"bridge_marker":     uisync.BridgeMarker,
+		}
+	}
+
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		overview, err := s.store.Inspect()
 		if err != nil {
@@ -191,32 +232,8 @@ func (s *Server) Handler() http.Handler {
 			familySyncStatus = &fsSt
 		}
 		var uiSyncInfo any
-		if s.uiSyncHub != nil || s.uiBridgeMgr != nil {
-			var bSt uisync.BridgeStatus
-			if s.uiBridgeMgr != nil {
-				bSt = s.uiBridgeMgr.Status()
-			}
-			conn := s.uiSyncHub != nil && s.uiSyncHub.IsClientConnected()
-			clients := 0
-			if s.uiSyncHub != nil {
-				clients = s.uiSyncHub.ConnectedClients()
-			}
-			mode := "unavailable"
-			switch {
-			case conn:
-				mode = "connected"
-			case bSt.AsarPatched:
-				mode = "patched_awaiting_window"
-			case bSt.StagedReady:
-				mode = "staged_pending_restart"
-			}
-			uiSyncInfo = map[string]any{
-				"state":             mode,
-				"connected_clients": clients,
-				"asar_patched":      bSt.AsarPatched,
-				"staged_ready":      bSt.StagedReady,
-				"backup_ready":      bSt.BackupReady,
-			}
+		if snap := buildUISyncSnapshot(); snap != nil {
+			uiSyncInfo = snap
 		}
 		var autostartInfo *autostart.Status
 		if s.autostartMgr != nil {
@@ -278,6 +295,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/window/show", handleWindowAction(func(c systray.Controller) (bool, error) { return c.ShowWindow() }))
 	mux.HandleFunc("/api/window/hide", handleWindowAction(func(c systray.Controller) (bool, error) { return c.HideWindow() }))
 	mux.HandleFunc("/api/window/toggle", handleWindowAction(func(c systray.Controller) (bool, error) { return c.ToggleWindow() }))
+	mux.HandleFunc("/api/systray/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.systrayCtrl == nil {
+			writeJSON(w, http.StatusOK, systray.Status{})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.systrayCtrl.Status())
+	})
 
 	mux.HandleFunc("/api/autostart", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -316,62 +344,75 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 			return
 		}
-		cur := s.switcherConfig.Get()
 		var patch struct {
-			AutoSwitchEnabled   *bool    `json:"auto_switch_enabled"`
-			QuotaThreshold      *float64 `json:"quota_threshold"`
-			LowCreditsThreshold *int     `json:"low_credits_threshold"`
-			PreferHighWeekly    *bool    `json:"prefer_high_weekly"`
-			PreferUltra         *bool    `json:"prefer_ultra"`
-			SmartBurnRate       *bool    `json:"smart_burn_rate"`
-			LastMileDrain       *bool    `json:"last_mile_drain"`
-			QuotaPoolMode       *string  `json:"quota_pool_mode"`
-			AutoResumeStalled   *bool    `json:"auto_resume_stalled"`
-			AutoPrimeTimers     *bool    `json:"auto_prime_timers"`
-			PreWarm5hCount      *int     `json:"pre_warm_5h_count"`
-			PollIntervalSec     *int     `json:"poll_interval_sec"`
+			AutoSwitchEnabled      *bool    `json:"auto_switch_enabled"`
+			QuotaThreshold         *float64 `json:"quota_threshold"`
+			FiveHourQuotaThreshold *float64 `json:"five_hour_quota_threshold"`
+			WeeklyQuotaThreshold   *float64 `json:"weekly_quota_threshold"`
+			LowCreditsThreshold    *int     `json:"low_credits_threshold"`
+			PreferHighWeekly       *bool    `json:"prefer_high_weekly"`
+			PreferUltra            *bool    `json:"prefer_ultra"`
+			SmartBurnRate          *bool    `json:"smart_burn_rate"`
+			LastMileDrain          *bool    `json:"last_mile_drain"`
+			QuotaPoolMode          *string  `json:"quota_pool_mode"`
+			AutoResumeStalled      *bool    `json:"auto_resume_stalled"`
+			AutoPrimeTimers        *bool    `json:"auto_prime_timers"`
+			PreWarm5hCount         *int     `json:"pre_warm_5h_count"`
+			PollIntervalSec        *int     `json:"poll_interval_sec"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dữ liệu JSON không hợp lệ"})
 			return
 		}
-		if patch.AutoSwitchEnabled != nil {
-			cur.AutoSwitchEnabled = *patch.AutoSwitchEnabled
-		}
-		if patch.QuotaThreshold != nil {
-			cur.QuotaThreshold = *patch.QuotaThreshold
-		}
-		if patch.LowCreditsThreshold != nil {
-			cur.LowCreditsThreshold = *patch.LowCreditsThreshold
-		}
-		if patch.PreferHighWeekly != nil {
-			cur.PreferHighWeekly = *patch.PreferHighWeekly
-		}
-		if patch.PreferUltra != nil {
-			cur.PreferUltra = *patch.PreferUltra
-		}
-		if patch.SmartBurnRate != nil {
-			cur.SmartBurnRate = *patch.SmartBurnRate
-		}
-		if patch.LastMileDrain != nil {
-			cur.LastMileDrain = *patch.LastMileDrain
-		}
-		if patch.QuotaPoolMode != nil {
-			cur.QuotaPoolMode = *patch.QuotaPoolMode
-		}
-		if patch.AutoResumeStalled != nil {
-			cur.AutoResumeStalled = *patch.AutoResumeStalled
-		}
-		if patch.AutoPrimeTimers != nil {
-			cur.AutoPrimeTimers = *patch.AutoPrimeTimers
-		}
-		if patch.PreWarm5hCount != nil {
-			cur.PreWarm5hCount = *patch.PreWarm5hCount
-		}
-		if patch.PollIntervalSec != nil {
-			cur.PollIntervalSec = *patch.PollIntervalSec
-		}
-		updated, err := s.switcherConfig.Update(cur)
+		updated, err := s.switcherConfig.Modify(func(cur switcher.Config) switcher.Config {
+			if patch.AutoSwitchEnabled != nil {
+				cur.AutoSwitchEnabled = *patch.AutoSwitchEnabled
+			}
+			if patch.FiveHourQuotaThreshold != nil {
+				cur.QuotaThreshold = *patch.FiveHourQuotaThreshold
+			}
+			if patch.QuotaThreshold != nil {
+				cur.QuotaThreshold = *patch.QuotaThreshold
+			}
+			if patch.WeeklyQuotaThreshold != nil {
+				wk := *patch.WeeklyQuotaThreshold
+				if wk < 0.01 {
+					wk = 0.01
+				}
+				cur.WeeklyQuotaThreshold = wk
+			}
+			if patch.LowCreditsThreshold != nil {
+				cur.LowCreditsThreshold = *patch.LowCreditsThreshold
+			}
+			if patch.PreferHighWeekly != nil {
+				cur.PreferHighWeekly = *patch.PreferHighWeekly
+			}
+			if patch.PreferUltra != nil {
+				cur.PreferUltra = *patch.PreferUltra
+			}
+			if patch.SmartBurnRate != nil {
+				cur.SmartBurnRate = *patch.SmartBurnRate
+			}
+			if patch.LastMileDrain != nil {
+				cur.LastMileDrain = *patch.LastMileDrain
+			}
+			if patch.QuotaPoolMode != nil {
+				cur.QuotaPoolMode = *patch.QuotaPoolMode
+			}
+			if patch.AutoResumeStalled != nil {
+				cur.AutoResumeStalled = *patch.AutoResumeStalled
+			}
+			if patch.AutoPrimeTimers != nil {
+				cur.AutoPrimeTimers = *patch.AutoPrimeTimers
+			}
+			if patch.PreWarm5hCount != nil {
+				cur.PreWarm5hCount = *patch.PreWarm5hCount
+			}
+			if patch.PollIntervalSec != nil {
+				cur.PollIntervalSec = *patch.PollIntervalSec
+			}
+			return cur
+		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -903,6 +944,25 @@ func (s *Server) Handler() http.Handler {
 			"launched": launched,
 			"status":   s.browserScanner.Status(),
 		})
+	})
+
+	mux.HandleFunc("/api/ui-sync/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		snap := buildUISyncSnapshot()
+		if snap == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "UI Sync chưa khởi tạo"})
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
 	})
 
 	mux.HandleFunc("/api/ui-sync/wait", func(w http.ResponseWriter, r *http.Request) {

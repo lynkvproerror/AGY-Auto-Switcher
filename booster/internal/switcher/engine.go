@@ -237,7 +237,7 @@ func (e *Engine) Status() EngineStatus {
 		} else {
 			for _, c := range creds {
 				if strings.EqualFold(c.Email, activeEmail) {
-					e.deps.Quotas.UpdateFromLiveSummary(sum)
+					e.deps.Quotas.UpdateFromLiveSummaryWithFallbackTier(sum, c.Tier)
 					break
 				}
 			}
@@ -498,10 +498,7 @@ type AdaptiveSwitchPlan struct {
 // ComputeAdaptiveSwitchPlan dynamically adapts the proactive quota threshold and safe boundary wait window
 // according to how many root agents and child subagents are concurrently active.
 func ComputeAdaptiveSwitchPlan(cfg Config, activeAgents int, activeSubagents int, currentFrac float64) AdaptiveSwitchPlan {
-	base := cfg.QuotaThreshold
-	if base <= 0 {
-		base = 0.20
-	}
+	base := cfg.EffectiveFiveHourThreshold()
 	extraAgents := 0
 	if activeAgents > 1 {
 		extraAgents = activeAgents - 1
@@ -549,7 +546,7 @@ func (e *Engine) realActivePoolFraction() float64 {
 			has = true
 		}
 		if e.deps.Quotas != nil && strings.TrimSpace(sum.Email) != "" {
-			if q, ok := e.deps.Quotas.Get(sum.Email); ok && (q.ProjectID != "" || q.WeeklyReset != "" || q.FiveHourReset != "" || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "") {
+			if q, ok := e.deps.Quotas.Get(sum.Email); ok && !q.FromLiveSummaryOnly && (q.ProjectID != "" || q.WeeklyReset != "" || q.FiveHourReset != "" || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "") {
 				effPool := ResolveEffectivePool(e.deps.Config.Get().QuotaPoolMode, sum.ActiveModelPool)
 				var qFrac float64
 				switch effPool {
@@ -633,10 +630,16 @@ func (e *Engine) updateActiveQuotaSummaryIfManaged(sum *idlegate.UserQuotaCredit
 	if e == nil || e.deps.Quotas == nil || sum == nil || strings.TrimSpace(sum.Email) == "" {
 		return
 	}
-	if e.deps.Store != nil && !e.deps.Store.HasAuthenticatedAccount(sum.Email) {
-		return
+	var fallbackTier string
+	if e.deps.Store != nil {
+		if !e.deps.Store.HasAuthenticatedAccount(sum.Email) {
+			return
+		}
+		if cred, err := e.deps.Store.GetAccountCredential(sum.Email); err == nil {
+			fallbackTier = cred.Tier
+		}
 	}
-	e.deps.Quotas.UpdateFromLiveSummary(sum)
+	e.deps.Quotas.UpdateFromLiveSummaryWithFallbackTier(sum, fallbackTier)
 }
 
 func (e *Engine) currentActiveContext() (string, string) {
@@ -1095,7 +1098,7 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 			return 0, err
 		}
 		if activeSum := e.deps.QueryActiveSummary(); activeSum != nil && strings.EqualFold(strings.TrimSpace(activeSum.Email), target) {
-			e.deps.Quotas.UpdateFromLiveSummary(activeSum)
+			e.deps.Quotas.UpdateFromLiveSummaryWithFallbackTier(activeSum, cred.Tier)
 		}
 		didRefresh := false
 		latestExpiry := cred.Expiry
@@ -1191,7 +1194,7 @@ func (e *Engine) executeParallelRefreshBatch(
 	if activeEmail != "" && len(creds) > 0 {
 		for idx, c := range creds {
 			if strings.EqualFold(c.Email, activeEmail) {
-				e.deps.Quotas.UpdateFromLiveSummary(activeSum)
+				e.deps.Quotas.UpdateFromLiveSummaryWithFallbackTier(activeSum, c.Tier)
 				if idx > 0 {
 					reordered := make([]vault.StoredCredential, 0, len(creds))
 					reordered = append(reordered, c)
@@ -1426,9 +1429,9 @@ func isPoolInWeeklyLastMileAt(quota AccountQuota, effectivePool string, cfg Conf
 }
 
 // ComputePoolWindowThresholds computes separated auto-switch exit thresholds for the 7-day Weekly bucket vs the
-// short-term 5-hour bucket. Single-turn prompt context headroom (+5%..+10%) and multi-agent burst headroom apply
-// ONLY to the 5-hour window (and are scaled down proportionally on massive ULTRA 5h pools), whereas the Weekly
-// bucket strictly honors the user's configured QuotaThreshold (or a lower Last-Mile Drain floor <= QuotaThreshold).
+// short-term 5-hour bucket uniformly across all accounts. Single-turn prompt context headroom (+5%..+10%) and multi-agent
+// burst headroom apply ONLY to the 5-hour window (and are scaled down proportionally on massive ULTRA 5h pools), whereas
+// the Weekly bucket strictly honors EffectiveWeeklyThreshold() (or a lower Last-Mile Drain floor <= EffectiveWeeklyThreshold()).
 func ComputePoolWindowThresholds(
 	tier string,
 	quota AccountQuota,
@@ -1440,17 +1443,25 @@ func ComputePoolWindowThresholds(
 	maxPromptTokens int,
 	now time.Time,
 ) (weeklyThreshold float64, fiveHourThreshold float64) {
-	base := cfg.QuotaThreshold
-	if base <= 0 {
-		base = 0.20
-	}
+	wkBase := cfg.EffectiveWeeklyThreshold()
+	fhBase := cfg.EffectiveFiveHourThreshold()
 	plan := ComputeAdaptiveSwitchPlan(cfg, activeAgents, activeSubagents, 1.0)
-	concurrencyHeadroom := math.Max(0, plan.EffectiveThreshold-base)
+	extraAgents := 0
+	if activeAgents > 1 {
+		extraAgents = activeAgents - 1
+	}
+	concurrencyHeadroom := math.Min(0.08, math.Max(0, float64(extraAgents)*0.015+float64(activeSubagents)*0.020))
 	ctxExtra, ctxMinThr, ctxMinDrain := ComputeContextTokenHeadroom(maxPromptTokens)
 
-	weeklyThreshold = base
+	weeklyThreshold = wkBase
 	if hasQuota && isPoolInWeeklyLastMileAt(quota, effectivePool, cfg, now) {
-		wkDrainFloor := math.Min(base, math.Min(0.22, 0.06+concurrencyHeadroom))
+		wkFloorBase := 0.06
+		wkConc := concurrencyHeadroom
+		if wkBase < 0.10 {
+			wkFloorBase = math.Max(0.01, math.Min(0.06, wkBase*0.4))
+			wkConc = math.Min(0.02, concurrencyHeadroom*0.25)
+		}
+		wkDrainFloor := math.Min(wkBase, math.Min(0.22, wkFloorBase+wkConc))
 		if wkDrainFloor < weeklyThreshold {
 			weeklyThreshold = wkDrainFloor
 		}
@@ -1459,9 +1470,9 @@ func ComputePoolWindowThresholds(
 	if isUltraTier(tier) {
 		ultraConc := math.Min(0.02, concurrencyHeadroom*0.25)
 		ultraCtx := math.Min(0.02, ctxExtra*0.20)
-		fiveHourThreshold = math.Min(0.95, base+ultraConc+ultraCtx)
+		fiveHourThreshold = math.Min(0.95, fhBase+ultraConc+ultraCtx)
 		if hasQuota && IsLastMileDrainWindowAt(quota, effectivePool, cfg, now) {
-			drainFloor := math.Min(fiveHourThreshold, 0.06+ultraConc)
+			drainFloor := math.Min(fiveHourThreshold, math.Min(fhBase, 0.06)+ultraConc)
 			if drainFloor < fiveHourThreshold {
 				fiveHourThreshold = drainFloor
 			}
@@ -1506,8 +1517,10 @@ func EvaluateAutoSwitchTriggerWithContext(
 	}
 
 	tier := strings.TrimSpace(quota.Tier)
-	if tier == "" && sum != nil {
-		tier = ClassifyLivePaidTier(sum.UserTierName, sum.UserTierID)
+	if sum != nil {
+		if liveTier := ClassifyLivePaidTier(sum.UserTierName, sum.UserTierID); liveTier != "" && (tier == "" || !quota.TierVerified) {
+			tier = liveTier
+		}
 	}
 	nowUTC := time.Now().UTC()
 	wkThr, fhThr := ComputePoolWindowThresholds(tier, quota, hasQuota, effectivePool, cfg, activeAgents, activeSubagents, maxPromptTokens, nowUTC)
@@ -1516,7 +1529,7 @@ func EvaluateAutoSwitchTriggerWithContext(
 	sumUsable := sum != nil && (strings.TrimSpace(quota.Email) == "" || strings.TrimSpace(sum.Email) == "" ||
 		strings.EqualFold(strings.TrimSpace(sum.Email), strings.TrimSpace(quota.Email)))
 
-	hasCloudBuckets := hasQuota && (quota.ProjectID != "" || quota.WeeklyReset != "" || quota.FiveHourReset != "" || quota.ClaudeWeeklyReset != "" || quota.ClaudeFiveHourReset != "")
+	hasCloudBuckets := hasQuota && !quota.FromLiveSummaryOnly && (quota.ProjectID != "" || quota.WeeklyReset != "" || quota.FiveHourReset != "" || quota.ClaudeWeeklyReset != "" || quota.ClaudeFiveHourReset != "")
 
 	extractSumGemini := func() (float64, bool) {
 		if !sumUsable {
@@ -1559,14 +1572,16 @@ func EvaluateAutoSwitchTriggerWithContext(
 		return v, has
 	}
 
-	evalWindowed := func(wkFrac, fhFrac float64, hasBucket bool, sumFrac float64, hasSum bool) (bool, float64, float64) {
+	evalWindowed := func(wkFrac, fhFrac float64, hasBucket bool, sumFrac float64, hasSum bool) (bool, string, float64, float64) {
 		if hasBucket {
 			effWk, effFh := wkFrac, fhFrac
 			if hasSum {
-				// GetUserStatus reports a single min(weekly, 5h) per model: attribute sumFrac to 5h ONLY when 5h is
-				// already the lower bucket or sumFrac dropped >3% below Weekly within an intra-poll burst; otherwise
-				// sumFrac is echoing the Weekly bottleneck and must be compared against wkThr (not inflated fhThr)!
-				if effFh < effWk || sumFrac < effWk-0.03 {
+				// GetUserStatus reports a single min(weekly, 5h) per model. Because the 5h bucket capacity is ~3x-5x smaller
+				// than the 7-day Weekly bucket, 5h burns ~4x faster per token than Weekly and can overtake Weekly as min(wk, 5h)
+				// intra-poll ONLY when sumFrac plunges below effWk - (effFh - effWk)/3.0 (and >3% below effWk); otherwise
+				// sumFrac reflects Weekly burn and must be compared against wkThr (never inflated fhThr)!
+				overtake5hFloor := effWk - (effFh-effWk)/3.0
+				if effFh < effWk || (sumFrac < effWk-0.03 && sumFrac <= overtake5hFloor) {
 					if sumFrac < effFh {
 						effFh = sumFrac
 					}
@@ -1575,48 +1590,63 @@ func EvaluateAutoSwitchTriggerWithContext(
 				}
 			}
 			if effWk <= wkThr {
-				return true, effWk, wkThr
+				return true, "Tuần", effWk, wkThr
 			}
 			if effFh <= fhThr {
-				return true, effFh, fhThr
+				return true, "5h", effFh, fhThr
 			}
-			return false, 0, 0
+			return false, "", 0, 0
 		}
-		if hasSum && sumFrac <= fhThr {
-			return true, sumFrac, fhThr
+		if hasSum {
+			if cfg.WeeklyQuotaThreshold > 0 {
+				minThr := math.Min(wkThr, fhThr)
+				if sumFrac <= minThr {
+					winLabel := "Tuần/5h"
+					if wkThr < fhThr {
+						winLabel = "Tuần"
+					} else if fhThr < wkThr {
+						winLabel = "5h"
+					}
+					return true, winLabel, sumFrac, minThr
+				}
+				return false, "", 0, 0
+			}
+			if sumFrac <= fhThr {
+				return true, "5h", sumFrac, fhThr
+			}
 		}
-		return false, 0, 0
+		return false, "", 0, 0
 	}
 
 	switch effectivePool {
 	case PoolModeClaude:
 		sFrac, hasS := extractSumClaude()
-		hasCldBucket := (hasCloudBuckets && quota.HasClaudeQuota) || (!hasS && hasQuota)
-		if trig, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, sFrac, hasS); trig {
-			return effectivePool, fmt.Sprintf("quota Claude·GPT %.1f%% <= %.1f%%", f*100, thr*100)
+		hasCldBucket := (hasCloudBuckets && quota.HasClaudeQuota) || (!hasS && hasQuota && !quota.FromLiveSummaryOnly)
+		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, sFrac, hasS); trig {
+			return effectivePool, fmt.Sprintf("quota Claude·GPT %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	case PoolModeBoth:
 		sGem, hasSGem := falseFraction(0, false)
 		if sumUsable && sum.HasGeminiQuota {
 			sGem, hasSGem = sum.GeminiMinFraction, true
 		}
-		hasGemBucket := hasCloudBuckets || (!hasSGem && hasQuota)
-		if trig, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, sGem, hasSGem); trig {
-			return effectivePool, fmt.Sprintf("quota Gemini/Claude %.1f%% <= %.1f%%", f*100, thr*100)
+		hasGemBucket := hasCloudBuckets || (!hasSGem && hasQuota && !quota.FromLiveSummaryOnly)
+		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, sGem, hasSGem); trig {
+			return effectivePool, fmt.Sprintf("quota Gemini/Claude %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 		sCld, hasSCld := falseFraction(0, false)
 		if sumUsable && sum.HasClaudeQuota {
 			sCld, hasSCld = sum.ClaudeMinFraction, true
 		}
-		hasCldBucket := (hasCloudBuckets && quota.HasClaudeQuota) || (!hasSCld && hasQuota && sum == nil)
-		if trig, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, sCld, hasSCld); trig {
-			return effectivePool, fmt.Sprintf("quota Gemini/Claude %.1f%% <= %.1f%%", f*100, thr*100)
+		hasCldBucket := (hasCloudBuckets && quota.HasClaudeQuota) || (!hasSCld && hasQuota && !quota.FromLiveSummaryOnly && sum == nil)
+		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, sCld, hasSCld); trig {
+			return effectivePool, fmt.Sprintf("quota Gemini/Claude %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	default: // PoolModeGemini
 		sGem, hasSGem := extractSumGemini()
-		hasGemBucket := hasCloudBuckets || (!hasSGem && hasQuota)
-		if trig, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, sGem, hasSGem); trig {
-			return effectivePool, fmt.Sprintf("quota Gemini %.1f%% <= %.1f%%", f*100, thr*100)
+		hasGemBucket := hasCloudBuckets || (!hasSGem && hasQuota && !quota.FromLiveSummaryOnly)
+		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, sGem, hasSGem); trig {
+			return effectivePool, fmt.Sprintf("quota Gemini %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	}
 	return effectivePool, ""
@@ -1633,6 +1663,7 @@ func IsLastMileDrainWindowAt(quota AccountQuota, effectivePool string, cfg Confi
 	if !cfg.LastMileDrain {
 		return false
 	}
+	wkBase := cfg.EffectiveWeeklyThreshold()
 	checkOne := func(wk float64, wkReset, fhReset string) bool {
 		if tWk, ok := ParseResetTimestamp(wkReset); ok {
 			rem := tWk.Sub(now)
@@ -1642,7 +1673,7 @@ func IsLastMileDrainWindowAt(quota AccountQuota, effectivePool string, cfg Confi
 		}
 		if tFh, ok := ParseResetTimestamp(fhReset); ok {
 			remFh := tFh.Sub(now)
-			if remFh > 0 && remFh <= 45*time.Minute && wk >= math.Max(cfg.QuotaThreshold+0.15, 0.35) {
+			if remFh > 0 && remFh <= 45*time.Minute && wk >= math.Max(wkBase+0.15, 0.35) {
 				return true
 			}
 		}
@@ -1676,12 +1707,25 @@ func (e *Engine) FindProactiveLastMileRescueCandidate(
 	if IsLastMileDrainWindowAt(activeQuota, effPool, cfg, now) {
 		return Candidate{}, false
 	}
-	activeWkReset := activeQuota.WeeklyReset
-	if effPool == PoolModeClaude {
-		activeWkReset = activeQuota.ClaudeWeeklyReset
+	isShortHorizon := func(rst string) bool {
+		if tAct, ok := ParseResetTimestamp(rst); ok && tAct.Sub(now) <= 12*time.Hour {
+			return true
+		}
+		return false
 	}
-	if tAct, ok := ParseResetTimestamp(activeWkReset); ok && tAct.Sub(now) <= 12*time.Hour {
-		return Candidate{}, false
+	switch effPool {
+	case PoolModeClaude:
+		if isShortHorizon(activeQuota.ClaudeWeeklyReset) {
+			return Candidate{}, false
+		}
+	case PoolModeBoth:
+		if isShortHorizon(activeQuota.WeeklyReset) || isShortHorizon(activeQuota.ClaudeWeeklyReset) {
+			return Candidate{}, false
+		}
+	default:
+		if isShortHorizon(activeQuota.WeeklyReset) {
+			return Candidate{}, false
+		}
 	}
 
 	ranked, err := e.rankCandidates(activeEmail, activePool)
@@ -1697,28 +1741,64 @@ func (e *Engine) FindProactiveLastMileRescueCandidate(
 	if activeTier <= 1 && strings.TrimSpace(activeQuota.Tier) == "" {
 		activeTier = effectiveTierRank("PRO", cfg.PreferUltra)
 	}
+	wkBase := cfg.EffectiveWeeklyThreshold()
+	netWkReq := math.Min(0.12, math.Max(0.06, wkBase*0.6))
 
-	for _, cand := range ranked {
-		if effectiveTierRank(cand.Tier, cfg.PreferUltra) < activeTier {
-			continue
+	// Only rescue when the top-ranked switch target (#1 in ranked) is itself the expiring <6h rescue candidate,
+	// guaranteeing TriggerAutoSwitch lands directly on rescueCand.Email.
+	cand := ranked[0]
+	if effectiveTierRank(cand.Tier, cfg.PreferUltra) < activeTier {
+		return Candidate{}, false
+	}
+	cq, hasCQ := qSnap[strings.ToLower(strings.TrimSpace(cand.Email))]
+	if len(reqModels) > 0 && hasCQ && !cq.SupportsRequiredModels(reqModels) {
+		return Candidate{}, false
+	}
+	if !hasCQ {
+		cq = AccountQuota{
+			Email:                  cand.Email,
+			Tier:                   cand.Tier,
+			WeeklyFraction:         cand.WeeklyFraction,
+			FiveHourFraction:       cand.FiveHourFraction,
+			ClaudeWeeklyFraction:   cand.ClaudeWeeklyFraction,
+			ClaudeFiveHourFraction: cand.ClaudeFiveHourFraction,
+			HasClaudeQuota:         cand.HasClaudeQuota,
+			WeeklyReset:            cand.WeeklyReset,
+			FiveHourReset:          cand.FiveHourReset,
+			ClaudeWeeklyReset:      cand.ClaudeWeeklyReset,
+			ClaudeFiveHourReset:    cand.ClaudeFiveHourReset,
 		}
-		if len(reqModels) > 0 {
-			if cq, ok := qSnap[strings.ToLower(strings.TrimSpace(cand.Email))]; ok && !cq.SupportsRequiredModels(reqModels) {
-				continue
-			}
+	}
+	wkExit, fhExit := ComputePoolWindowThresholds(cand.Tier, cq, true, effPool, cfg, 1, 0, 0, now)
+	minRescueWk := wkExit + netWkReq
+	minRescueFh := math.Max(0.18, fhExit+0.08)
+
+	isExpiringPool := func(wk, fh float64, wkReset string) bool {
+		if wk < minRescueWk || fh < minRescueFh {
+			return false
 		}
-		pWk, pFh, pWkReset := cand.WeeklyFraction, cand.FiveHourFraction, cand.WeeklyReset
-		if effPool == PoolModeClaude {
-			pWk, pFh, pWkReset = cand.ClaudeWeeklyFraction, cand.ClaudeFiveHourFraction, cand.ClaudeWeeklyReset
-		}
-		if math.Min(pWk, pFh) < 0.18 {
-			continue
-		}
-		if tWk, ok := ParseResetTimestamp(pWkReset); ok {
+		if tWk, ok := ParseResetTimestamp(wkReset); ok {
 			rem := tWk.Sub(now)
-			if rem > 0 && rem <= 6*time.Hour {
-				return cand, true
-			}
+			return rem > 0 && rem <= 6*time.Hour
+		}
+		return false
+	}
+
+	switch effPool {
+	case PoolModeClaude:
+		if isExpiringPool(cand.ClaudeWeeklyFraction, cand.ClaudeFiveHourFraction, cand.ClaudeWeeklyReset) {
+			return cand, true
+		}
+	case PoolModeBoth:
+		bothHealthy := cand.WeeklyFraction >= wkExit+0.03 && cand.FiveHourFraction >= minRescueFh &&
+			cand.ClaudeWeeklyFraction >= wkExit+0.03 && cand.ClaudeFiveHourFraction >= minRescueFh
+		if bothHealthy && (isExpiringPool(cand.WeeklyFraction, cand.FiveHourFraction, cand.WeeklyReset) ||
+			isExpiringPool(cand.ClaudeWeeklyFraction, cand.ClaudeFiveHourFraction, cand.ClaudeWeeklyReset)) {
+			return cand, true
+		}
+	default:
+		if isExpiringPool(cand.WeeklyFraction, cand.FiveHourFraction, cand.WeeklyReset) {
+			return cand, true
 		}
 	}
 	return Candidate{}, false
@@ -1753,27 +1833,51 @@ func (e *Engine) FindProactiveUltraCandidate(
 		return Candidate{}, false
 	}
 
-	base := cfg.QuotaThreshold
-	if base <= 0 {
-		base = 0.20
-	}
-	minUltraWkRunway := math.Min(0.95, base+0.08)
+	wkBase := cfg.EffectiveWeeklyThreshold()
+	wkHyst := math.Min(0.08, math.Max(0.04, wkBase*0.8))
 
 	plan := ComputeAdaptiveSwitchPlan(cfg, activeAgents, activeSubs, 1.0)
 	extraHeadroom, minThr, _ := ComputeContextTokenHeadroom(maxCtxTokens)
 	req5hThr := math.Max(plan.EffectiveThreshold+extraHeadroom, minThr)
-	minUltra5hRunway := math.Min(0.95, req5hThr+0.08)
 
 	effPool := ResolveEffectivePool(cfg.QuotaPoolMode, activePool)
 	ranked, err := e.rankCandidates(actNorm, activePool)
 	if err != nil || len(ranked) == 0 {
 		return Candidate{}, false
 	}
+	nowUTC := time.Now().UTC()
+	var qSnap map[string]AccountQuota
+	if e.deps.Quotas != nil {
+		qSnap = e.deps.Quotas.Snapshot()
+	}
 
 	for _, cand := range ranked {
 		if !isUltraTier(cand.Tier) {
 			continue
 		}
+		cq, hasCQ := AccountQuota{}, false
+		if qSnap != nil {
+			cq, hasCQ = qSnap[strings.ToLower(strings.TrimSpace(cand.Email))]
+		}
+		if !hasCQ {
+			cq = AccountQuota{
+				Email:                  cand.Email,
+				Tier:                   cand.Tier,
+				WeeklyFraction:         cand.WeeklyFraction,
+				FiveHourFraction:       cand.FiveHourFraction,
+				ClaudeWeeklyFraction:   cand.ClaudeWeeklyFraction,
+				ClaudeFiveHourFraction: cand.ClaudeFiveHourFraction,
+				HasClaudeQuota:         cand.HasClaudeQuota,
+				WeeklyReset:            cand.WeeklyReset,
+				FiveHourReset:          cand.FiveHourReset,
+				ClaudeWeeklyReset:      cand.ClaudeWeeklyReset,
+				ClaudeFiveHourReset:    cand.ClaudeFiveHourReset,
+			}
+		}
+		ultraWkExit, ultraFhExit := ComputePoolWindowThresholds(cand.Tier, cq, true, effPool, cfg, activeAgents, activeSubs, maxCtxTokens, nowUTC)
+		minUltraWkRunway := math.Max(ultraWkExit+0.02, math.Min(0.98, ultraWkExit+wkHyst))
+		minUltra5hRunway := math.Max(ultraFhExit+0.02, math.Min(0.98, math.Max(ultraFhExit, req5hThr)+0.08))
+
 		var okRunway bool
 		switch effPool {
 		case PoolModeClaude:
@@ -2154,15 +2258,26 @@ func (e *Engine) Run(ctx context.Context) {
 			if agentBusy {
 				activePollInterval = 8 * time.Second
 			}
+			preQ, hasPreQ := e.deps.Quotas.Get(sum.Email)
+			hasHydratedBuckets := hasPreQ && !preQ.FromLiveSummaryOnly && (preQ.ProjectID != "" || preQ.WeeklyReset != "" || preQ.FiveHourReset != "" || preQ.ClaudeWeeklyReset != "" || preQ.ClaudeFiveHourReset != "")
+			if !hasHydratedBuckets {
+				activePollInterval = 5 * time.Second
+			}
 			if !strings.EqualFold(lastActivePollEmail, sum.Email) || time.Since(lastActiveQuotaPoll) >= activePollInterval {
 				lastActivePollEmail = sum.Email
 				lastActiveQuotaPoll = time.Now()
 				activeEmailCopy := sum.Email
-				go func() {
-					qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
-					defer cancelQ()
+				if !hasHydratedBuckets && !quotaStalled && cfg.WeeklyQuotaThreshold > 0 {
+					qCtx, cancelQ := context.WithTimeout(ctx, 5*time.Second)
 					_, _ = e.RefreshQuotas(qCtx, activeEmailCopy)
-				}()
+					cancelQ()
+				} else {
+					go func() {
+						qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
+						defer cancelQ()
+						_, _ = e.RefreshQuotas(qCtx, activeEmailCopy)
+					}()
+				}
 			}
 
 			if !cfg.AutoSwitchEnabled {

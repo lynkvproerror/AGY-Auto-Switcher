@@ -181,11 +181,18 @@ func ClassifyLivePaidTier(name string, id string) string {
 // UpdateFromLiveSummary updates the active account's live MinModelFraction and Google One AI credits from localhost Connect-RPC GetUserStatus
 // without overwriting canonical Weekly/5h bucket fractions fetched from Cloud Code.
 func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummary) {
+	qs.UpdateFromLiveSummaryWithFallbackTier(sum, "")
+}
+
+// UpdateFromLiveSummaryWithFallbackTier updates the active account's live summary from localhost Connect-RPC GetUserStatus,
+// seeding any newly created or unverified entry with fallbackTier (e.g. from vault.StoredCredential) when GetUserStatus omits userTier.
+func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQuotaCreditsSummary, fallbackTier string) {
 	if sum == nil || strings.TrimSpace(sum.Email) == "" {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(sum.Email))
 	livePaidTier := ClassifyLivePaidTier(sum.UserTierName, sum.UserTierID)
+	fbTier := strings.ToUpper(strings.TrimSpace(fallbackTier))
 	qs.mu.Lock()
 	cur, exists := qs.byEmail[email]
 	if !exists {
@@ -197,13 +204,17 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 		if sum.HasClaudeQuota {
 			claudeMin = sum.ClaudeMinFraction
 		}
-		initTier := "PRO"
+		initTier := fbTier
 		if livePaidTier != "" {
 			initTier = livePaidTier
+		}
+		if initTier == "" {
+			initTier = "PRO"
 		}
 		cur = AccountQuota{
 			Email:                  email,
 			Tier:                   initTier,
+			FromLiveSummaryOnly:    true,
 			WeeklyFraction:         gemMin,
 			FiveHourFraction:       gemMin,
 			ClaudeWeeklyFraction:   claudeMin,
@@ -217,21 +228,27 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 		}
 	} else {
 		cur.MinModelFraction = sum.MinModelFraction
-		if livePaidTier != "" && (strings.TrimSpace(cur.Tier) == "" || (strings.EqualFold(cur.Tier, "FREE") && !cur.IsForbidden && !cur.TosBlocked)) {
+		if livePaidTier != "" && !cur.IsForbidden && !cur.TosBlocked && (!cur.TierVerified || strings.TrimSpace(cur.Tier) == "" || strings.EqualFold(cur.Tier, "FREE")) {
 			cur.Tier = livePaidTier
 			cur.TierVerified = false
+		} else if !cur.TierVerified && fbTier != "" && !cur.IsForbidden && !cur.TosBlocked && (strings.TrimSpace(cur.Tier) == "" || (livePaidTier == "" && strings.EqualFold(cur.Tier, "PRO"))) {
+			cur.Tier = fbTier
 		}
 		if sum.HasClaudeQuota && !cur.HasClaudeQuota {
 			cur.HasClaudeQuota = true
 		}
 		// Keep synthetic RAM-only entries (where Cloud Code buckets have not yet been fetched) aligned with live summary
-		if cur.ProjectID == "" && cur.WeeklyReset == "" && cur.FiveHourReset == "" {
+		if cur.FromLiveSummaryOnly || (cur.ProjectID == "" && cur.WeeklyReset == "" && cur.FiveHourReset == "" && cur.ClaudeWeeklyReset == "" && cur.ClaudeFiveHourReset == "") {
 			gemMin := sum.MinModelFraction
 			if sum.HasGeminiQuota {
 				gemMin = sum.GeminiMinFraction
 			}
 			cur.WeeklyFraction = gemMin
 			cur.FiveHourFraction = gemMin
+			if sum.HasClaudeQuota {
+				cur.ClaudeWeeklyFraction = sum.ClaudeMinFraction
+				cur.ClaudeFiveHourFraction = sum.ClaudeMinFraction
+			}
 		}
 		if sum.HasAICreditsInfo {
 			cur.AICreditsAmount = sum.AICreditsAmount
@@ -303,21 +320,22 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 	}
 	var doc struct {
 		Matrix map[string]struct {
-			Email             string     `json:"email"`
-			Tier              string     `json:"tier"`
-			Gemini            diskBucket `json:"gemini"`
-			Claude            diskBucket `json:"claude"`
-			AICreditsAmount   int        `json:"ai_credits_amount"`
-			AICreditsMinUse   int        `json:"ai_credits_min_use"`
-			ProjectID         string     `json:"project_id"`
-			Status            string     `json:"status"`
-			IsForbidden       bool       `json:"is_forbidden"`
-			TosBlocked        bool       `json:"tos_blocked"`
-			ErrorMessage      string     `json:"error_message"`
-			ValidationURL     string     `json:"validation_url"`
-			SupportedModels   []string   `json:"supported_models"`
-			UnsupportedModels []string   `json:"unsupported_models"`
-			LastUpdated       time.Time  `json:"last_updated"`
+			Email               string     `json:"email"`
+			Tier                string     `json:"tier"`
+			FromLiveSummaryOnly bool       `json:"from_live_summary_only"`
+			Gemini              diskBucket `json:"gemini"`
+			Claude              diskBucket `json:"claude"`
+			AICreditsAmount     int        `json:"ai_credits_amount"`
+			AICreditsMinUse     int        `json:"ai_credits_min_use"`
+			ProjectID           string     `json:"project_id"`
+			Status              string     `json:"status"`
+			IsForbidden         bool       `json:"is_forbidden"`
+			TosBlocked          bool       `json:"tos_blocked"`
+			ErrorMessage        string     `json:"error_message"`
+			ValidationURL       string     `json:"validation_url"`
+			SupportedModels     []string   `json:"supported_models"`
+			UnsupportedModels   []string   `json:"unsupported_models"`
+			LastUpdated         time.Time  `json:"last_updated"`
 		} `json:"matrix"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
@@ -370,6 +388,7 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 		qs.byEmail[email] = AccountQuota{
 			Email:                  email,
 			Tier:                   strings.ToUpper(strings.TrimSpace(item.Tier)),
+			FromLiveSummaryOnly:    item.FromLiveSummaryOnly,
 			WeeklyFraction:         wk,
 			FiveHourFraction:       fh,
 			ClaudeWeeklyFraction:   cwk,
@@ -425,27 +444,29 @@ func (qs *QuotaStore) SaveToDisk() error {
 		WeeklyAnchored    bool    `json:"weekly_anchored,omitempty"`
 	}
 	type logEntry struct {
-		Email             string    `json:"email"`
-		Tier              string    `json:"tier,omitempty"`
-		Gemini            logBucket `json:"gemini"`
-		Claude            logBucket `json:"claude"`
-		AICreditsAmount   int       `json:"ai_credits_amount"`
-		AICreditsMinUse   int       `json:"ai_credits_min_use,omitempty"`
-		ProjectID         string    `json:"project_id,omitempty"`
-		Status            string    `json:"status"`
-		IsForbidden       bool      `json:"is_forbidden,omitempty"`
-		TosBlocked        bool      `json:"tos_blocked,omitempty"`
-		ErrorMessage      string    `json:"error_message,omitempty"`
-		ValidationURL     string    `json:"validation_url,omitempty"`
-		SupportedModels   []string  `json:"supported_models,omitempty"`
-		UnsupportedModels []string  `json:"unsupported_models,omitempty"`
-		LastUpdated       time.Time `json:"last_updated"`
+		Email               string    `json:"email"`
+		Tier                string    `json:"tier,omitempty"`
+		FromLiveSummaryOnly bool      `json:"from_live_summary_only,omitempty"`
+		Gemini              logBucket `json:"gemini"`
+		Claude              logBucket `json:"claude"`
+		AICreditsAmount     int       `json:"ai_credits_amount"`
+		AICreditsMinUse     int       `json:"ai_credits_min_use,omitempty"`
+		ProjectID           string    `json:"project_id,omitempty"`
+		Status              string    `json:"status"`
+		IsForbidden         bool      `json:"is_forbidden,omitempty"`
+		TosBlocked          bool      `json:"tos_blocked,omitempty"`
+		ErrorMessage        string    `json:"error_message,omitempty"`
+		ValidationURL       string    `json:"validation_url,omitempty"`
+		SupportedModels     []string  `json:"supported_models,omitempty"`
+		UnsupportedModels   []string  `json:"unsupported_models,omitempty"`
+		LastUpdated         time.Time `json:"last_updated"`
 	}
 	matrix := make(map[string]logEntry, len(snap))
 	for email, q := range snap {
 		matrix[email] = logEntry{
-			Email: email,
-			Tier:  q.Tier,
+			Email:               email,
+			Tier:                q.Tier,
+			FromLiveSummaryOnly: q.FromLiveSummaryOnly,
 			Gemini: logBucket{
 				ModelID:           "gemini-weekly",
 				RemainingFraction: q.WeeklyFraction,

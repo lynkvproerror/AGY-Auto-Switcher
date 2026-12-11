@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -429,8 +430,9 @@ func (e *Engine) PrimeUntouchedTimers(ctx context.Context, manual bool) (PrimeRe
 				}
 				inspected++
 
+				minPreWarmWk := math.Min(0.95, cfg.EffectiveWeeklyThreshold()+0.05)
 				if effPool == PoolModeGemini || effPool == PoolModeBoth {
-					if q.FiveHourReset == "" && q.FiveHourFraction >= 0.999 && q.WeeklyFraction >= 0.25 {
+					if q.FiveHourReset == "" && q.FiveHourFraction >= 0.999 && q.WeeklyFraction >= minPreWarmWk {
 						p := ensurePlan(c, q.ProjectID)
 						if !p.needGemini {
 							p.needGemini = true
@@ -439,7 +441,7 @@ func (e *Engine) PrimeUntouchedTimers(ctx context.Context, manual bool) (PrimeRe
 					}
 				}
 				if effPool == PoolModeClaude || effPool == PoolModeBoth {
-					if q.HasClaudeQuota && q.ClaudeFiveHourReset == "" && q.ClaudeFiveHourFraction >= 0.999 && q.ClaudeWeeklyFraction >= 0.25 {
+					if q.HasClaudeQuota && q.ClaudeFiveHourReset == "" && q.ClaudeFiveHourFraction >= 0.999 && q.ClaudeWeeklyFraction >= minPreWarmWk {
 						p := ensurePlan(c, q.ProjectID)
 						if !p.needClaude {
 							p.needClaude = true

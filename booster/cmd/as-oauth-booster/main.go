@@ -39,22 +39,66 @@ func openBrowserURL(targetURL string) error {
 	return nil
 }
 
+func resolveDesktopAppWindowCommand(
+	targetURL string,
+	getenv func(string) string,
+	statFn func(string) (os.FileInfo, error),
+	tempDir string,
+) (exePath string, args []string, profileDir string, ok bool) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	if strings.TrimSpace(tempDir) == "" {
+		tempDir = os.TempDir()
+	}
+
+	type candidate struct {
+		exePath     string
+		profileSlug string
+	}
+	var edgeCandidates, chromeCandidates []candidate
+	for _, envName := range []string{"ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"} {
+		if base := strings.TrimSpace(getenv(envName)); base != "" {
+			edgeCandidates = append(edgeCandidates, candidate{
+				exePath:     filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+				profileSlug: "control-center-edge-profile",
+			})
+			chromeCandidates = append(chromeCandidates, candidate{
+				exePath:     filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe"),
+				profileSlug: "control-center-chrome-profile",
+			})
+		}
+	}
+
+	for _, c := range append(edgeCandidates, chromeCandidates...) {
+		if st, err := statFn(c.exePath); err == nil && !st.IsDir() {
+			appProfileDir := filepath.Join(tempDir, "agy-"+c.profileSlug)
+			if localApp := strings.TrimSpace(getenv("LOCALAPPDATA")); localApp != "" {
+				appProfileDir = filepath.Join(localApp, "AGY-OAuth-Booster", c.profileSlug)
+			}
+			return c.exePath, []string{
+				"--app=" + targetURL,
+				"--window-size=1120,820",
+				"--no-first-run",
+				"--no-default-browser-check",
+				"--user-data-dir=" + appProfileDir,
+			}, appProfileDir, true
+		}
+	}
+	return "", nil, "", false
+}
+
 // openDesktopAppWindow opens targetURL in a frameless Edge/Chrome --app window on Windows, falling back to default browser.
+// Prefers Microsoft Edge across all install locations and isolates both Edge and Chrome inside dedicated app profile
+// directories so it never touches the user's live default browser User Data.
 func openDesktopAppWindow(targetURL string) error {
 	if runtime.GOOS == "windows" {
-		var browserCandidates []string
-		for _, envName := range []string{"ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"} {
-			if base := strings.TrimSpace(os.Getenv(envName)); base != "" {
-				browserCandidates = append(browserCandidates,
-					filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
-					filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe"),
-				)
-			}
-		}
-		for _, exePath := range browserCandidates {
-			if st, err := os.Stat(exePath); err == nil && !st.IsDir() {
-				return exec.Command(exePath, "--app="+targetURL, "--window-size=1120,820").Start()
-			}
+		if exePath, args, profileDir, ok := resolveDesktopAppWindowCommand(targetURL, os.Getenv, os.Stat, os.TempDir()); ok {
+			_ = os.MkdirAll(profileDir, 0o755)
+			return exec.Command(exePath, args...).Start()
 		}
 	}
 	return openBrowserURL(targetURL)
@@ -374,9 +418,10 @@ func main() {
 			OpenBrowserTab: openBrowserURL,
 			StateProvider:  buildMenuState,
 			OnToggleAutoSwitch: func() (bool, error) {
-				cur := cfgStore.Get()
-				cur.AutoSwitchEnabled = !cur.AutoSwitchEnabled
-				updated, uErr := cfgStore.Update(cur)
+				updated, uErr := cfgStore.Modify(func(cur switcher.Config) switcher.Config {
+					cur.AutoSwitchEnabled = !cur.AutoSwitchEnabled
+					return cur
+				})
 				if uErr == nil && updated.AutoSwitchEnabled && updated.PreferUltra && swEngine != nil {
 					go func() {
 						uCtx, cancel := context.WithTimeout(watchCtx, 90*time.Second)

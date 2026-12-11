@@ -1,16 +1,28 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1401,12 +1413,21 @@ func TestServer_RefreshAllQuotaAlsoTriggersRealtimeFamilySyncEndpoint(t *testing
 	ts := httptest.NewServer(appSrv.Handler())
 	defer ts.Close()
 
-	// 1. Direct POST /api/accounts/sync-family returns graceful JSON summary
+	// 1. Direct POST /api/accounts/sync-family returns graceful JSON summary immediately without dialing host DevToolsActivePort
+	t0Sync := time.Now()
 	respSync, err := http.Post(ts.URL+"/api/accounts/sync-family", "application/json", strings.NewReader(`{}`))
 	if err != nil || respSync.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/accounts/sync-family failed: %v %v", respSync, err)
 	}
+	var syncSummary browserscan.FamilySyncSummary
+	_ = json.NewDecoder(respSync.Body).Decode(&syncSummary)
 	_ = respSync.Body.Close()
+	if syncElapsed := time.Since(t0Sync); syncElapsed > 2*time.Second {
+		t.Fatalf("expected POST /api/accounts/sync-family with empty CustomBrowsers to return immediately without hanging on live Chrome CDP, took %v", syncElapsed)
+	}
+	if syncSummary.Available || !strings.Contains(syncSummary.Note, "chưa bật cổng gỡ lỗi") {
+		t.Fatalf("expected POST /api/accounts/sync-family with empty CustomBrowsers to skip live host DevToolsActivePort, got %+v", syncSummary)
+	}
 
 	// 2. POST /api/switcher/refresh-quota with empty email ("Cập nhật toàn bộ") does NOT hook Chrome CDP by default (prevents Chrome automation banner!)
 	respAll, err := http.Post(ts.URL+"/api/switcher/refresh-quota", "application/json", strings.NewReader(`{"email":""}`))
@@ -1803,5 +1824,738 @@ func TestServer_SystrayStatus_WindowEndpoints_AndHeaderHideButton(t *testing.T) 
 		if !strings.Contains(html, want) {
 			t.Fatalf("expected Control Center HTML to contain %q", want)
 		}
+	}
+}
+
+func TestSwitcherConfigAPI_AndControlCenterUI_SeparateWeeklyAndHourlyQuotaThresholds(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, acc := range []struct{ email, tier string }{
+		{"active.ultra@example.com", "ULTRA"},
+		{"standby.ultra.lowwk@example.com", "ULTRA"},
+		{"standby.pro.lowwk@example.com", "PRO"},
+		{"standby.pro.low5h@example.com", "PRO"},
+		{"standby.pro.exhaustedwk@example.com", "PRO"},
+	} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        acc.email,
+			AccessToken:  "tok-" + acc.email,
+			RefreshToken: "rt-" + acc.email,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         acc.tier,
+			Status:       "on",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "active.ultra@example.com", Tier: "ULTRA", ProjectID: "p", WeeklyFraction: 0.052049, FiveHourFraction: 0.867118})
+	qs.Set(switcher.AccountQuota{Email: "standby.ultra.lowwk@example.com", Tier: "ULTRA", ProjectID: "p", WeeklyFraction: 0.085, FiveHourFraction: 0.95})
+	qs.Set(switcher.AccountQuota{Email: "standby.pro.lowwk@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.085, FiveHourFraction: 0.95})
+	qs.Set(switcher.AccountQuota{Email: "standby.pro.low5h@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.82, FiveHourFraction: 0.085})
+	qs.Set(switcher.AccountQuota{Email: "standby.pro.exhaustedwk@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.015, FiveHourFraction: 0.95})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "active.ultra@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. POST /api/switcher/config updates separated quota_threshold (5h=0.10) and weekly_quota_threshold (Weekly=0.02)
+	r1, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"quota_threshold":0.10,"weekly_quota_threshold":0.02}`))
+	if err != nil || r1.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/config failed: %v %v", r1, err)
+	}
+	var c1 switcher.Config
+	_ = json.NewDecoder(r1.Body).Decode(&c1)
+	_ = r1.Body.Close()
+	if c1.QuotaThreshold != 0.10 || c1.WeeklyQuotaThreshold != 0.02 {
+		t.Fatalf("expected 5h=0.10 & Weekly=0.02, got %+v", c1)
+	}
+
+	// 2. Partial POST /api/switcher/config with only weekly_quota_threshold=0.01 preserves quota_threshold=0.10
+	r2, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"weekly_quota_threshold":0.01}`))
+	if err != nil || r2.StatusCode != http.StatusOK {
+		t.Fatalf("partial POST /api/switcher/config failed: %v %v", r2, err)
+	}
+	var c2 switcher.Config
+	_ = json.NewDecoder(r2.Body).Decode(&c2)
+	_ = r2.Body.Close()
+	if c2.QuotaThreshold != 0.10 || c2.WeeklyQuotaThreshold != 0.01 {
+		t.Fatalf("expected partial patch to keep 5h=0.10 and update Weekly=0.01, got %+v", c2)
+	}
+
+	// 2b. Fractional sub-percent weekly_quota_threshold=0.015 (1.5%) and five_hour_quota_threshold alias are supported
+	rFrac, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"five_hour_quota_threshold":0.12,"weekly_quota_threshold":0.015}`))
+	if err != nil || rFrac.StatusCode != http.StatusOK {
+		t.Fatalf("fractional POST /api/switcher/config failed: %v %v", rFrac, err)
+	}
+	var cFrac switcher.Config
+	_ = json.NewDecoder(rFrac.Body).Decode(&cFrac)
+	_ = rFrac.Body.Close()
+	if cFrac.QuotaThreshold != 0.12 || cFrac.WeeklyQuotaThreshold != 0.015 {
+		t.Fatalf("expected 5h=0.12 & Weekly=0.015 preserved, got %+v", cFrac)
+	}
+
+	// 3. Explicit API 0 or sub-1% weekly_quota_threshold clamps safely to 0.01 (1%), never snapping up to 5h threshold!
+	for _, rawPatch := range []string{`{"weekly_quota_threshold":0.002}`, `{"weekly_quota_threshold":0}`} {
+		rClamp, _ := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(rawPatch))
+		var cClamp switcher.Config
+		_ = json.NewDecoder(rClamp.Body).Decode(&cClamp)
+		_ = rClamp.Body.Close()
+		if cClamp.WeeklyQuotaThreshold != 0.01 {
+			t.Fatalf("expected API clamp %s -> 0.01, got %+v", rawPatch, cClamp)
+		}
+	}
+	_, _ = http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"quota_threshold":0.10,"weekly_quota_threshold":0.02}`))
+
+	// 4. Verify /api/status evaluates candidate eligibility strictly by Weekly vs 5h windows across ALL tiers (NOT PRO vs ULTRA)!
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %v %v", stResp, err)
+	}
+	var st struct {
+		Switcher switcher.EngineStatus `json:"switcher"`
+	}
+	_ = json.NewDecoder(stResp.Body).Decode(&st)
+	_ = stResp.Body.Close()
+	if st.Switcher.Config.QuotaThreshold != 0.10 || st.Switcher.Config.WeeklyQuotaThreshold != 0.02 {
+		t.Fatalf("expected /api/status config 5h=0.10 & Weekly=0.02, got %+v", st.Switcher.Config)
+	}
+	byEm := map[string]switcher.Candidate{}
+	for _, a := range st.Switcher.Accounts {
+		byEm[a.Email] = a
+	}
+	if !byEm["standby.ultra.lowwk@example.com"].Eligible {
+		t.Fatalf("expected standby ULTRA (Weekly=8.5%%>2%%, 5h=95%%>10%%) to be Eligible=true, got %+v", byEm["standby.ultra.lowwk@example.com"])
+	}
+	if !byEm["standby.pro.lowwk@example.com"].Eligible {
+		t.Fatalf("expected standby PRO (Weekly=8.5%%>2%%, 5h=95%%>10%%) to ALSO be Eligible=true (window-based, not tier-based!), got %+v", byEm["standby.pro.lowwk@example.com"])
+	}
+	if byEm["standby.pro.low5h@example.com"].Eligible || byEm["standby.pro.low5h@example.com"].SkipReason != "below_threshold" {
+		t.Fatalf("expected standby PRO with 5h=8.5%% (<=10%%) to be below_threshold even with Weekly=82%%, got %+v", byEm["standby.pro.low5h@example.com"])
+	}
+	if byEm["standby.pro.exhaustedwk@example.com"].Eligible || byEm["standby.pro.exhaustedwk@example.com"].SkipReason != "below_threshold" {
+		t.Fatalf("expected standby PRO with Weekly=1.5%% (<=2%%) to be below_threshold even with 5h=95%%, got %+v", byEm["standby.pro.exhaustedwk@example.com"])
+	}
+
+	// 5. Control Center HTML exposes separated Quota Giờ (5h) & Quota Tuần controls, window-specific low-quota badges,
+	// 1-decimal sub-15% formatting, and ZERO tier-split threshold controls!
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil || uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(uiResp.Body)
+	_ = uiResp.Body.Close()
+	html := buf.String()
+	for _, want := range []string{
+		`id="cfgThresholdPct"`,
+		`id="cfgWeeklyThresholdPct"`,
+		`id="btnWeeklyThrDec"`,
+		`id="btnWeeklyThrInc"`,
+		`setWeeklyThresholdPreset(`,
+		`weekly_quota_threshold:`,
+		`Giờ (5h)`,
+		`Tuần ≤`,
+		`Chạm ngưỡng Tuần`,
+		`Chạm ngưỡng 5h`,
+		`function roundPctInput(`,
+		`function formatQuotaPct(`,
+		`function quotaPctValue(`,
+		`.toFixed(1)`,
+		`formatQuotaPct(activeAcc.weekly_fraction`,
+		`configEditSeq`,
+		`clampWeeklyThresholdInput(false)`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected Control Center HTML to contain %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		`cfgUltraThresholdPct`,
+		`ultra_quota_threshold`,
+		`setUltraThresholdPreset`,
+		`● PRO ≤`,
+		`✦ ULTRA ≤`,
+		`quota_pool_mode: 'auto'`,
+		`auto_prime_timers: true`,
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("expected obsolete tier-split UI string %q to be completely removed from Control Center HTML", forbidden)
+		}
+	}
+}
+
+func findHeadlessChromiumBinary() string {
+	var edgeCandidates, chromeCandidates []string
+	for _, envName := range []string{"ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"} {
+		if base := strings.TrimSpace(os.Getenv(envName)); base != "" {
+			edgeCandidates = append(edgeCandidates,
+				filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+			)
+			chromeCandidates = append(chromeCandidates,
+				filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe"),
+			)
+		}
+	}
+	for _, p := range append(edgeCandidates, chromeCandidates...) {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+type miniCDPConn struct {
+	conn   net.Conn
+	br     *bufio.Reader
+	nextID int64
+}
+
+func dialMiniCDP(ctx context.Context, wsURL string) (*miniCDPConn, error) {
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return nil, err
+	}
+	if _, port, pErr := net.SplitHostPort(u.Host); pErr == nil && strings.TrimSpace(port) == "9222" {
+		return nil, fmt.Errorf("refusing to dial live host DevTools port 9222 in test (%s)", wsURL)
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", u.Host)
+	if err != nil {
+		return nil, err
+	}
+	var keyBytes [16]byte
+	_, _ = rand.Read(keyBytes[:])
+	secKey := base64.StdEncoding.EncodeToString(keyBytes[:])
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n",
+		u.RequestURI(), u.Host, secKey)
+	if _, err := conn.Write([]byte(req)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReaderSize(conn, 256*1024)
+	status, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(status, "101") {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ws upgrade failed: %s %v", strings.TrimSpace(status), err)
+	}
+	sum := sha1.Sum([]byte(secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	_ = base64.StdEncoding.EncodeToString(sum[:])
+	for {
+		line, hErr := br.ReadString('\n')
+		if hErr != nil {
+			_ = conn.Close()
+			return nil, hErr
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+	return &miniCDPConn{conn: conn, br: br}, nil
+}
+
+func (c *miniCDPConn) close() {
+	if c != nil && c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
+func (c *miniCDPConn) call(method string, params map[string]any) (json.RawMessage, error) {
+	c.nextID++
+	id := c.nextID
+	raw, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	var hdr []byte
+	hdr = append(hdr, 0x81)
+	n := len(raw)
+	switch {
+	case n < 126:
+		hdr = append(hdr, 0x80|byte(n))
+	case n <= 65535:
+		hdr = append(hdr, 0x80|126, byte(n>>8), byte(n))
+	default:
+		hdr = append(hdr, 0x80|127, 0, 0, 0, 0, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+	}
+	var mask [4]byte
+	_, _ = rand.Read(mask[:])
+	hdr = append(hdr, mask[:]...)
+	masked := make([]byte, n)
+	for i := range raw {
+		masked[i] = raw[i] ^ mask[i%4]
+	}
+	_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
+	defer c.conn.SetDeadline(time.Time{})
+	if _, err := c.conn.Write(hdr); err != nil {
+		return nil, err
+	}
+	if _, err := c.conn.Write(masked); err != nil {
+		return nil, err
+	}
+	for {
+		fh := make([]byte, 2)
+		if _, err := io.ReadFull(c.br, fh); err != nil {
+			return nil, err
+		}
+		opcode := fh[0] & 0x0F
+		isMasked := (fh[1] & 0x80) != 0
+		length := uint64(fh[1] & 0x7F)
+		if length == 126 {
+			ext := make([]byte, 2)
+			if _, err := io.ReadFull(c.br, ext); err != nil {
+				return nil, err
+			}
+			length = uint64(binary.BigEndian.Uint16(ext))
+		} else if length == 127 {
+			ext := make([]byte, 8)
+			if _, err := io.ReadFull(c.br, ext); err != nil {
+				return nil, err
+			}
+			length = binary.BigEndian.Uint64(ext)
+		}
+		var skey [4]byte
+		if isMasked {
+			if _, err := io.ReadFull(c.br, skey[:]); err != nil {
+				return nil, err
+			}
+		}
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(c.br, payload); err != nil {
+			return nil, err
+		}
+		if isMasked {
+			for i := range payload {
+				payload[i] ^= skey[i%4]
+			}
+		}
+		if opcode == 0x8 {
+			return nil, io.EOF
+		}
+		if opcode != 0x1 {
+			continue
+		}
+		var msg struct {
+			ID     int64           `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(payload, &msg) == nil && msg.ID == id {
+			if msg.Error != nil {
+				return nil, fmt.Errorf("cdp %s: %s", method, msg.Error.Message)
+			}
+			return msg.Result, nil
+		}
+	}
+}
+
+func (c *miniCDPConn) evalJSON(expr string, out any) error {
+	res, err := c.call("Runtime.evaluate", map[string]any{
+		"expression":    fmt.Sprintf("(async () => { %s })().then(v => JSON.stringify(v))", expr),
+		"awaitPromise":  true,
+		"returnByValue": true,
+	})
+	if err != nil {
+		return err
+	}
+	var wrap struct {
+		Result struct {
+			Type  string `json:"type"`
+			Value string `json:"value"`
+		} `json:"result"`
+		ExceptionDetails *struct {
+			Text string `json:"text"`
+		} `json:"exceptionDetails"`
+	}
+	if err := json.Unmarshal(res, &wrap); err != nil {
+		return err
+	}
+	if wrap.ExceptionDetails != nil {
+		return fmt.Errorf("js exception: %s", wrap.ExceptionDetails.Text)
+	}
+	if out == nil || wrap.Result.Value == "" {
+		return nil
+	}
+	return json.Unmarshal([]byte(wrap.Result.Value), out)
+}
+
+func TestControlCenterUI_HeadlessChromiumDOM_PresetsSteppersRaceAndViewportWrap(t *testing.T) {
+	browserBin := findHeadlessChromiumBinary()
+	if browserBin == "" {
+		t.Skip("headless Chromium/Edge binary not found on host; skipping live browser DOM E2E test")
+	}
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, acc := range []struct{ email, tier string }{
+		{"active.ultra@example.com", "ULTRA"},
+		{"standby.ultra.lowwk@example.com", "ULTRA"},
+		{"standby.pro.lowwk@example.com", "PRO"},
+		{"standby.pro.low5h@example.com", "PRO"},
+		{"standby.pro.exhaustedwk@example.com", "PRO"},
+	} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: acc.email, AccessToken: "tok-" + acc.email, RefreshToken: "rt-" + acc.email,
+			Expiry: time.Now().Add(time.Hour), Tier: acc.tier, Status: "on",
+		})
+	}
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+	initCfg := cfgStore.Get()
+	initCfg.QuotaThreshold = 0.10       // Giờ (5h) <= 10%
+	initCfg.WeeklyQuotaThreshold = 0.02 // Tuần <= 2%
+	initCfg.QuotaPoolMode = switcher.PoolModeGemini
+	initCfg.AutoPrimeTimers = false
+	initCfg.PreWarm5hCount = 4
+	_, _ = cfgStore.Update(initCfg)
+
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "active.ultra@example.com", Tier: "ULTRA", ProjectID: "p", WeeklyFraction: 0.0521, FiveHourFraction: 0.8671})
+	qs.Set(switcher.AccountQuota{Email: "standby.ultra.lowwk@example.com", Tier: "ULTRA", ProjectID: "p", WeeklyFraction: 0.085, FiveHourFraction: 0.95})
+	qs.Set(switcher.AccountQuota{Email: "standby.pro.lowwk@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.085, FiveHourFraction: 0.95})
+	qs.Set(switcher.AccountQuota{Email: "standby.pro.low5h@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.82, FiveHourFraction: 0.085})
+	qs.Set(switcher.AccountQuota{Email: "standby.pro.exhaustedwk@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.015, FiveHourFraction: 0.95})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "active.ultra@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	baseHandler := appSrv.Handler()
+
+	var configDelayMs atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/switcher/config" {
+			if d := configDelayMs.Load(); d > 0 {
+				time.Sleep(time.Duration(d) * time.Millisecond)
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	userDataDir, err := os.MkdirTemp("", "agy-headless-dom-*")
+	if err != nil {
+		t.Fatalf("create headless profile dir: %v", err)
+	}
+	var cdp *miniCDPConn
+	// Use --remote-debugging-port=0 and read <userDataDir>/DevToolsActivePort so the OS atomically assigns
+	// an isolated port strictly to our spawned child browser (zero port-allocation TOCTOU and never port 9222).
+	cmd := exec.CommandContext(ctx, browserBin,
+		"--headless=new",
+		"--disable-gpu",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-extensions",
+		"--disable-background-networking",
+		"--disable-sync",
+		"--window-size=1120,820",
+		"--remote-debugging-port=0",
+		"--user-data-dir="+userDataDir,
+		ts.URL+"/",
+	)
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(userDataDir)
+		t.Fatalf("launch headless chromium: %v", err)
+	}
+	defer func() {
+		if cdp != nil {
+			_, _ = cdp.call("Browser.close", map[string]any{})
+			cdp.close()
+		}
+		if cmd.Process != nil {
+			_ = exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid)).Run()
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		for i := 0; i < 15; i++ {
+			if os.RemoveAll(userDataDir) == nil {
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}()
+
+	dtPortFile := filepath.Join(userDataDir, "DevToolsActivePort")
+	var cdpPort int
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, rErr := os.ReadFile(dtPortFile); rErr == nil {
+			lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+			if len(lines) >= 1 {
+				if p, pErr := strconv.Atoi(strings.TrimSpace(lines[0])); pErr == nil && p > 0 {
+					cdpPort = p
+					break
+				}
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if cdpPort == 0 || cdpPort == 9222 {
+		t.Fatalf("failed to read isolated non-9222 DevToolsActivePort from %s: got %d", dtPortFile, cdpPort)
+	}
+
+	var pageWS string
+	for time.Now().Before(deadline) {
+		resp, gErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", cdpPort))
+		if gErr == nil {
+			var targets []struct {
+				Type string `json:"type"`
+				URL  string `json:"url"`
+				WS   string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&targets)
+			_ = resp.Body.Close()
+			for _, tg := range targets {
+				if tg.Type == "page" && strings.HasPrefix(tg.URL, ts.URL) && tg.WS != "" {
+					pageWS = tg.WS
+					break
+				}
+			}
+			if pageWS != "" {
+				break
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if pageWS == "" {
+		t.Fatalf("timed out waiting for headless Chromium page target on port %d", cdpPort)
+	}
+
+	cdp, err = dialMiniCDP(ctx, pageWS)
+	if err != nil {
+		t.Fatalf("dialMiniCDP: %v", err)
+	}
+
+	// Wait for initial refreshStatus() to populate #accountsTbody with all 5 accounts
+	var initDOM struct {
+		FhVal      string `json:"fhVal"`
+		WkVal      string `json:"wkVal"`
+		ActivePill string `json:"activePill"`
+		TableText  string `json:"tableText"`
+		Overflow   bool   `json:"overflow"`
+	}
+	for attempt := 0; attempt < 40; attempt++ {
+		_ = cdp.evalJSON(`
+			const rows = document.querySelectorAll('#accountsTbody tr');
+			if (rows.length < 5) return { fhVal: '', wkVal: '', activePill: '', tableText: '', overflow: false };
+			return {
+				fhVal: document.getElementById('cfgThresholdPct').value,
+				wkVal: document.getElementById('cfgWeeklyThresholdPct').value,
+				activePill: document.getElementById('activeQuotaPills').innerText,
+				tableText: document.getElementById('accountsTbody').innerText,
+				overflow: document.documentElement.scrollWidth > window.innerWidth + 1
+			};
+		`, &initDOM)
+		if initDOM.TableText != "" {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if initDOM.FhVal != "10" || initDOM.WkVal != "2" {
+		t.Fatalf("expected live DOM inputs fh=10 & wk=2, got %+v", initDOM)
+	}
+	if initDOM.Overflow {
+		t.Fatalf("expected zero horizontal overflow at 1120px viewport")
+	}
+	if !strings.Contains(initDOM.ActivePill, "Tuần 5.2%") || !strings.Contains(initDOM.ActivePill, "Giờ (5h) 87%") {
+		t.Fatalf("expected active pill to show 1-decimal 'Tuần 5.2%%' and integer 'Giờ (5h) 87%%', got %q", initDOM.ActivePill)
+	}
+	for _, wantBadge := range []string{"Chạm ngưỡng 5h (Gemini)", "Chạm ngưỡng Tuần (Gemini)"} {
+		if !strings.Contains(initDOM.TableText, wantBadge) {
+			t.Fatalf("expected rendered table DOM to contain %q, got:\n%s", wantBadge, initDOM.TableText)
+		}
+	}
+
+	// Verify narrow viewport (<720px: 680x820) flex-wrap layout of .cfg-param-bar without horizontal clipping
+	_, err = cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": 680, "height": 820, "deviceScaleFactor": 1, "mobile": false,
+	})
+	if err != nil {
+		t.Fatalf("setDeviceMetricsOverride(680x820): %v", err)
+	}
+	var wrapCheck struct {
+		Wrapped    bool    `json:"wrapped"`
+		Clipped    bool    `json:"clipped"`
+		BarRight   float64 `json:"barRight"`
+		WkRight    float64 `json:"wkRight"`
+	}
+	if err := cdp.evalJSON(`
+		const bar = document.querySelector('.cfg-param-bar').getBoundingClientRect();
+		const fh = document.getElementById('thresholdControlGroup').getBoundingClientRect();
+		const wk = document.getElementById('weeklyThresholdControlGroup').getBoundingClientRect();
+		return {
+			wrapped: wk.top > fh.top + 4 || fh.top > bar.top + 24,
+			clipped: wk.right > bar.right + 2 || fh.right > bar.right + 2,
+			barRight: bar.right,
+			wkRight: wk.right
+		};
+	`, &wrapCheck); err != nil {
+		t.Fatalf("eval wrapCheck: %v", err)
+	}
+	if !wrapCheck.Wrapped || wrapCheck.Clipped {
+		t.Fatalf("expected .cfg-param-bar controls to wrap onto rows cleanly at 680px without clipping, got %+v", wrapCheck)
+	}
+	_, _ = cdp.call("Emulation.clearDeviceMetricsOverride", map[string]any{})
+
+	// Click preset buttons in real DOM: setWeeklyThresholdPreset(1) & setThresholdPreset(15)
+	var afterPresets struct {
+		SaveBadge string `json:"saveBadge"`
+		FhActive  bool   `json:"fhActive"`
+		WkActive  bool   `json:"wkActive"`
+	}
+	if err := cdp.evalJSON(`
+		return new Promise(resolve => {
+			document.querySelector('.preset-chip[data-pct="15"]').click();
+			document.querySelector('.preset-chip[data-weekly-pct="1"]').click();
+			const check = () => {
+				const b = document.getElementById('cfgSaveStateBadge').textContent;
+				if (b.includes('Giờ 5h ≤ 15%') && b.includes('Tuần ≤ 1%')) {
+					resolve({
+						saveBadge: b,
+						fhActive: document.querySelector('.preset-chip[data-pct="15"]').classList.contains('active'),
+						wkActive: document.querySelector('.preset-chip[data-weekly-pct="1"]').classList.contains('active')
+					});
+				} else {
+					setTimeout(check, 30);
+				}
+			};
+			check();
+		});
+	`, &afterPresets); err != nil {
+		t.Fatalf("preset click DOM eval failed: %v", err)
+	}
+	if !afterPresets.FhActive || !afterPresets.WkActive {
+		t.Fatalf("expected 15%% 5h & 1%% Weekly preset chips to have .active class, got %+v", afterPresets)
+	}
+	gotCfg := cfgStore.Get()
+	if math.Abs(gotCfg.QuotaThreshold-0.15) > 1e-9 || math.Abs(gotCfg.WeeklyQuotaThreshold-0.01) > 1e-9 {
+		t.Fatalf("expected persisted config 5h=0.15 & Weekly=0.01 after DOM preset clicks, got %+v", gotCfg)
+	}
+	if gotCfg.QuotaPoolMode != switcher.PoolModeGemini || gotCfg.AutoPrimeTimers != false || gotCfg.PreWarm5hCount != 4 {
+		t.Fatalf("UI saveSwitcherConfig clobbered non-UI config fields! expected pool=gemini auto_prime=false pre_warm=4, got %+v", gotCfg)
+	}
+
+	// Test rapid stepper clicks across in-flight POST /api/switcher/config latency (1% -> 2% -> 3%)
+	configDelayMs.Store(170)
+	var finalWkVal string
+	if err := cdp.evalJSON(`
+		return new Promise(resolve => {
+			const btn = document.getElementById('btnWeeklyThrInc');
+			btn.click(); // 1% -> 2% (schedules save after 120ms; at 145ms POST #1 is in-flight inside 170ms server handler)
+			setTimeout(() => {
+				btn.click(); // 2% -> 3% WHILE POST #1 is still in-flight!
+				setTimeout(() => {
+					resolve(document.getElementById('cfgWeeklyThresholdPct').value);
+				}, 550);
+			}, 145);
+		});
+	`, &finalWkVal); err != nil {
+		t.Fatalf("rapid stepper DOM eval failed: %v", err)
+	}
+	configDelayMs.Store(0)
+	if finalWkVal != "3" || math.Abs(cfgStore.Get().WeeklyQuotaThreshold-0.03) > 1e-9 {
+		t.Fatalf("expected rapid in-flight stepper clicks (1%%->2%%->3%%) to settle cleanly at 3%% (0.03), got DOM=%q server=%v",
+			finalWkVal, cfgStore.Get().WeeklyQuotaThreshold)
+	}
+}
+
+func TestServer_UISyncStatusAndSystrayStatusEndpoints_AndOutOfSyncWaitResync(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+
+	uiHub := uisync.NewHub()
+	uiHub.SeedEmail("seeded@example.com")
+	bridgeMgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:     filepath.Join(tmp, "missing-app.asar"),
+		IsAppRunning: func() bool { return true },
+	})
+	fakeTray := &fakeTrayController{windowExists: true, windowVisible: false}
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetUISync(uiHub, bridgeMgr)
+	appSrv.SetSystrayController(fakeTray)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. GET /api/systray/status returns 200 JSON with systray runtime state
+	trResp, err := http.Get(ts.URL + "/api/systray/status")
+	if err != nil {
+		t.Fatalf("GET /api/systray/status err: %v", err)
+	}
+	defer trResp.Body.Close()
+	if trResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /api/systray/status, got %d", trResp.StatusCode)
+	}
+	var trSt systray.Status
+	if err := json.NewDecoder(trResp.Body).Decode(&trSt); err != nil {
+		t.Fatalf("decode /api/systray/status: %v", err)
+	}
+	if !trSt.Supported || !trSt.Running || !trSt.WindowExists {
+		t.Fatalf("expected healthy systray status, got %+v", trSt)
+	}
+
+	// 2. GET /api/ui-sync/status returns 200 JSON with V2 bridge marker, monotonic seq, and seeded email
+	uiResp, err := http.Get(ts.URL + "/api/ui-sync/status")
+	if err != nil {
+		t.Fatalf("GET /api/ui-sync/status err: %v", err)
+	}
+	defer uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /api/ui-sync/status, got %d", uiResp.StatusCode)
+	}
+	var uiSt struct {
+		State        string `json:"state"`
+		Seq          uint64 `json:"seq"`
+		Email        string `json:"email"`
+		BridgeMarker string `json:"bridge_marker"`
+	}
+	if err := json.NewDecoder(uiResp.Body).Decode(&uiSt); err != nil {
+		t.Fatalf("decode /api/ui-sync/status: %v", err)
+	}
+	if uiSt.Seq == 0 || uiSt.Email != "seeded@example.com" || uiSt.BridgeMarker != uisync.BridgeMarker {
+		t.Fatalf("unexpected /api/ui-sync/status payload: %+v", uiSt)
+	}
+
+	// 3. Fast focus/interval pre-sync poll GET /api/ui-sync/wait?since=0&timeout_ms=150 returns immediately (<100ms)
+	t0 := time.Now()
+	wResp, err := http.Get(ts.URL + "/api/ui-sync/wait?since=0&timeout_ms=150")
+	if err != nil || wResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ui-sync/wait failed: %v %v", wResp, err)
+	}
+	var ev uisync.SyncEvent
+	_ = json.NewDecoder(wResp.Body).Decode(&ev)
+	_ = wResp.Body.Close()
+	if time.Since(t0) > 120*time.Millisecond || ev.Email != "seeded@example.com" || ev.Seq != uiSt.Seq {
+		t.Fatalf("expected instant (<120ms) seeded wait response, took %v ev=%+v", time.Since(t0), ev)
 	}
 }

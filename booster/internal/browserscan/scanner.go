@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"as-oauth-booster/internal/oauthflow"
@@ -71,8 +72,9 @@ type ScannerConfig struct {
 	Quotas           *switcher.QuotaStore
 	CachePath        string
 	AuxDirs          []string
-	CustomBrowsers   []BrowserSpec
-	IncludeWorkspace bool
+	CustomBrowsers        []BrowserSpec
+	AllowHostDevToolsPort bool
+	IncludeWorkspace      bool
 	Refresher        switcher.TokenRefresher
 	OpenProfileURL   func(spec BrowserSpec, profileDir string, targetURL string) error
 }
@@ -100,7 +102,7 @@ type Scanner struct {
 
 // NewScanner initializes a Scanner and loads any persisted check verdicts from disk.
 func NewScanner(cfg ScannerConfig) *Scanner {
-	if len(cfg.AuxDirs) == 0 {
+	if cfg.AuxDirs == nil && !testing.Testing() {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			cfg.AuxDirs = []string{
 				filepath.Join(home, ".antigravity_tools", "accounts"),
@@ -164,6 +166,121 @@ func (sc *Scanner) saveVerdictsLocked() {
 		return
 	}
 	_ = os.WriteFile(sc.cfg.CachePath, raw, 0o644)
+}
+
+func (sc *Scanner) resolvedBrowsers() []BrowserSpec {
+	if sc.cfg.CustomBrowsers != nil {
+		return sc.cfg.CustomBrowsers
+	}
+	if testing.Testing() {
+		return nil
+	}
+	return discoverInstalledBrowsers()
+}
+
+func stripWin32ExtendedPathPrefix(p string) string {
+	s := strings.TrimSpace(p)
+	switch {
+	case strings.HasPrefix(strings.ToUpper(s), `\\?\UNC\`):
+		return `\\` + s[8:]
+	case strings.HasPrefix(s, `\\?\`), strings.HasPrefix(s, `//?/`), strings.HasPrefix(s, `\??\`):
+		return s[4:]
+	default:
+		return s
+	}
+}
+
+func candidateHostLocalAppDataDirs() []string {
+	var bases []string
+	seen := make(map[string]bool)
+	addBase := func(raw string) {
+		b := strings.TrimSpace(stripWin32ExtendedPathPrefix(raw))
+		if b == "" {
+			return
+		}
+		clean := filepath.Clean(b)
+		key := strings.ToLower(clean)
+		if !seen[key] {
+			seen[key] = true
+			bases = append(bases, clean)
+		}
+	}
+
+	addBase(os.Getenv("LOCALAPPDATA"))
+	if up := strings.TrimSpace(os.Getenv("USERPROFILE")); up != "" {
+		addBase(filepath.Join(up, "AppData", "Local"))
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+		addBase(cacheDir)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		addBase(filepath.Join(home, "AppData", "Local"))
+	}
+	return bases
+}
+
+func isHostDefaultBrowserUserDataDir(userDataDir string) bool {
+	cleaned := strings.TrimSpace(stripWin32ExtendedPathPrefix(userDataDir))
+	if cleaned == "" {
+		return false
+	}
+	bases := candidateHostLocalAppDataDirs()
+	if len(bases) == 0 {
+		return false
+	}
+	cleaned = filepath.Clean(cleaned)
+	stInput, errInput := os.Stat(cleaned)
+	evalInput := ""
+	if errInput == nil {
+		if resolved, rErr := filepath.EvalSymlinks(cleaned); rErr == nil && resolved != "" {
+			evalInput = filepath.Clean(stripWin32ExtendedPathPrefix(resolved))
+		}
+	}
+
+	defaultBrowserRels := [][]string{
+		{"Google", "Chrome", "User Data"},
+		{"Google", "Chrome Beta", "User Data"},
+		{"Google", "Chrome Dev", "User Data"},
+		{"Google", "Chrome SxS", "User Data"},
+		{"Chromium", "User Data"},
+		{"Microsoft", "Edge", "User Data"},
+		{"Microsoft", "Edge Beta", "User Data"},
+		{"Microsoft", "Edge Dev", "User Data"},
+		{"Microsoft", "Edge SxS", "User Data"},
+		{"BraveSoftware", "Brave-Browser", "User Data"},
+		{"CocCoc", "Browser", "User Data"},
+		{"Vivaldi", "User Data"},
+		{"Opera Software", "Opera Stable"},
+		{"Opera Software", "Opera GX Stable"},
+	}
+
+	for _, localApp := range bases {
+		for _, rel := range defaultBrowserRels {
+			parts := append([]string{localApp}, rel...)
+			cand := filepath.Clean(filepath.Join(parts...))
+			if strings.EqualFold(cleaned, cand) {
+				return true
+			}
+			if evalInput != "" && strings.EqualFold(evalInput, cand) {
+				return true
+			}
+			if errInput == nil {
+				if stCand, errCand := os.Stat(cand); errCand == nil {
+					if os.SameFile(stInput, stCand) {
+						return true
+					}
+					if evalInput != "" {
+						if resolvedCand, rErr := filepath.EvalSymlinks(cand); rErr == nil && resolvedCand != "" {
+							if strings.EqualFold(evalInput, filepath.Clean(stripWin32ExtendedPathPrefix(resolvedCand))) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func discoverInstalledBrowsers() []BrowserSpec {
@@ -350,10 +467,7 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 	sc.lastSnap.Scanning = true
 	sc.mu.Unlock()
 
-	browsers := sc.cfg.CustomBrowsers
-	if len(browsers) == 0 {
-		browsers = discoverInstalledBrowsers()
-	}
+	browsers := sc.resolvedBrowsers()
 
 	connected := make(map[string]bool)
 	if sc.cfg.Store != nil {
@@ -838,10 +952,7 @@ func (sc *Scanner) OpenURLForEmail(_ context.Context, email string, targetURL st
 }
 
 func (sc *Scanner) findFastProfileForEmail(targetEmail string) (rawFoundAccount, bool) {
-	browsers := sc.cfg.CustomBrowsers
-	if len(browsers) == 0 {
-		browsers = discoverInstalledBrowsers()
-	}
+	browsers := sc.resolvedBrowsers()
 	var best rawFoundAccount
 	foundAny := false
 

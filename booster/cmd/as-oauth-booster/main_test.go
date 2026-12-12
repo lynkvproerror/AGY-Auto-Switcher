@@ -9,16 +9,58 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/server"
+	"as-oauth-booster/internal/switcher"
 	"as-oauth-booster/internal/systray"
 	"as-oauth-booster/internal/vault"
 )
+
+const deElevAppWinProbeSentinel = "agy-main-deelev-appwin-sentinel"
+
+func init() {
+	for _, a := range os.Args[1:] {
+		if strings.Contains(a, deElevAppWinProbeSentinel) {
+			var elev uint32
+			if runtime.GOOS == "windows" {
+				k32 := syscall.NewLazyDLL("kernel32.dll")
+				adv := syscall.NewLazyDLL("advapi32.dll")
+				if hProc, _, _ := k32.NewProc("GetCurrentProcess").Call(); hProc != 0 {
+					var hTok uintptr
+					if ok, _, _ := adv.NewProc("OpenProcessToken").Call(hProc, 0x0008, uintptr(unsafe.Pointer(&hTok))); ok != 0 && hTok != 0 {
+						var needed uint32
+						_, _, _ = adv.NewProc("GetTokenInformation").Call(hTok, 20, uintptr(unsafe.Pointer(&elev)), 4, uintptr(unsafe.Pointer(&needed)))
+						_, _, _ = k32.NewProc("CloseHandle").Call(hTok)
+					}
+				}
+			}
+			for _, arg := range os.Args[1:] {
+				if strings.HasPrefix(arg, "--user-data-dir=") {
+					ud := strings.TrimPrefix(arg, "--user-data-dir=")
+					_ = os.MkdirAll(ud, 0o755)
+					out := filepath.Join(ud, "edge_report.json")
+					raw, _ := json.Marshal(map[string]any{
+						"rid":      switcher.CurrentProcessIntegrityRID(),
+						"elevated": elev != 0,
+						"args":     os.Args[1:],
+					})
+					_ = os.WriteFile(out+".tmp", raw, 0o644)
+					_ = os.Rename(out+".tmp", out)
+					break
+				}
+			}
+			os.Exit(0)
+		}
+	}
+}
 
 type fakeFileInfo struct {
 	name string
@@ -221,3 +263,102 @@ func TestChromeFallbackIsolatedProfile_MatchesControlCenterWindowTitleWithoutPor
 		t.Fatalf("expected isolated Chrome --app title %q to match systray.IsControlCenterAppWindow", pageTitle)
 	}
 }
+
+func TestShouldDaemonCheckUIPI_SkipsShortLivedCLIFlags(t *testing.T) {
+	if !shouldDaemonCheckUIPI(18990, "", false) {
+		t.Fatal("expected daemon mode (--port=18990, no short-lived CLI flags) to check UIPI integrity")
+	}
+	if shouldDaemonCheckUIPI(0, "", false) {
+		t.Fatal("expected --port=0 test/ephemeral mode to skip UIPI elevation")
+	}
+	if shouldDaemonCheckUIPI(18990, "tokens.txt", false) {
+		t.Fatal("expected --import-file CLI batch mode to skip UIPI elevation")
+	}
+	if shouldDaemonCheckUIPI(18990, "", true) {
+		t.Fatal("expected short-lived CLI flags (--version/--prepare-pro/--cleanup-drafts/--enable-autostart) to skip UIPI elevation")
+	}
+}
+
+func TestOpenDesktopAppWindow_SpawnsAtMediumIntegrityAndBrowserURLRejectsUnsafeScheme(t *testing.T) {
+	// 1. Unsafe scheme rejected by openBrowserURL / openDesktopAppWindow before spawning any process
+	if err := openBrowserURL("notaurl-agy-invalid://nonexistent.invalid/noop"); err == nil {
+		t.Fatal("expected openBrowserURL to reject non-http(s) URL")
+	}
+	if err := openDesktopAppWindow("notaurl-agy-invalid://nonexistent.invalid/noop"); err == nil {
+		t.Fatal("expected openDesktopAppWindow to reject non-http(s) URL")
+	}
+
+	if runtime.GOOS != "windows" {
+		return
+	}
+	selfRID := switcher.CurrentProcessIntegrityRID()
+	if selfRID < switcher.IntegrityRIDMedium {
+		t.Skipf("unexpected low integrity token 0x%X", selfRID)
+	}
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	tmp := t.TempDir()
+	localApp := filepath.Join(tmp, "LocalApp")
+	fakeEdgeCand := filepath.Join(`C:\Prog86`, "Microsoft", "Edge", "Application", "msedge.exe")
+	fakeEnv := func(k string) string {
+		switch k {
+		case "ProgramFiles(x86)":
+			return `C:\Prog86`
+		case "LOCALAPPDATA":
+			return localApp
+		default:
+			return ""
+		}
+	}
+	fakeStat := func(p string) (os.FileInfo, error) {
+		if p == fakeEdgeCand {
+			return fakeFileInfo{name: "msedge.exe"}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+
+	wantProf := filepath.Join(localApp, "AGY-OAuth-Booster", "control-center-edge-profile")
+	reportPath := filepath.Join(wantProf, "edge_report.json")
+	uiURL := "http://127.0.0.1:18990/?" + deElevAppWinProbeSentinel
+	err = openDesktopAppWindowLauncher(uiURL, func(cleanURL string) (string, []string, string, bool) {
+		_, args, prof, ok := resolveDesktopAppWindowCommand(cleanURL, fakeEnv, fakeStat, tmp)
+		return selfExe, args, prof, ok
+	})
+	if err != nil {
+		t.Fatalf("openDesktopAppWindowLauncher(%q) failed: %v", uiURL, err)
+	}
+
+	var rep struct {
+		RID      uint32   `json:"rid"`
+		Elevated bool     `json:"elevated"`
+		Args     []string `json:"args"`
+	}
+	deadline := time.Now().Add(25 * time.Second)
+	loaded := false
+	for time.Now().Before(deadline) {
+		if raw, rErr := os.ReadFile(reportPath); rErr == nil && len(raw) > 0 {
+			if json.Unmarshal(raw, &rep) == nil {
+				loaded = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !loaded {
+		t.Fatalf("timed out waiting for Medium-IL app window probe report at %s", reportPath)
+	}
+	if rep.RID != switcher.IntegrityRIDMedium {
+		t.Fatalf("CRITICAL: openDesktopAppWindow spawned app browser at RID=0x%X (elevated=%v) from parent RID=0x%X; want Medium IL 0x%X!", rep.RID, rep.Elevated, selfRID, switcher.IntegrityRIDMedium)
+	}
+	if rep.Elevated {
+		t.Fatal("CRITICAL: openDesktopAppWindow spawned app browser with TokenIsElevated=true!")
+	}
+	joined := strings.Join(rep.Args, " ")
+	if !strings.Contains(joined, "--app="+uiURL) || !strings.Contains(joined, "--user-data-dir="+wantProf) {
+		t.Fatalf("unexpected app window args: %v", rep.Args)
+	}
+}
+

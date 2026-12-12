@@ -81,6 +81,9 @@ func AcquireSingletonMutex(name string) (*SingletonLock, bool, error) {
 	const errorAlreadyExists = syscall.Errno(183)
 	handle, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
 	if handle == 0 {
+		if callErr == syscall.ERROR_ACCESS_DENIED {
+			return nil, true, nil
+		}
 		return nil, false, fmt.Errorf("CreateMutexW(%s): %w", name, callErr)
 	}
 	if callErr == errorAlreadyExists {

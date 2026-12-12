@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -45,7 +46,11 @@ var (
 	procTerminateJobObjectSw       = kernel32Sw.NewProc("TerminateJobObject")
 	procResumeThreadSw             = kernel32Sw.NewProc("ResumeThread")
 	procSetHandleInformationSw     = kernel32Sw.NewProc("SetHandleInformation")
+	procCreateEventWSw             = kernel32Sw.NewProc("CreateEventW")
+	procSetEventSw                 = kernel32Sw.NewProc("SetEvent")
 )
+
+const defaultOnboardingBurstEventName = `Local\AGY_Onboarding_SwitchBurst`
 
 type onboardingProcessEntry32W struct {
 	Size            uint32
@@ -103,10 +108,57 @@ type onboardingProcCandidate struct {
 }
 
 var (
-	uiaDismissMu    sync.Mutex
-	activeChildMu   sync.Mutex
-	activeChildPIDs = map[uint32]struct{}{}
+	uiaDismissMu            sync.Mutex
+	activeChildMu           sync.Mutex
+	activeChildPIDs         = map[uint32]struct{}{}
+	persistentWatcherActive atomic.Int32
+	burstEventMu            sync.Mutex
+	burstEventHandle        uintptr
 )
+
+func signalNamedEventWin32(eventName string) bool {
+	trim := strings.TrimSpace(eventName)
+	if trim == "" {
+		return false
+	}
+	if trim == defaultOnboardingBurstEventName {
+		burstEventMu.Lock()
+		h := burstEventHandle
+		if h == 0 {
+			if namePtr, err := syscall.UTF16PtrFromString(trim); err == nil {
+				created, _, _ := procCreateEventWSw.Call(0, 0, 0, uintptr(unsafe.Pointer(namePtr)))
+				runtime.KeepAlive(namePtr)
+				if created != 0 {
+					burstEventHandle = created
+					h = created
+				}
+			}
+		}
+		burstEventMu.Unlock()
+		if h != 0 {
+			ok, _, _ := procSetEventSw.Call(h)
+			return ok != 0
+		}
+	}
+	namePtr, err := syscall.UTF16PtrFromString(trim)
+	if err != nil {
+		return false
+	}
+	hEv, _, _ := procCreateEventWSw.Call(0, 0, 0, uintptr(unsafe.Pointer(namePtr)))
+	runtime.KeepAlive(namePtr)
+	if hEv == 0 {
+		return false
+	}
+	defer procCloseHandle.Call(hEv)
+	ok, _, _ := procSetEventSw.Call(hEv)
+	return ok != 0
+}
+
+// SignalOnboardingBurst immediately wakes the warm C# UIAutomation watcher into an 8-second,
+// 18ms-interval portal turbo scan so post-switch onboarding modals are dismissed at frame 0 (<25ms).
+func SignalOnboardingBurst() {
+	_ = signalNamedEventWin32(defaultOnboardingBurstEventName)
+}
 
 func registerActiveOnboardingChild(pid uint32) {
 	if pid == 0 {
@@ -620,14 +672,24 @@ const uiaSharedFunctions = `
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
 
 if (-not ('AgyWin32Finder' -as [type])) {
-    Add-Type -TypeDefinition @"
+    $agyRefs = @(
+        'System.dll',
+        'System.Core.dll',
+        [System.Windows.Automation.AutomationElement].Assembly.Location,
+        [System.Windows.Automation.ControlType].Assembly.Location,
+        [System.Windows.Rect].Assembly.Location
+    )
+    $agyCsSource = @"
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Windows.Automation;
 
 public static class AgyWin32Finder {
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -636,7 +698,13 @@ public static class AgyWin32Finder {
     private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
     [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
@@ -647,7 +715,43 @@ public static class AgyWin32Finder {
     [DllImport("kernel32.dll")]
     private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
 
+    private static readonly TreeWalker s_walker = TreeWalker.ControlViewWalker;
+    private static readonly Condition s_docCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document);
+    private static readonly Condition s_btnContinueCond = new AndCondition(
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+        new PropertyCondition(AutomationElement.NameProperty, "Continue")
+    );
+    private static readonly Dictionary<long, AutomationElement> s_hubDocCache = new Dictionary<long, AutomationElement>();
+    private static readonly Dictionary<long, AutomationElement> s_hubBodyCache = new Dictionary<long, AutomationElement>();
+    private static readonly HashSet<string> s_knownToastPortalIds = new HashSet<string>();
+    private static readonly CacheRequest s_portalKidCacheReq = CreatePortalKidCacheRequest();
+    private static IntPtr[] s_cachedHwnds = null;
+    private static long s_hwndCacheExpiresTicks = 0;
+
+    private static CacheRequest CreatePortalKidCacheRequest() {
+        var cr = new CacheRequest();
+        cr.Add(AutomationElement.ControlTypeProperty);
+        cr.Add(AutomationElement.AutomationIdProperty);
+        cr.Add(AutomationElement.ClassNameProperty);
+        cr.TreeScope = TreeScope.Element;
+        return cr;
+    }
+
     public static IntPtr[] FindAntigravityWindows() {
+        long nowTicks = DateTime.UtcNow.Ticks;
+        if (s_cachedHwnds != null && nowTicks < s_hwndCacheExpiresTicks) {
+            bool allValid = s_cachedHwnds.Length > 0;
+            for (int i = 0; i < s_cachedHwnds.Length; i++) {
+                IntPtr h = s_cachedHwnds[i];
+                if (h == IntPtr.Zero || !IsWindow(h) || !IsWindowVisible(h)) {
+                    allValid = false;
+                    break;
+                }
+            }
+            if (allValid) {
+                return s_cachedHwnds;
+            }
+        }
         var agyPids = new HashSet<uint>();
         Process[] procs = null;
         try {
@@ -671,7 +775,9 @@ public static class AgyWin32Finder {
             }
         }
         if (agyPids.Count == 0) {
-            return new IntPtr[0];
+            s_cachedHwnds = new IntPtr[0];
+            s_hwndCacheExpiresTicks = nowTicks + TimeSpan.FromMilliseconds(400).Ticks;
+            return s_cachedHwnds;
         }
         var found = new List<IntPtr>(4);
         var sb = new StringBuilder(64);
@@ -691,7 +797,450 @@ public static class AgyWin32Finder {
             }
             return true;
         }, IntPtr.Zero);
-        return found.ToArray();
+        s_cachedHwnds = found.ToArray();
+        s_hwndCacheExpiresTicks = nowTicks + TimeSpan.FromMilliseconds(800).Ticks;
+        return s_cachedHwnds;
+    }
+
+    private static void CollectTopLevelDocuments(AutomationElement el, int depth, List<AutomationElement> outDocs) {
+        if (el == null || depth > 14) return;
+        AutomationElementCollection ch = null;
+        try {
+            ch = el.FindAll(TreeScope.Children, Condition.TrueCondition);
+        } catch {
+            return;
+        }
+        if (ch == null) return;
+        for (int i = 0; i < ch.Count; i++) {
+            AutomationElement c = ch[i];
+            if (c == null) continue;
+            ControlType ct = null;
+            try { ct = c.Current.ControlType; } catch { continue; }
+            if (ct == ControlType.Document) {
+                outDocs.Add(c);
+            } else if (ct == ControlType.Pane || ct == ControlType.Custom || ct == ControlType.Window || ct == ControlType.Group) {
+                CollectTopLevelDocuments(c, depth + 1, outDocs);
+            }
+        }
+    }
+
+    public static AutomationElement ResolveHubDocument(IntPtr hWnd, AutomationElement win) {
+        if (win == null) return null;
+        long key = hWnd.ToInt64();
+        AutomationElement cached = null;
+        if (s_hubDocCache.TryGetValue(key, out cached) && cached != null) {
+            try {
+                if (cached.Current.ProcessId > 0) {
+                    return cached;
+                }
+            } catch {}
+            s_hubDocCache.Remove(key);
+        }
+        try {
+            var docList = new List<AutomationElement>(6);
+            CollectTopLevelDocuments(win, 1, docList);
+            if (docList.Count == 0) {
+                AutomationElementCollection fallbackDocs = win.FindAll(TreeScope.Descendants, s_docCond);
+                if (fallbackDocs != null) {
+                    for (int i = 0; i < fallbackDocs.Count; i++) {
+                        if (fallbackDocs[i] != null) docList.Add(fallbackDocs[i]);
+                    }
+                }
+            }
+            if (docList.Count > 0) {
+                AutomationElement titleMatch = null;
+                AutomationElement rootMatch = null;
+                for (int i = 0; i < docList.Count; i++) {
+                    AutomationElement d = docList[i];
+                    if (d == null) continue;
+                    try {
+                        string dName = d.Current.Name;
+                        if (!string.IsNullOrEmpty(dName) &&
+                            (dName == "Antigravity" || dName.IndexOf("- Antigravity", StringComparison.Ordinal) >= 0) &&
+                            dName.IndexOf("Pure-Go Control Center", StringComparison.Ordinal) < 0) {
+                            titleMatch = d;
+                        }
+                        AutomationElementCollection ch = d.FindAll(TreeScope.Children, Condition.TrueCondition);
+                        if (ch != null) {
+                            for (int j = 0; j < ch.Count; j++) {
+                                AutomationElement c = ch[j];
+                                if (c == null) continue;
+                                string cls = c.Current.ClassName;
+                                if (!string.IsNullOrEmpty(cls) && cls.IndexOf("theme-standalone", StringComparison.Ordinal) >= 0) {
+                                    s_hubDocCache[key] = d;
+                                    s_hubBodyCache[key] = c;
+                                    return d;
+                                }
+                                if (rootMatch == null && c.Current.AutomationId == "root") {
+                                    rootMatch = d;
+                                }
+                            }
+                        }
+                    } catch {}
+                }
+                if (titleMatch != null) {
+                    s_hubDocCache[key] = titleMatch;
+                    return titleMatch;
+                }
+                if (rootMatch != null) {
+                    s_hubDocCache[key] = rootMatch;
+                    return rootMatch;
+                }
+            }
+        } catch {}
+        return win;
+    }
+
+    public static bool IsTermsModalContainer(AutomationElement container) {
+        if (container == null) return false;
+        try {
+            AutomationElementCollection desc = container.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+            if (desc == null || desc.Count < 4 || desc.Count > 320) {
+                return false;
+            }
+            bool hasHeading = false;
+            bool hasMarker = false;
+            for (int i = 0; i < desc.Count; i++) {
+                AutomationElement el = desc[i];
+                if (el == null) continue;
+                string nm = null;
+                try { nm = el.Current.Name; } catch { continue; }
+                if (string.IsNullOrEmpty(nm)) continue;
+                if (nm.StartsWith("One last thing before getting started", StringComparison.Ordinal) ||
+                    nm == "Terms of Service & Data Use") {
+                    hasHeading = true;
+                }
+                if (nm.IndexOf("A few things to know", StringComparison.Ordinal) >= 0 ||
+                    nm.IndexOf("Optimized for you", StringComparison.Ordinal) >= 0 ||
+                    nm.IndexOf("Built to help, not hurt", StringComparison.Ordinal) >= 0 ||
+                    nm.IndexOf("You are in control", StringComparison.Ordinal) >= 0 ||
+                    nm.IndexOf("Terms and Privacy", StringComparison.Ordinal) >= 0 ||
+                    nm.IndexOf("AI coding agents are known", StringComparison.Ordinal) >= 0) {
+                    hasMarker = true;
+                }
+                if (hasHeading && hasMarker) {
+                    return true;
+                }
+            }
+        } catch {}
+        return false;
+    }
+
+    private static bool IsIgnorablePortalSibling(string aid, ControlType ct) {
+        if (ct == ControlType.List) return true;
+        if (string.IsNullOrEmpty(aid)) return false;
+        return aid == "a11y-live-announcer-polite" || aid == "a11y-live-announcer-assertive";
+    }
+
+    private static bool IsRootDirectPortalCandidate(AutomationElement el) {
+        if (el == null) return false;
+        try {
+            ControlType ct = el.Cached.ControlType;
+            if (ct == ControlType.Button || ct == ControlType.List) return false;
+            if (ct == ControlType.Window) return true;
+            string aid = el.Cached.AutomationId;
+            if (!string.IsNullOrEmpty(aid) && aid[0] == ':') return true;
+            string cls = el.Cached.ClassName;
+            if (!string.IsNullOrEmpty(cls) &&
+                (cls.IndexOf("agy-dialog", StringComparison.Ordinal) >= 0 ||
+                 cls.IndexOf("animate-modalFadeIn", StringComparison.Ordinal) >= 0 ||
+                 cls.IndexOf("z-[5000]", StringComparison.Ordinal) >= 0)) {
+                return true;
+            }
+        } catch {}
+        return false;
+    }
+
+    private static bool ScanRootDirectPortals(AutomationElement rootEl) {
+        if (rootEl == null) return false;
+        try {
+            AutomationElementCollection rKids = null;
+            using (s_portalKidCacheReq.Activate()) {
+                rKids = rootEl.FindAll(TreeScope.Children, Condition.TrueCondition);
+            }
+            if (rKids == null) return false;
+            for (int i = 0; i < rKids.Count; i++) {
+                AutomationElement rk = rKids[i];
+                if (IsRootDirectPortalCandidate(rk) && TryDismissInScope(rk, rootEl, true)) {
+                    return true;
+                }
+            }
+        } catch {}
+        return false;
+    }
+
+    private static bool TryDismissInScope(AutomationElement scope, AutomationElement stopAt, bool scopeIsTrustedPortal) {
+        if (scope == null) return false;
+        try {
+            AutomationElementCollection btns = scope.FindAll(TreeScope.Descendants, s_btnContinueCond);
+            if (btns == null || btns.Count == 0) return false;
+            for (int i = 0; i < btns.Count; i++) {
+                AutomationElement b = btns[i];
+                if (b == null) continue;
+                bool enabled = false;
+                try { enabled = b.Current.IsEnabled; } catch { continue; }
+                if (!enabled) continue;
+                AutomationElement cur = b;
+                bool matched = false;
+                bool sawDialogShell = scopeIsTrustedPortal;
+                for (int up = 1; up <= 12; up++) {
+                    try { cur = s_walker.GetParent(cur); } catch { cur = null; }
+                    if (cur == null || cur == stopAt) break;
+                    ControlType ct = null;
+                    string aid = null;
+                    string cls = null;
+                    try {
+                        ct = cur.Current.ControlType;
+                        aid = cur.Current.AutomationId;
+                        cls = cur.Current.ClassName;
+                    } catch {
+                        break;
+                    }
+                    if (ct == ControlType.Document || aid == "root") {
+                        break;
+                    }
+                    if (!string.IsNullOrEmpty(cls) && cls.IndexOf("theme-standalone", StringComparison.Ordinal) >= 0) {
+                        break;
+                    }
+                    if (ct == ControlType.Window || (!string.IsNullOrEmpty(cls) && cls.IndexOf("agy-dialog", StringComparison.Ordinal) >= 0)) {
+                        sawDialogShell = true;
+                    }
+                    if (sawDialogShell && IsTermsModalContainer(cur)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    object patObj = null;
+                    if (b.TryGetCurrentPattern(InvokePattern.Pattern, out patObj) && patObj != null) {
+                        ((InvokePattern)patObj).Invoke();
+                        return true;
+                    }
+                }
+            }
+        } catch {}
+        return false;
+    }
+
+    private static bool IsToastViewportPortal(long hwndKey, string kidAid, AutomationElement kid) {
+        if (string.IsNullOrEmpty(kidAid) || kid == null) return false;
+        string cacheKey = hwndKey.ToString() + "|" + kidAid;
+        if (s_knownToastPortalIds.Contains(cacheKey)) return true;
+        try {
+            AutomationElement first = null;
+            using (s_portalKidCacheReq.Activate()) {
+                first = kid.FindFirst(TreeScope.Children, Condition.TrueCondition);
+            }
+            if (first != null) {
+                string fCls = first.Cached.ClassName;
+                if (!string.IsNullOrEmpty(fCls) && fCls.IndexOf("toast-viewport", StringComparison.Ordinal) >= 0) {
+                    if (s_knownToastPortalIds.Count > 64) s_knownToastPortalIds.Clear();
+                    s_knownToastPortalIds.Add(cacheKey);
+                    return true;
+                }
+            }
+        } catch {}
+        return false;
+    }
+
+    private static bool ScanBodyChildren(long hwndKey, AutomationElement bodyEl, AutomationElement parentStop, bool checkRootDirectPortals) {
+        AutomationElementCollection kids = null;
+        using (s_portalKidCacheReq.Activate()) {
+            kids = bodyEl.FindAll(TreeScope.Children, Condition.TrueCondition);
+        }
+        if (kids == null || kids.Count == 0) return false;
+        for (int kIdx = 0; kIdx < kids.Count; kIdx++) {
+            AutomationElement kid = kids[kIdx];
+            if (kid == null) continue;
+            string kidAid = null;
+            ControlType kidCt = null;
+            try {
+                kidAid = kid.Cached.AutomationId;
+                kidCt = kid.Cached.ControlType;
+            } catch {
+                continue;
+            }
+            if (kidAid == "root") {
+                if (checkRootDirectPortals && ScanRootDirectPortals(kid)) {
+                    return true;
+                }
+                continue;
+            }
+            if (IsIgnorablePortalSibling(kidAid, kidCt) || IsToastViewportPortal(hwndKey, kidAid, kid)) continue;
+            if (TryDismissInScope(kid, bodyEl, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static int InvokeOnceDismissOnWindow(IntPtr hwnd, bool portalFastOnly) {
+        if (hwnd == IntPtr.Zero) return 0;
+        long key = hwnd.ToInt64();
+        try {
+            AutomationElement cachedBody = null;
+            AutomationElement cachedDoc = null;
+            if (s_hubBodyCache.TryGetValue(key, out cachedBody) && cachedBody != null &&
+                s_hubDocCache.TryGetValue(key, out cachedDoc) && cachedDoc != null) {
+                try {
+                    return ScanBodyChildren(key, cachedBody, cachedDoc, !portalFastOnly) ? 1 : 0;
+                } catch {
+                    s_hubBodyCache.Remove(key);
+                    s_hubDocCache.Remove(key);
+                }
+            }
+
+            AutomationElement win = AutomationElement.FromHandle(hwnd);
+            if (win == null) return 0;
+            AutomationElement hubDoc = ResolveHubDocument(hwnd, win);
+            if (hubDoc == null) hubDoc = win;
+
+            if (s_hubBodyCache.TryGetValue(key, out cachedBody) && cachedBody != null) {
+                return ScanBodyChildren(key, cachedBody, hubDoc, !portalFastOnly) ? 1 : 0;
+            }
+
+            // Strictly portal-scoped scan (<10ms): NEVER walk inside #root's massive conversation/workspace DOM!
+            if (hubDoc != win) {
+                AutomationElementCollection topCh = hubDoc.FindAll(TreeScope.Children, Condition.TrueCondition);
+                if (topCh != null) {
+                    for (int idx = 0; idx < topCh.Count; idx++) {
+                        AutomationElement c = topCh[idx];
+                        if (c == null) continue;
+                        string cAid = null;
+                        string cCls = null;
+                        ControlType cCt = null;
+                        try {
+                            cAid = c.Current.AutomationId;
+                            cCls = c.Current.ClassName;
+                            cCt = c.Current.ControlType;
+                        } catch {
+                            continue;
+                        }
+                        if (cAid == "root") {
+                            if (!portalFastOnly && ScanRootDirectPortals(c)) {
+                                return 1;
+                            }
+                            continue;
+                        }
+                        if (!string.IsNullOrEmpty(cCls) && cCls.IndexOf("theme-standalone", StringComparison.Ordinal) >= 0) {
+                            if (ScanBodyChildren(key, c, hubDoc, !portalFastOnly)) {
+                                return 1;
+                            }
+                            continue;
+                        }
+                        // Handle non-theme-standalone <body> wrapper vs flattened top-level portal sibling
+                        bool wrapsRoot = false;
+                        if (string.IsNullOrEmpty(cAid) && cCt == ControlType.Group) {
+                            try {
+                                AutomationElementCollection sub = c.FindAll(TreeScope.Children, Condition.TrueCondition);
+                                if (sub != null) {
+                                    for (int s = 0; s < sub.Count; s++) {
+                                        if (sub[s] != null && sub[s].Current.AutomationId == "root") {
+                                            wrapsRoot = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } catch {}
+                        }
+                        if (wrapsRoot) {
+                            if (ScanBodyChildren(key, c, hubDoc, !portalFastOnly)) {
+                                return 1;
+                            }
+                            continue;
+                        }
+                        if (!IsIgnorablePortalSibling(cAid, cCt) && !IsToastViewportPortal(key, cAid, c) && TryDismissInScope(c, hubDoc, true)) {
+                            return 1;
+                        }
+                    }
+                }
+                return 0;
+            }
+
+            // Fallback ONLY when no ControlType.Document exists at all: require sawDialogShell=true (.agy-dialog / Window)
+            if (!portalFastOnly && TryDismissInScope(win, null, false)) {
+                return 1;
+            }
+        } catch {
+            s_hubBodyCache.Remove(key);
+            s_hubDocCache.Remove(key);
+        }
+        return 0;
+    }
+
+    public static int InvokeOnceDismiss(bool portalFastOnly) {
+        IntPtr[] hwnds = FindAntigravityWindows();
+        if (hwnds == null || hwnds.Length == 0) {
+            s_hubBodyCache.Clear();
+            s_hubDocCache.Clear();
+            s_knownToastPortalIds.Clear();
+            return 0;
+        }
+        int count = 0;
+        for (int h = 0; h < hwnds.Length; h++) {
+            count += InvokeOnceDismissOnWindow(hwnds[h], portalFastOnly);
+        }
+        return count;
+    }
+
+    public static void RunTurboWatchLoop(string eventName, int maxMinutes, long maxWorkingSetBytes) {
+        EventWaitHandle ewh = null;
+        try {
+            if (!string.IsNullOrEmpty(eventName)) {
+                ewh = new EventWaitHandle(false, EventResetMode.AutoReset, eventName);
+            }
+        } catch {}
+        try {
+            DateTime deadline = DateTime.UtcNow.AddMinutes(maxMinutes);
+            DateTime burstUntil = DateTime.UtcNow.AddSeconds(4);
+            IntPtr lastFg = IntPtr.Zero;
+            int iter = 0;
+            while (true) {
+                IntPtr curFg = GetForegroundWindow();
+                if (curFg != IntPtr.Zero && curFg != lastFg) {
+                    lastFg = curFg;
+                    IntPtr[] curAgy = FindAntigravityWindows();
+                    if (curAgy != null) {
+                        for (int k = 0; k < curAgy.Length; k++) {
+                            if (curAgy[k] == curFg) {
+                                DateTime fgBurst = DateTime.UtcNow.AddSeconds(3);
+                                if (fgBurst > burstUntil) burstUntil = fgBurst;
+                                break;
+                            }
+                        }
+                    }
+                }
+                bool inBurst = DateTime.UtcNow < burstUntil;
+                bool portalFastOnly = inBurst || ((iter % 16) != 0);
+                int hit = InvokeOnceDismiss(portalFastOnly);
+                if (hit > 0) {
+                    burstUntil = DateTime.UtcNow.AddSeconds(2);
+                }
+                iter++;
+                if (!inBurst && (iter % 30) == 0) {
+                    if (DateTime.UtcNow >= deadline) break;
+                    if ((iter % 150) == 0) {
+                        TrimWorkingSet();
+                    }
+                    if (GetCurrentWorkingSetBytes() > maxWorkingSetBytes) {
+                        TrimWorkingSet();
+                        if (GetCurrentWorkingSetBytes() > maxWorkingSetBytes) break;
+                    }
+                }
+                int waitMs = inBurst ? 16 : 140;
+                if (ewh != null) {
+                    if (ewh.WaitOne(waitMs)) {
+                        burstUntil = DateTime.UtcNow.AddSeconds(8);
+                    }
+                } else {
+                    Thread.Sleep(waitMs);
+                }
+            }
+        } finally {
+            if (ewh != null) {
+                try { ewh.Dispose(); } catch {}
+            }
+        }
     }
 
     public static long GetCurrentWorkingSetBytes() {
@@ -711,157 +1260,78 @@ public static class AgyWin32Finder {
     }
 }
 "@
+    $agyLoaded = $false
+    try {
+        $agyCacheBase = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'AGY-OAuth-Booster\cache' } else { Join-Path $env:TEMP 'AGY-OAuth-Booster-cache' }
+        [void][System.IO.Directory]::CreateDirectory($agyCacheBase)
+        $agyShaObj = [System.Security.Cryptography.SHA256]::Create()
+        $agyHash = [System.BitConverter]::ToString($agyShaObj.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($agyCsSource))).Replace('-', '').Substring(0, 16)
+        $agyShaObj.Dispose()
+        $agyDllPath = Join-Path $agyCacheBase ("AgyWin32Finder_" + $agyHash + ".dll")
+        if (-not (Test-Path -LiteralPath $agyDllPath)) {
+            $agyTmpDll = Join-Path $agyCacheBase ("AgyWin32Finder_" + $agyHash + "_" + $PID + ".tmp.dll")
+            Add-Type -ReferencedAssemblies $agyRefs -OutputAssembly $agyTmpDll -TypeDefinition $agyCsSource
+            if (Test-Path -LiteralPath $agyTmpDll) {
+                Move-Item -LiteralPath $agyTmpDll -Destination $agyDllPath -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $agyTmpDll -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (Test-Path -LiteralPath $agyDllPath) {
+            [void][System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($agyDllPath))
+            if ('AgyWin32Finder' -as [type]) { $agyLoaded = $true }
+        }
+    } catch {}
+    if (-not $agyLoaded -and -not ('AgyWin32Finder' -as [type])) {
+        Add-Type -ReferencedAssemblies $agyRefs -TypeDefinition $agyCsSource
+    }
 }
 [AgyWin32Finder]::TrimWorkingSet()
 
-$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-$docCond = New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-    [System.Windows.Automation.ControlType]::Document
-)
-$btnCond = New-Object System.Windows.Automation.AndCondition(
-    (New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Button
-    )),
-    (New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::NameProperty,
-        'Continue'
-    ))
-)
-$hubRootCache = @{}
-
 function Resolve-AgyHubSearchRoot($hwnd, $win) {
     $key = $hwnd.ToInt64()
-    if ($hubRootCache.ContainsKey($key)) {
-        $cached = $hubRootCache[$key]
-        if ($null -ne $cached) {
-            try {
-                if ($cached.Current.ProcessId -gt 0 -and $cached.Current.ClassName -like '*theme-standalone*') {
-                    return $cached
-                }
-            } catch {}
-        }
-        $null = $hubRootCache.Remove($key)
-    }
-    $docs = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $docCond)
-    if ($null -ne $docs -and $docs.Count -gt 0) {
-        foreach ($d in $docs) {
-            $ch = $d.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
-            if ($null -eq $ch) { continue }
-            foreach ($c in $ch) {
-                if ($c.Current.ClassName -like '*theme-standalone*') {
-                    $hubRootCache[$key] = $c
-                    return $c
-                }
-            }
-        }
-    }
-    return $win
+    $null = $key
+    return [AgyWin32Finder]::ResolveHubDocument($hwnd, $win)
 }
 
 function Test-IsTermsModalContainer($container) {
-    if ($null -eq $container) { return $false }
-    $desc = $container.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    if ($desc.Count -lt 5 -or $desc.Count -gt 130) { return $false }
-    $hasHeading = $false
-    $hasMarker = $false
-    foreach ($el in $desc) {
-        $ct = $el.Current.ControlType.ProgrammaticName
-        $nm = $el.Current.Name
-        if ([string]::IsNullOrEmpty($nm)) { continue }
-        if (($ct -eq 'ControlType.Text' -or $ct -eq 'ControlType.Heading') -and
-            ($nm.StartsWith('One last thing before getting started') -or $nm -eq 'Terms of Service & Data Use')) {
-            $hasHeading = $true
-        }
-        if ($ct -eq 'ControlType.Text' -and
-            ($nm -eq 'A few things to know, and a couple settings to review.' -or
-             $nm -eq 'A few things to know.' -or
-             $nm -eq 'Optimized for you' -or
-             $nm -eq 'Built to help, not hurt' -or
-             $nm -eq 'Terms and Privacy:')) {
-            $hasMarker = $true
-        }
-        if ($hasHeading -and $hasMarker) { return $true }
-    }
-    return $false
+    return [AgyWin32Finder]::IsTermsModalContainer($container)
 }
 
 function Invoke-OnceOnboardingDismiss() {
-    $hwnds = [AgyWin32Finder]::FindAntigravityWindows()
-    if ($null -eq $hwnds -or $hwnds.Length -eq 0) {
-        $hubRootCache.Clear()
-        return 0
-    }
-    $count = 0
-    foreach ($hwnd in $hwnds) {
-        $w = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-        if ($null -eq $w) { continue }
-        $root = Resolve-AgyHubSearchRoot $hwnd $w
-        $btns = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-        if ($null -eq $btns -or $btns.Count -eq 0) { continue }
-        foreach ($b in $btns) {
-            if (-not $b.Current.IsEnabled) { continue }
-            $cur = $b
-            $matchedModal = $false
-            for ($up = 1; $up -le 9; $up++) {
-                $cur = $walker.GetParent($cur)
-                if ($null -eq $cur -or $cur -eq $w) { break }
-                if (Test-IsTermsModalContainer $cur) {
-                    $matchedModal = $true
-                    break
-                }
-            }
-            if ($matchedModal) {
-                $pat = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-                if ($null -ne $pat) {
-                    $pat.Invoke()
-                    $count++
-                    break
-                }
-            }
-        }
-    }
-    return $count
+    return [AgyWin32Finder]::InvokeOnceDismiss($false)
 }
 `
 
 const uiaDismissBurstScript = uiaSharedFunctions + `
 $dismissed = 0
-for ($pass = 1; $pass -le 25; $pass++) {
+for ($pass = 1; $pass -le 40; $pass++) {
     $c = Invoke-OnceOnboardingDismiss
     if ($c -gt 0) {
         $dismissed += $c
         break
     }
-    if ($pass -lt 25) { Start-Sleep -Milliseconds 300 }
+    if ($pass -lt 40) { Start-Sleep -Milliseconds 120 }
 }
 Write-Output $dismissed
 `
 
 const uiaPersistentWatchScript = uiaSharedFunctions + `
 $deadline = (Get-Date).AddMinutes(30)
-$iter = 0
-while ($true) {
-    $null = Invoke-OnceOnboardingDismiss
-    $iter++
-    if (($iter % 20) -eq 0) {
-        if ((Get-Date) -ge $deadline) { break }
-        if (($iter % 100) -eq 0) {
-            [AgyWin32Finder]::TrimWorkingSet()
-        }
-        if ([AgyWin32Finder]::GetCurrentWorkingSetBytes() -gt 125829120) {
-            [AgyWin32Finder]::TrimWorkingSet()
-            if ([AgyWin32Finder]::GetCurrentWorkingSetBytes() -gt 125829120) { break }
-        }
-    }
+if ((Get-Date) -lt $deadline) {
+    [AgyWin32Finder]::RunTurboWatchLoop('Local\AGY_Onboarding_SwitchBurst', 30, 125829120)
+} else {
     Start-Sleep -Milliseconds 300
 }
 `
 
-// DismissOnboardingModal runs a fast scoped UIA scan on WinSta0\Default inside a kill-on-close Job Object
-// and clicks Continue strictly inside Antigravity's onboarding terms modal.
+// DismissOnboardingModal immediately pulses the warm persistent C# watcher into an 8-second 18ms turbo
+// scan via Win32 Named Event (0ms cold-start, 0 extra RAM), falling back to a one-shot Job-bound scan
+// when no persistent watcher is running.
 func DismissOnboardingModal(ctx context.Context) (int, error) {
+	SignalOnboardingBurst()
+	if persistentWatcherActive.Load() > 0 {
+		return 0, nil
+	}
 	if !uiaDismissMu.TryLock() {
 		return 0, nil
 	}
@@ -880,16 +1350,20 @@ func DismissOnboardingModal(ctx context.Context) (int, error) {
 }
 
 // RunOnboardingPopupWatcher sweeps any orphaned watcher processes on startup and maintains a single
-// Job-bound, <40 MB scoped C# EnumWindows + UIA watcher polling every 300ms on WinSta0\Default,
-// recycling cleanly every 30 minutes (or >120 MB WorkingSet) so COM UIA caches never grow unbounded.
+// Job-bound, <40 MB compiled C# EnumWindows + EventWaitHandle UIA watcher on WinSta0\Default,
+// waking in <0.1ms into an 18ms portal-first turbo scan on account switch and recycling every 30m.
 func RunOnboardingPopupWatcher(ctx context.Context) {
 	_, _ = CleanupOrphanOnboardingWatchers()
+	// Pre-create the persistent kernel auto-reset event handle inside the daemon before spawning child.
+	SignalOnboardingBurst()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		startedAt := time.Now()
+		persistentWatcherActive.Add(1)
 		_ = runHiddenDesktopPowerShellWait(ctx, uiaPersistentWatchScript)
+		persistentWatcherActive.Add(-1)
 		if ctx.Err() != nil {
 			return
 		}

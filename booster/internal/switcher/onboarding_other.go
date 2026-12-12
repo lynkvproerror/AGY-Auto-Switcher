@@ -71,3 +71,6 @@ func DismissOnboardingModal(_ context.Context) (int, error) {
 
 // RunOnboardingPopupWatcher is a no-op on non-Windows platforms.
 func RunOnboardingPopupWatcher(_ context.Context) {}
+
+// SignalOnboardingBurst is a no-op on non-Windows platforms.
+func SignalOnboardingBurst() {}

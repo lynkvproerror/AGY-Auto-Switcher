@@ -8,16 +8,54 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"as-oauth-booster/internal/browserscan"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/switcher"
 	"as-oauth-booster/internal/vault"
 )
+
+const deElevBrowserProbeSentinel = "agy-browserscan-deelev-probe-sentinel"
+
+func init() {
+	for _, a := range os.Args[1:] {
+		if strings.Contains(a, deElevBrowserProbeSentinel) {
+			var elev uint32
+			k32 := syscall.NewLazyDLL("kernel32.dll")
+			adv := syscall.NewLazyDLL("advapi32.dll")
+			if hProc, _, _ := k32.NewProc("GetCurrentProcess").Call(); hProc != 0 {
+				var hTok uintptr
+				if ok, _, _ := adv.NewProc("OpenProcessToken").Call(hProc, 0x0008, uintptr(unsafe.Pointer(&hTok))); ok != 0 && hTok != 0 {
+					var needed uint32
+					_, _, _ = adv.NewProc("GetTokenInformation").Call(hTok, 20, uintptr(unsafe.Pointer(&elev)), 4, uintptr(unsafe.Pointer(&needed)))
+					_, _, _ = k32.NewProc("CloseHandle").Call(hTok)
+				}
+			}
+			for _, arg := range os.Args[1:] {
+				if strings.HasPrefix(arg, "--user-data-dir=") {
+					ud := strings.TrimPrefix(arg, "--user-data-dir=")
+					out := filepath.Join(ud, "launched_report.json")
+					raw, _ := json.Marshal(map[string]any{
+						"rid":      switcher.CurrentProcessIntegrityRID(),
+						"elevated": elev != 0,
+						"args":     os.Args[1:],
+					})
+					_ = os.WriteFile(out+".tmp", raw, 0o644)
+					_ = os.Rename(out+".tmp", out)
+					break
+				}
+			}
+			os.Exit(0)
+		}
+	}
+}
 
 func writeJSONFile(t *testing.T, path string, data any) {
 	t.Helper()
@@ -393,5 +431,79 @@ func TestScanner_DoesNotInferStaleFamilyRoleFromBrowserHistory(t *testing.T) {
 	}
 	if cLocked.FamilyRole != "owner" {
 		t.Fatalf("expected locked.role@gmail.com FamilyRole=owner preserved, got %q", cLocked.FamilyRole)
+	}
+}
+
+func TestScanner_DefaultOpenProfileURL_SpawnsBrowserAtMediumIntegrityEvenFromHighILDaemon(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only Medium-IL browser launch verification")
+	}
+	selfRID := switcher.CurrentProcessIntegrityRID()
+	if selfRID < switcher.IntegrityRIDMedium {
+		t.Skipf("unexpected low integrity token 0x%X", selfRID)
+	}
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	tmp := t.TempDir()
+	customUD := filepath.Join(tmp, "CustomChromeUD")
+	reportPath := filepath.Join(customUD, "launched_report.json")
+	writeJSONFile(t, filepath.Join(customUD, "Local State"), map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 7": map[string]any{"name": "P7", "user_name": "reauth.target@gmail.com"},
+			},
+		},
+	})
+	writeJSONFile(t, filepath.Join(customUD, "Profile 7", "Preferences"), map[string]any{})
+
+	// Omit OpenProfileURL so Scanner uses production defaultOpenProfileURL!
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{
+				Name:              "Google Chrome",
+				ExePath:           selfExe,
+				UserDataDir:       customUD,
+				IsDefaultUserData: false,
+			},
+		},
+	})
+
+	verifyURL := "https://accounts.google.com/signin/v2/challenge?hl=vi&probe=" + deElevBrowserProbeSentinel
+	bName, pDir, matched, err := sc.OpenURLForEmail(context.Background(), "reauth.target@gmail.com", verifyURL)
+	if err != nil || !matched || bName != "Google Chrome" || pDir != "Profile 7" {
+		t.Fatalf("OpenURLForEmail failed: matched=%v bName=%q pDir=%q err=%v", matched, bName, pDir, err)
+	}
+
+	var rep struct {
+		RID      uint32   `json:"rid"`
+		Elevated bool     `json:"elevated"`
+		Args     []string `json:"args"`
+	}
+	deadline := time.Now().Add(25 * time.Second)
+	loaded := false
+	for time.Now().Before(deadline) {
+		if raw, rErr := os.ReadFile(reportPath); rErr == nil && len(raw) > 0 {
+			if json.Unmarshal(raw, &rep) == nil {
+				loaded = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !loaded {
+		t.Fatalf("timed out waiting for Medium-IL browser probe report at %s", reportPath)
+	}
+	if rep.RID != switcher.IntegrityRIDMedium {
+		t.Fatalf("CRITICAL: defaultOpenProfileURL spawned browser at RID=0x%X (elevated=%v) from parent RID=0x%X; want Medium IL 0x%X!", rep.RID, rep.Elevated, selfRID, switcher.IntegrityRIDMedium)
+	}
+	if rep.Elevated {
+		t.Fatalf("CRITICAL: defaultOpenProfileURL spawned browser with TokenIsElevated=true!")
+	}
+	wantArgs := strings.Join([]string{"--profile-directory=Profile 7", "--user-data-dir=" + customUD, verifyURL}, "\n")
+	if strings.Join(rep.Args, "\n") != wantArgs {
+		t.Fatalf("unexpected browser args:\ngot:  %v\nwant: %v", rep.Args, strings.Split(wantArgs, "\n"))
 	}
 }

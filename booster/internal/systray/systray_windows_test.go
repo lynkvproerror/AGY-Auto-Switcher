@@ -143,6 +143,9 @@ func TestWin32TrayLifecycle_LeftClickToggle_DoubleClickDebounce_AndRealWindowCon
 	if trayHWND == 0 {
 		t.Fatal("expected non-zero tray HWND")
 	}
+	if !allowTrayUIPIMessages(trayHWND) {
+		t.Fatal("expected ChangeWindowMessageFilterEx(MSGFLT_ALLOW) to succeed on tray HWND for High-IL UIPI Explorer compatibility")
+	}
 
 	// 1. Single left-click while visible -> hides target window to tray!
 	_, _, _ = procSendMessageW.Call(trayHWND, wmTrayCallback, trayIconUID, wmLButtonUp)
@@ -336,6 +339,9 @@ func TestWin32ExternalWMClose_GracefullyQuitsDaemonAndCleansHiddenOrphan(t *test
 	trayHWND := mgr.HWND()
 	if trayHWND == 0 {
 		t.Fatal("expected non-zero tray HWND")
+	}
+	if !allowTrayUIPIMessages(trayHWND) {
+		t.Fatal("expected ChangeWindowMessageFilterEx(MSGFLT_ALLOW) to succeed on tray HWND for High-IL UIPI Explorer compatibility")
 	}
 
 	// Verify WM_QUERYENDSESSION returns TRUE (1) so Windows shutdown is never blocked

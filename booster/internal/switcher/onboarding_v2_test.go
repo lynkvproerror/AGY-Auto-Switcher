@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -375,3 +376,226 @@ func TestReconcilePinnedAccount_SyncsOnboardingStorageAndTriggersUIAAndInitialSe
 		t.Fatalf("expected OnUISync(pinned.target@example.com), got %v", gotSync)
 	}
 }
+
+func TestWin32OnboardingBurstEvent_WakesWarmCSharpWatcherUnder80ms(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only Win32 Named Event -> C# EventWaitHandle test")
+	}
+	testEventName := "Local\\AGY_Onboarding_TestBurst_" + strconv.Itoa(os.Getpid()) + "_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Spawn warm PowerShell + compiled C# process that blocks up to 8s on EventWaitHandle,
+	// signals READY by creating a temp marker file, and measures wakeup latency once Go calls signalNamedEventWin32!
+	readyFile := filepath.Join(t.TempDir(), "ready.txt")
+	ps := uiaSharedFunctions + "\n" +
+		`$null = [AgyWin32Finder]::InvokeOnceDismiss($false)` + "\n" +
+		`$ewh = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, '` + testEventName + `')` + "\n" +
+		`[System.IO.File]::WriteAllText('` + strings.ReplaceAll(readyFile, `'`, `''`) + `', '1')` + "\n" +
+		`$sw = [System.Diagnostics.Stopwatch]::StartNew()` + "\n" +
+		`$woke = $ewh.WaitOne(8000)` + "\n" +
+		`$waitMs = [int]$sw.ElapsedMilliseconds` + "\n" +
+		`$ewh.Dispose()` + "\n" +
+		`$scanSw = [System.Diagnostics.Stopwatch]::StartNew()` + "\n" +
+		`$scanRes = [AgyWin32Finder]::InvokeOnceDismiss($true)` + "\n" +
+		`$fastMs = [int]$scanSw.ElapsedMilliseconds` + "\n" +
+		`$scanSw.Restart()` + "\n" +
+		`$fullRes = [AgyWin32Finder]::InvokeOnceDismiss($false)` + "\n" +
+		`$fullMs = [int]$scanSw.ElapsedMilliseconds` + "\n" +
+		`Write-Output ("WOKE=" + $woke + " MS=" + $waitMs + " FAST_MS=" + $fastMs + " FULL_MS=" + $fullMs + " SCAN=" + ($scanRes + $fullRes))` + "\n"
+
+	type resPair struct {
+		out string
+		err error
+	}
+	doneCh := make(chan resPair, 1)
+	go func() {
+		o, e := runHiddenDesktopPowerShellOutput(ctx, ps)
+		doneCh <- resPair{out: o, err: e}
+	}()
+
+	// Wait for C# load + warm hub cache + ready marker
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		t.Fatalf("timed out waiting for warm C# watcher ready marker: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	sigStart := time.Now()
+	if !signalNamedEventWin32(testEventName) {
+		t.Fatalf("expected signalNamedEventWin32(%q) to succeed", testEventName)
+	}
+
+	res := <-doneCh
+	wokeElapsed := time.Since(sigStart)
+	if res.err != nil {
+		t.Fatalf("warm C# watcher failed: %v (out=%q)", res.err, res.out)
+	}
+	if !strings.Contains(res.out, "WOKE=True") || !strings.Contains(res.out, "SCAN=") || strings.Contains(res.out, "SCAN=\r") || strings.HasSuffix(strings.TrimSpace(res.out), "SCAN=") {
+		t.Fatalf("expected C# EventWaitHandle to wake and compiled InvokeOnceDismiss to return integer count, got %q", res.out)
+	}
+	// Verify post-signal portal-scoped scan + process teardown completes rapidly (no 1.8s #root full-tree stall!)
+	if wokeElapsed > 450*time.Millisecond {
+		t.Fatalf("expected sub-80ms scan + fast pipe teardown after signalNamedEventWin32, took %v (out=%q)", wokeElapsed, res.out)
+	}
+	for _, tok := range strings.Fields(res.out) {
+		if strings.HasPrefix(tok, "FAST_MS=") {
+			ms, convErr := strconv.Atoi(strings.TrimPrefix(tok, "FAST_MS="))
+			if convErr != nil || ms > 80 {
+				t.Fatalf("expected warm C# burst InvokeOnceDismiss($true) scan <= 80ms even with live Antigravity open, got %s (out=%q)", tok, res.out)
+			}
+		}
+		if strings.HasPrefix(tok, "FULL_MS=") {
+			ms, convErr := strconv.Atoi(strings.TrimPrefix(tok, "FULL_MS="))
+			if convErr != nil || ms > 250 {
+				t.Fatalf("expected warm C# InvokeOnceDismiss($false) scan <= 250ms (no 1.8s #root walk), got %s (out=%q)", tok, res.out)
+			}
+		}
+	}
+}
+
+func TestCompiledCSharpUIA_DismissesRealChromiumOnboardingModalAndSkipsDecoyButton(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only real Chromium UIA dismissal test")
+	}
+	var edgeExe string
+	for _, envName := range []string{"ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"} {
+		if base := strings.TrimSpace(os.Getenv(envName)); base != "" {
+			cand := filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				edgeExe = cand
+				break
+			}
+		}
+	}
+	if edgeExe == "" {
+		t.Skip("msedge.exe not installed on host; skipping live Chromium UIA modal test")
+	}
+
+	localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if localApp == "" {
+		localApp = t.TempDir()
+	}
+	testDir := filepath.Join(localApp, "AGY-OAuth-Booster", "uia-test-"+strconv.FormatInt(time.Now().UnixNano(), 10))
+	profDir := filepath.Join(testDir, "prof")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	defer func() {
+		baseTag := filepath.Base(testDir)
+		killPS := `Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -like '*` + baseTag + `*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+		_ = exec.Command("powershell.exe", "-NoProfile", "-Command", killPS).Run()
+		for i := 0; i < 10; i++ {
+			if os.RemoveAll(testDir) == nil {
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}()
+
+	htmlPath := filepath.Join(testDir, "hub.html")
+	htmlContent := `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>AGY Auto Switcher - AgyUiaVerify - Antigravity</title></head>
+<body class="theme-standalone dark dark-theme theme-dark" style="min-height:100vh">
+  <div id="root">
+    <div class="chat-turn">
+      <h2>One last thing before getting started…</h2>
+      <p>A few things to know, and a couple settings to review.</p>
+      <span>Optimized for you</span>
+      <button id="decoy-btn" onclick="document.title='DECOY_CLICKED_BUG'">Continue</button>
+    </div>
+  </div>
+  <script>
+    setTimeout(function() {
+      if (document.title.indexOf('DECOY') !== -1) return;
+      var p = document.createElement('div');
+      p.id = ':r_terms:';
+      p.setAttribute('data-base-ui-portal', '');
+      p.innerHTML = '<div role="dialog" tabindex="-1" class="agy-dialog">' +
+        '<div tabindex="-1">' +
+          '<div data-testid="post-onboarding-terms-body">' +
+            '<h2>One last thing before getting started\u2026</h2>' +
+            '<p>A few things to know, and a couple settings to review.</p>' +
+            '<ul><li><span>Optimized for you</span><span>Customize your experience.</span></li></ul>' +
+          '</div>' +
+          '<div><button id="modal-cont" onclick="document.title=\'MODAL_DISMISSED_OK\'; p.remove();">Continue</button></div>' +
+        '</div>' +
+      '</div>';
+      document.body.appendChild(p);
+      document.title = 'AgyUiaModalReady - Antigravity';
+    }, 2200);
+  </script>
+</body>
+</html>`
+	if err := os.WriteFile(htmlPath, []byte(htmlContent), 0o644); err != nil {
+		t.Fatalf("WriteFile html: %v", err)
+	}
+	fileURI := "file:///" + strings.ReplaceAll(htmlPath, `\`, `/`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	edgeCmd := exec.CommandContext(ctx, edgeExe,
+		"--inprivate",
+		"--app="+fileURI,
+		"--user-data-dir="+profDir,
+		"--force-renderer-accessibility",
+		"--disable-backgrounding-occluded-windows",
+		"--window-position=-32000,-32000",
+		"--window-size=900,700",
+		"--no-first-run",
+		"--no-default-browser-check",
+	)
+	if err := edgeCmd.Start(); err != nil {
+		t.Fatalf("start isolated msedge: %v", err)
+	}
+
+	psVerify := uiaSharedFunctions + `
+$decoySafe = $false
+$modalDismissed = $false
+for ($step = 1; $step -le 35; $step++) {
+    $p = Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*AgyUia*' -or $_.MainWindowTitle -like '*MODAL_DISMISSED_OK*' -or $_.MainWindowTitle -like '*DECOY_CLICKED_BUG*' } | Select-Object -First 1
+    if ($null -ne $p -and $p.MainWindowHandle -ne 0) {
+        $title = $p.MainWindowTitle
+        if ($title -like '*DECOY_CLICKED_BUG*') {
+            Write-Output 'RESULT=DECOY_CLICKED_BUG'
+            exit 0
+        }
+        if ($title -like '*MODAL_DISMISSED_OK*') {
+            $modalDismissed = $true
+            break
+        }
+        if ($title -like '*AgyUiaVerify*') {
+            $hitDecoy = [AgyWin32Finder]::InvokeOnceDismissOnWindow($p.MainWindowHandle, $false)
+            if ($hitDecoy -eq 0) { $decoySafe = $true }
+        }
+        if ($title -like '*AgyUiaModalReady*') {
+            $hitModal = [AgyWin32Finder]::InvokeOnceDismissOnWindow($p.MainWindowHandle, $true)
+            if ($hitModal -eq 0) {
+                $hitModal = [AgyWin32Finder]::InvokeOnceDismissOnWindow($p.MainWindowHandle, $false)
+            }
+        }
+    }
+    Start-Sleep -Milliseconds 250
+}
+Write-Output ("RESULT=OK DECOY_SAFE=" + $decoySafe + " DISMISSED=" + $modalDismissed)
+`
+	out, err := runHiddenDesktopPowerShellOutput(ctx, psVerify)
+	if err != nil {
+		t.Fatalf("UIA Chromium verification script failed: %v (out=%q)", err, out)
+	}
+	if strings.Contains(out, "DECOY_CLICKED_BUG") {
+		t.Fatalf("compiled C# UIA falsely clicked non-modal decoy Continue button! out=%q", out)
+	}
+	if !strings.Contains(out, "DISMISSED=True") {
+		t.Fatalf("expected compiled C# UIA to dismiss real Chromium onboarding modal, got %q", out)
+	}
+}
+
+

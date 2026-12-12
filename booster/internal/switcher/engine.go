@@ -2426,6 +2426,9 @@ func (e *Engine) syncOnboardingState(email string, triggerUIA bool) {
 	e.lastOnboardingEmail = em
 	e.stateMu.Unlock()
 
+	if triggerUIA {
+		SignalOnboardingBurst()
+	}
 	if triggerUIA && e.deps.DismissOnboarding != nil {
 		dismissFn := e.deps.DismissOnboarding
 		go func() {

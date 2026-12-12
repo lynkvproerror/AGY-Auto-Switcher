@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -131,13 +130,19 @@ func defaultOpenProfileURL(spec BrowserSpec, profileDir string, targetURL string
 	if strings.TrimSpace(spec.ExePath) == "" {
 		return errors.New("không tìm thấy tệp thực thi của trình duyệt " + spec.Name)
 	}
-	args := []string{fmt.Sprintf("--profile-directory=%s", profileDir)}
+	cleanURL, err := switcher.ValidateMediumIntegrityURL(targetURL)
+	if err != nil {
+		return err
+	}
+	var args []string
+	if pd := strings.TrimSpace(profileDir); pd != "" {
+		args = append(args, fmt.Sprintf("--profile-directory=%s", pd))
+	}
 	if !spec.IsDefaultUserData && strings.TrimSpace(spec.UserDataDir) != "" {
 		args = append(args, fmt.Sprintf("--user-data-dir=%s", spec.UserDataDir))
 	}
-	args = append(args, targetURL)
-	cmd := exec.Command(spec.ExePath, args...)
-	return cmd.Start()
+	args = append(args, cleanURL)
+	return switcher.StartMediumIntegrityProcess(spec.ExePath, args, "")
 }
 
 func (sc *Scanner) loadVerdicts() {

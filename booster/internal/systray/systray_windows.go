@@ -71,6 +71,7 @@ var (
 	procGetWindowTextW             = user32.NewProc("GetWindowTextW")
 	procGetWindowTextLengthW       = user32.NewProc("GetWindowTextLengthW")
 	procGetClassNameW              = user32.NewProc("GetClassNameW")
+	procChangeWindowMessageFilterEx = user32.NewProc("ChangeWindowMessageFilterEx")
 
 	shell32              = system32DLL("shell32.dll")
 	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
@@ -781,6 +782,7 @@ func (m *Manager) Start(ctx context.Context) error {
 			errCh <- fmt.Errorf("CreateWindowExW: %w", createErr)
 			return
 		}
+		allowTrayUIPIMessages(hwnd)
 
 		hIcon, ownsIcon := createTrayHIcon(m.cfg.IconICO)
 
@@ -886,6 +888,19 @@ func (m *Manager) Start(ctx context.Context) error {
 		}()
 	}
 	return nil
+}
+
+func allowTrayUIPIMessages(hwnd uintptr) bool {
+	if hwnd == 0 || procChangeWindowMessageFilterEx.Find() != nil {
+		return false
+	}
+	const msgfltAllow = 1
+	okCb, _, _ := procChangeWindowMessageFilterEx.Call(hwnd, wmTrayCallback, msgfltAllow, 0)
+	okTb := uintptr(1)
+	if taskbarCreatedMsgID != 0 {
+		okTb, _, _ = procChangeWindowMessageFilterEx.Call(hwnd, uintptr(taskbarCreatedMsgID), msgfltAllow, 0)
+	}
+	return okCb != 0 && okTb != 0
 }
 
 func (m *Manager) buildNotifyIconData(hwnd, hIcon uintptr, tip string) notifyIconDataW {

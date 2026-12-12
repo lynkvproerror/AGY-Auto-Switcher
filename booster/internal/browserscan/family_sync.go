@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -14,6 +13,7 @@ import (
 	"time"
 	"unicode"
 
+	"as-oauth-booster/internal/switcher"
 	"as-oauth-booster/internal/vault"
 )
 
@@ -552,6 +552,10 @@ func launchOffscreenFamilyWindow(spec BrowserSpec, profileDir string, targetURL 
 	if strings.TrimSpace(spec.ExePath) == "" {
 		return fmt.Errorf("không tìm thấy thực thi trình duyệt %s", spec.Name)
 	}
+	cleanURL, err := switcher.ValidateMediumIntegrityURL(targetURL)
+	if err != nil {
+		return err
+	}
 	args := []string{
 		fmt.Sprintf("--profile-directory=%s", profileDir),
 		"--no-session-restore",
@@ -561,8 +565,8 @@ func launchOffscreenFamilyWindow(spec BrowserSpec, profileDir string, targetURL 
 	if !spec.IsDefaultUserData && strings.TrimSpace(spec.UserDataDir) != "" {
 		args = append(args, fmt.Sprintf("--user-data-dir=%s", spec.UserDataDir))
 	}
-	args = append(args, "--app="+targetURL)
-	return exec.Command(spec.ExePath, args...).Start()
+	args = append(args, "--app="+cleanURL)
+	return switcher.StartMediumIntegrityProcess(spec.ExePath, args, "")
 }
 
 // FamilySyncStatus returns the latest live Family synchronization telemetry.

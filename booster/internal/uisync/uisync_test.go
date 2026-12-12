@@ -661,3 +661,513 @@ const ctx = vm.createContext(sandbox);
 		t.Fatalf("Node V2 preload causal order verification failed: %v\nOutput:\n%s", runErr, string(out))
 	}
 }
+
+func TestPreloadObserver_WebSocketTermsDomCloakAndAutoAcceptWithoutTouchingOtherDialogs(t *testing.T) {
+	tmp := t.TempDir()
+	asarPath := filepath.Join(tmp, "app.asar")
+	orig := buildMockAsar(t, map[string]string{
+		"dist/preload.js": "// base preload\n",
+	})
+	if err := os.WriteFile(asarPath, orig, 0o644); err != nil {
+		t.Fatalf("write asar: %v", err)
+	}
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:     asarPath,
+		BoosterURL:   "http://127.0.0.1:18990",
+		IsAppRunning: func() bool { return false },
+	})
+	if _, err := mgr.EnsureBridge(); err != nil {
+		t.Fatalf("EnsureBridge: %v", err)
+	}
+	preloadBytes, err := uisync.ReadAsarFile(asarPath, "dist/preload.js")
+	if err != nil {
+		t.Fatalf("ReadAsarFile: %v", err)
+	}
+	snippet := string(preloadBytes)
+	for _, must := range []string{
+		"__agy_terms_cloak",
+		`post-onboarding-terms-body`,
+		"MutationObserver",
+		"opacity:0!important",
+		"/connect-websocket",
+	} {
+		if !strings.Contains(snippet, must) {
+			t.Fatalf("expected WebSocket-proof DOM cloak snippet to contain %q", must)
+		}
+	}
+	if strings.Contains(snippet, "visibility:hidden") {
+		t.Fatal("cloak CSS must NOT use visibility:hidden, which blinds Chromium's UIA accessibility backstop")
+	}
+
+	nodePath, lookErr := exec.LookPath("node")
+	if lookErr != nil {
+		return
+	}
+	harnessPath := filepath.Join(tmp, "verify_ws_dom_cloak.js")
+	snippetJSON, _ := json.Marshal(snippet)
+	harnessJS := `
+const vm = require('vm');
+const assert = require('assert');
+const snippet = ` + string(snippetJSON) + `;
+
+const appendedStyles = [];
+const mutationObservers = [];
+let activeTermsBody = null;
+
+class FakeMutationObserver {
+  constructor(cb) {
+    this.cb = cb;
+    this.observing = false;
+    mutationObservers.push(this);
+  }
+  observe(target, opts) {
+    this.target = target;
+    this.opts = opts;
+    this.observing = true;
+  }
+  disconnect() {
+    this.observing = false;
+  }
+}
+
+const docHead = {
+  appendChild(el) {
+    appendedStyles.push(el);
+    return el;
+  },
+};
+const docElem = {};
+const fakeDocument = {
+  head: docHead,
+  documentElement: docElem,
+  getElementById(id) {
+    return appendedStyles.find((s) => s.id === id) || null;
+  },
+  createElement(tag) {
+    return { tagName: String(tag).toUpperCase(), id: '', textContent: '' };
+  },
+  querySelector(sel) {
+    if (sel === '[data-testid="post-onboarding-terms-body"]') {
+      return activeTermsBody;
+    }
+    return null;
+  },
+};
+
+const wsOrder = [];
+const pendingTimers = [];
+
+class FakeEventTarget {
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    if (!this.listeners[ev].includes(fn)) {
+      this.listeners[ev].push(fn);
+    }
+  }
+  removeEventListener(ev, fn) {
+    if (!this.listeners[ev]) return;
+    this.listeners[ev] = this.listeners[ev].filter((x) => x !== fn);
+  }
+}
+
+class FakeWebSocket extends FakeEventTarget {
+  constructor(url, protocols) {
+    super();
+    this.url = url;
+    this.protocols = protocols;
+    this.readyState = 1;
+    this.sent = [];
+    this.listeners = {};
+    this._nativeOnMessage = null;
+  }
+  get onmessage() {
+    return this._nativeOnMessage;
+  }
+  set onmessage(fn) {
+    this._nativeOnMessage = typeof fn === 'function' ? fn : null;
+  }
+  send(data) {
+    this.sent.push(data);
+  }
+  emitEvent(type, evObj) {
+    const list = (this.listeners[type] || []).slice();
+    for (const fn of list) {
+      if (typeof fn === 'function') fn.call(this, evObj);
+      else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(evObj);
+    }
+  }
+  emitRawData(rawData) {
+    let stopped = false;
+    const ev = {
+      type: 'message',
+      data: rawData,
+      target: this,
+      stopImmediatePropagation() { stopped = true; },
+    };
+    const list = (this.listeners['message'] || []).slice();
+    for (const fn of list) {
+      if (stopped) break;
+      if (typeof fn === 'function') fn.call(this, ev);
+      else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(ev);
+    }
+    if (!stopped && typeof this._nativeOnMessage === 'function') {
+      this._nativeOnMessage.call(this, ev);
+    }
+  }
+  emitMessage(dataObj) {
+    this.emitRawData(JSON.stringify(dataObj));
+  }
+}
+FakeWebSocket.CONNECTING = 0;
+FakeWebSocket.OPEN = 1;
+FakeWebSocket.CLOSING = 2;
+FakeWebSocket.CLOSED = 3;
+
+const sandbox = {
+  console,
+  Promise,
+  Map,
+  Number,
+  Date,
+  ArrayBuffer,
+  Uint8Array,
+  TextEncoder,
+  TextDecoder,
+  Blob,
+  WeakMap,
+  AbortController,
+  EventTarget: FakeEventTarget,
+  MutationObserver: FakeMutationObserver,
+  WebSocket: FakeWebSocket,
+  document: fakeDocument,
+  isRemoteWindow: false,
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  setTimeout: (fn, ms) => {
+    if (ms === 90) {
+      pendingTimers.push(fn);
+      return pendingTimers.length;
+    }
+    if (ms >= 300) {
+      return setTimeout(fn, 120);
+    }
+    return setTimeout(fn, Math.min(ms, 35));
+  },
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  addEventListener: () => {},
+  fetch: async () => new Promise(() => {}),
+  electron_1: {
+    ipcRenderer: {
+      invoke: async (ch, payload) => {
+        if (ch === 'storage:update-items') {
+          await new Promise((r) => setTimeout(r, 20));
+          wsOrder.push('ipc:' + payload['agy.onboarding.lastLoginUsername']);
+        }
+        return {};
+      },
+      on: () => {},
+    },
+    contextBridge: {
+      exposeInMainWorld: (k, v) => { sandbox[k] = v; },
+    },
+    webFrame: {
+      executeJavaScript: async (code) => vm.runInContext(code, ctx),
+    },
+  },
+};
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox;
+sandbox.top = sandbox;
+const ctx = vm.createContext(sandbox);
+
+(async () => {
+  vm.runInContext(snippet, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1. Verify zero-paint CSS cloak injected idempotently without UIA-blinding visibility:hidden
+  assert.strictEqual(appendedStyles.length, 1, 'Expected exactly 1 cloak <style>');
+  assert.strictEqual(appendedStyles[0].id, '__agy_terms_cloak');
+  assert.ok(appendedStyles[0].textContent.includes('[data-testid="post-onboarding-terms-body"]'));
+  assert.ok(appendedStyles[0].textContent.includes('opacity:0!important'));
+  assert.ok(!appendedStyles[0].textContent.includes('visibility:hidden'));
+  assert.ok(mutationObservers.length >= 1 && mutationObservers[0].observing, 'Expected active MutationObserver');
+
+  // 2. Verify /connect-websocket GetUserStatus causal barrier holds BOTH 'data' AND 'end' frames across
+  // BOTH ws.onmessage AND ws.addEventListener('message', ...) / removeEventListener('message', ...) until storage:update-items finishes!
+  assert.strictEqual(sandbox.WebSocket.OPEN, 1, 'Expected WebSocket.OPEN static constant preserved');
+  const ws = new sandbox.WebSocket('ws://127.0.0.1:56262/connect-websocket');
+  assert.ok(ws instanceof sandbox.WebSocket, 'Expected wrapped socket to remain instanceof WebSocket');
+
+  // Verify non-message events (open/error) delegate to native addEventListener/removeEventListener untouched
+  let openCount = 0;
+  const onOpen = () => { openCount++; };
+  ws.addEventListener('open', onOpen);
+  ws.emitEvent('open', { type: 'open' });
+  assert.strictEqual(openCount, 1, 'Expected non-message open listener to fire');
+  ws.removeEventListener('open', onOpen);
+  ws.emitEvent('open', { type: 'open' });
+  assert.strictEqual(openCount, 1, 'Expected removed open listener not to fire');
+
+  ws.onmessage = (ev) => {
+    const f = JSON.parse(ev.data);
+    wsOrder.push('onmsg:' + f.streamId + ':' + f.type);
+  };
+  const addedFn = function(ev) {
+    assert.strictEqual(this, ws, 'Expected WebSocket bound as this in addEventListener callback');
+    const f = JSON.parse(ev.data);
+    wsOrder.push('add:' + f.streamId + ':' + f.type);
+  };
+  const removedFn = (ev) => {
+    const f = JSON.parse(ev.data);
+    wsOrder.push('removed:' + f.streamId + ':' + f.type);
+  };
+  const objListener = {
+    handleEvent(ev) {
+      const f = JSON.parse(ev.data);
+      wsOrder.push('obj:' + f.streamId + ':' + f.type);
+    },
+  };
+  const onceFn = (ev) => {
+    const f = JSON.parse(ev.data);
+    wsOrder.push('once:' + f.streamId + ':' + f.type);
+  };
+  const abortCtl = new AbortController();
+  const abortedFn = (ev) => {
+    const f = JSON.parse(ev.data);
+    wsOrder.push('aborted:' + f.streamId + ':' + f.type);
+  };
+
+  ws.addEventListener('message', addedFn);
+  ws.addEventListener('message', addedFn); // duplicate registration must be ignored per DOM spec
+  ws.addEventListener('message', removedFn);
+  ws.removeEventListener('message', removedFn);
+  ws.addEventListener('message', objListener);
+  ws.addEventListener('message', onceFn, { once: true });
+  ws.addEventListener('message', abortedFn, { signal: abortCtl.signal });
+  abortCtl.abort();
+
+  // Unrelated streaming RPC frame must pass through synchronously with 0 IPC calls
+  ws.emitMessage({ streamId: 'cascade-1', type: 'data', payload: { text: 'hello' } });
+  assert.deepStrictEqual(wsOrder, [
+    'onmsg:cascade-1:data',
+    'add:cascade-1:data',
+    'obj:cascade-1:data',
+    'once:cascade-1:data',
+  ]);
+  wsOrder.length = 0;
+
+  // Re-register a once listener specifically for GetUserStatus to prove once works on buffered async frames too
+  ws.addEventListener('message', onceFn, { once: true });
+
+  // Cancelled GetUserStatus stream must drop any queued frames and never deliver stale events
+  ws.send(JSON.stringify({
+    streamId: 'status-cancelled',
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+    stream: false,
+  }));
+  ws.emitMessage({
+    streamId: 'status-cancelled',
+    type: 'data',
+    payload: { userStatus: { email: 'Cancelled.User@Corp.IO' } },
+  });
+  ws.send(JSON.stringify({
+    streamId: 'status-cancelled',
+    type: 'cancel',
+  }));
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepStrictEqual(wsOrder, ['ipc:Cancelled.User@Corp.IO'], 'Cancelled stream must not deliver buffered frames: ' + JSON.stringify(wsOrder));
+  wsOrder.length = 0;
+
+  // Now simulate JXb GetUserStatus unary RPC over /connect-websocket:
+  // NEITHER 'data' NOR 'end' may reach onmessage OR addEventListener BEFORE storage:update-items completes!
+  ws.send(JSON.stringify({
+    streamId: 'status-99',
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+    stream: false,
+  }));
+  ws.emitMessage({
+    streamId: 'status-99',
+    type: 'data',
+    payload: { userStatus: { email: 'WS.MixedCase@Corp.IO' } },
+  });
+  assert.deepStrictEqual(wsOrder, [], 'GetUserStatus data frame MUST NOT leak synchronously before storage:update-items: ' + JSON.stringify(wsOrder));
+  ws.emitMessage({
+    streamId: 'status-99',
+    type: 'end',
+    statusCode: 200,
+  });
+  assert.deepStrictEqual(wsOrder, [], 'GetUserStatus end frame MUST NOT leak synchronously before storage:update-items: ' + JSON.stringify(wsOrder));
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepStrictEqual(wsOrder, [
+    'ipc:WS.MixedCase@Corp.IO',
+    'onmsg:status-99:data',
+    'add:status-99:data',
+    'obj:status-99:data',
+    'once:status-99:data',
+    'onmsg:status-99:end',
+    'add:status-99:end',
+    'obj:status-99:end',
+  ], 'WebSocket GetUserStatus frames delivered out of causal order or leaked to removed/duplicate listeners: ' + JSON.stringify(wsOrder));
+  wsOrder.length = 0;
+
+  // Clearing ws.onmessage = null then re-assigning moves onmessage after existing addEventListener entries per HTML spec,
+  // and preceding 'headers' frame + 'data' (snake_case user_status) + 'end' all stay buffered behind storage:update-items in FIFO order!
+  ws.onmessage = null;
+  assert.strictEqual(ws.onmessage, null, 'Expected ws.onmessage getter to return null after reset');
+  ws.onmessage = (ev) => {
+    const f = JSON.parse(ev.data);
+    wsOrder.push('onmsg2:' + f.streamId + ':' + f.type);
+  };
+  ws.removeEventListener('message', objListener);
+  ws.send(JSON.stringify({
+    streamId: 'status-100',
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+    stream: false,
+  }));
+  ws.emitMessage({ streamId: 'status-100', type: 'headers', metadata: {} });
+  ws.emitMessage({ streamId: 'status-100', type: 'data', payload: JSON.stringify({ user_status: { email: 'Second.Snake@Corp.IO' } }) });
+  ws.emitMessage({ streamId: 'status-100', type: 'end', statusCode: 200 });
+  assert.deepStrictEqual(wsOrder, [], 'No frame (headers/data/end) may leak before storage:update-items finishes');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepStrictEqual(wsOrder, [
+    'ipc:Second.Snake@Corp.IO',
+    'add:status-100:headers',
+    'onmsg2:status-100:headers',
+    'add:status-100:data',
+    'onmsg2:status-100:data',
+    'add:status-100:end',
+    'onmsg2:status-100:end',
+  ], 'FIFO headers->data->end or HTML onmessage re-order mismatch: ' + JSON.stringify(wsOrder));
+  wsOrder.length = 0;
+
+  // 2b. Attack EventTarget.prototype.addEventListener.call(ws, 'message', ...) + binary ArrayBuffer/Uint8Array/Blob frames + stalled headers!
+  assert.ok(appendedStyles[0].textContent.includes('animate-modalFadeIn:has([data-testid="post-onboarding-terms-body"])'), 'Expected cloak CSS to cover animate-modalFadeIn wrapper');
+  assert.ok(appendedStyles[0].textContent.includes('[data-testid="modal-backdrop"]:has(~ * [data-testid="post-onboarding-terms-body"])'), 'Expected cloak CSS to cover sibling modal-backdrop');
+
+  const decodeAny = async (d) => {
+    if (typeof d === 'string') return d;
+    if (d instanceof ArrayBuffer) return new TextDecoder('utf-8').decode(new Uint8Array(d));
+    if (ArrayBuffer.isView(d)) return new TextDecoder('utf-8').decode(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+    if (d && typeof d.text === 'function') return await d.text();
+    return '';
+  };
+  ws.removeEventListener('message', addedFn);
+  ws.onmessage = null;
+  const protoFn = async (ev) => {
+    const txt = await decodeAny(ev.data);
+    const f = JSON.parse(txt);
+    wsOrder.push('proto:' + f.streamId + ':' + f.type);
+  };
+  FakeEventTarget.prototype.addEventListener.call(ws, 'message', protoFn);
+
+  // Send binary Uint8Array start + binary ArrayBuffer data + Blob end!
+  const enc = new TextEncoder();
+  ws.send(enc.encode(JSON.stringify({
+    streamId: 'status-bin-101',
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+    stream: false,
+  })));
+  ws.emitRawData(enc.encode(JSON.stringify({
+    streamId: 'status-bin-101',
+    type: 'data',
+    payload: { userStatus: { email: 'Binary.AB@Corp.IO' } },
+  })).buffer);
+  ws.emitRawData(new Blob([JSON.stringify({
+    streamId: 'status-bin-101',
+    type: 'end',
+    statusCode: 200,
+  })]));
+  assert.deepStrictEqual(wsOrder, [], 'Binary/Blob GetUserStatus frames MUST NOT leak before storage:update-items: ' + JSON.stringify(wsOrder));
+  await new Promise((r) => setTimeout(r, 70));
+  assert.deepStrictEqual(wsOrder, [
+    'ipc:Binary.AB@Corp.IO',
+    'proto:status-bin-101:data',
+    'proto:status-bin-101:end',
+  ], 'EventTarget.prototype.addEventListener or binary/Blob GetUserStatus causal order failed: ' + JSON.stringify(wsOrder));
+  wsOrder.length = 0;
+
+  // Stalled headers-only GetUserStatus stream must auto-sync and flush instead of stalling forever in st.q!
+  ws.send(JSON.stringify({
+    streamId: 'status-stalled-hdr',
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+    stream: false,
+  }));
+  ws.emitMessage({ streamId: 'status-stalled-hdr', type: 'headers', metadata: {} });
+  assert.deepStrictEqual(wsOrder, [], 'Stalled headers frame must not leak synchronously at 0ms');
+  await new Promise((r) => setTimeout(r, 140));
+  assert.deepStrictEqual(wsOrder, [
+    'ipc:Binary.AB@Corp.IO',
+    'proto:status-stalled-hdr:headers',
+  ], 'Stalled headers-only stream failed to flush after fallback sync: ' + JSON.stringify(wsOrder));
+  FakeEventTarget.prototype.removeEventListener.call(ws, 'message', protoFn);
+  wsOrder.length = 0;
+
+  // 3. Simulate unrelated confirmation dialog with a "Continue" button -> MUST NEVER click!
+  let unrelatedClicks = 0;
+  activeTermsBody = null;
+  for (const mo of mutationObservers) {
+    mo.cb([{ addedNodes: [{ nodeType: 1, buttons: [{ textContent: 'Continue', click: () => { unrelatedClicks++; } }] }] }]);
+  }
+  assert.strictEqual(unrelatedClicks, 0, 'Must never click Continue on unrelated dialogs');
+
+  // 4. Simulate Antigravity v2.39.0 mounting post-onboarding-terms-body -> MUST auto-accept in microtask, and retry after 90ms if still mounted!
+  let cancelClicks = 0;
+  let termsContinueClicks = 0;
+  const continueBtn = {
+    disabled: false,
+    textContent: ' Continue ',
+    click() { termsContinueClicks++; },
+  };
+  const modalShell = {
+    querySelectorAll(sel) {
+      if (sel === 'button') {
+        return [
+          { disabled: false, textContent: 'Back', click() { cancelClicks++; } },
+          continueBtn,
+        ];
+      }
+      return [];
+    },
+  };
+  activeTermsBody = {
+    parentElement: modalShell,
+    closest() { return modalShell; },
+  };
+
+  for (const mo of mutationObservers) {
+    mo.cb([{ addedNodes: [{ nodeType: 1 }] }]);
+    // Second mutation tick before React finishes unmounting must NOT double-click the same button instance!
+    mo.cb([{ addedNodes: [{ nodeType: 1 }] }]);
+  }
+  assert.strictEqual(cancelClicks, 0, 'Must never click non-Continue buttons');
+  assert.strictEqual(termsContinueClicks, 1, 'Expected Continue clicked once in microtask, got ' + termsContinueClicks);
+
+  // If modal is STILL mounted at 90ms retry (e.g. first click raced React hydration), timer retries cleanly!
+  assert.ok(pendingTimers.length >= 1, 'Expected 90ms retry timer scheduled');
+  pendingTimers.shift()();
+  assert.strictEqual(termsContinueClicks, 2, 'Expected 90ms retry to re-click Continue when modal remained mounted');
+  activeTermsBody = null;
+  if (pendingTimers.length > 0) pendingTimers.shift()();
+  assert.strictEqual(termsContinueClicks, 2, 'Expected 90ms retry to do nothing once modal unmounted');
+  process.exit(0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	if err := os.WriteFile(harnessPath, []byte(harnessJS), 0o644); err != nil {
+		t.Fatalf("write harness: %v", err)
+	}
+	out, runErr := exec.Command(nodePath, harnessPath).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("Node WebSocket DOM cloak verification failed: %v\nOutput:\n%s", runErr, string(out))
+	}
+}
+

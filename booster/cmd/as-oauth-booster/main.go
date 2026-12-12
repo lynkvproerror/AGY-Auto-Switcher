@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,8 +34,12 @@ import (
 const boosterVersion = "2.0.0-purego"
 
 func openBrowserURL(targetURL string) error {
+	cleanURL, err := switcher.ValidateMediumIntegrityURL(targetURL)
+	if err != nil {
+		return err
+	}
 	if runtime.GOOS == "windows" {
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+		return switcher.OpenMediumIntegrityURL(cleanURL)
 	}
 	return nil
 }
@@ -94,14 +99,27 @@ func resolveDesktopAppWindowCommand(
 // openDesktopAppWindow opens targetURL in a frameless Edge/Chrome --app window on Windows, falling back to default browser.
 // Prefers Microsoft Edge across all install locations and isolates both Edge and Chrome inside dedicated app profile
 // directories so it never touches the user's live default browser User Data.
-func openDesktopAppWindow(targetURL string) error {
-	if runtime.GOOS == "windows" {
-		if exePath, args, profileDir, ok := resolveDesktopAppWindowCommand(targetURL, os.Getenv, os.Stat, os.TempDir()); ok {
+func openDesktopAppWindowLauncher(
+	targetURL string,
+	resolveFn func(cleanURL string) (exePath string, args []string, profileDir string, ok bool),
+) error {
+	cleanURL, err := switcher.ValidateMediumIntegrityURL(targetURL)
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" && resolveFn != nil {
+		if exePath, args, profileDir, ok := resolveFn(cleanURL); ok {
 			_ = os.MkdirAll(profileDir, 0o755)
-			return exec.Command(exePath, args...).Start()
+			return switcher.StartMediumIntegrityProcess(exePath, args, "")
 		}
 	}
-	return openBrowserURL(targetURL)
+	return openBrowserURL(cleanURL)
+}
+
+func openDesktopAppWindow(targetURL string) error {
+	return openDesktopAppWindowLauncher(targetURL, func(cleanURL string) (string, []string, string, bool) {
+		return resolveDesktopAppWindowCommand(cleanURL, os.Getenv, os.Stat, os.TempDir())
+	})
 }
 
 func requestExistingDaemonShowWindow(uiURL string) bool {
@@ -131,19 +149,24 @@ func resolveDefaultRepoRoot() string {
 	return cwd
 }
 
+func shouldDaemonCheckUIPI(port int, importFile string, shortLivedCLI bool) bool {
+	return port != 0 && strings.TrimSpace(importFile) == "" && !shortLivedCLI
+}
+
 func main() {
 	var (
-		showVersion   = flag.Bool("version", false, "In phiên bản AGY Auto Switcher Pure-Go")
-		repoRoot      = flag.String("repo", resolveDefaultRepoRoot(), "Thư mục gốc AGY-Auto-Switcher")
-		port          = flag.Int("port", 18990, "Cổng Control Center cục bộ (127.0.0.1)")
-		noBrowser     = flag.Bool("no-browser", false, "Chạy nền không mở cửa sổ Control Center khi khởi động")
-		noTray        = flag.Bool("no-tray", false, "Tắt biểu tượng khay hệ thống Windows (Taskbar System Tray)")
-		appWindow     = flag.Bool("app-window", true, "Mở cửa sổ Desktop gọn (--app) thay vì tab trình duyệt")
-		preparePro    = flag.Bool("prepare-pro", false, "Cờ tương thích cũ (đồng bộ kho rồi thoát — không cần binary patch)")
-		production    = flag.Bool("production", false, "Chế độ chạy thật 100% (chỉ dùng kho thật, bỏ qua sandbox_runtime)")
+		showVersion      = flag.Bool("version", false, "In phiên bản AGY Auto Switcher Pure-Go")
+		repoRoot         = flag.String("repo", resolveDefaultRepoRoot(), "Thư mục gốc AGY-Auto-Switcher")
+		port             = flag.Int("port", 18990, "Cổng Control Center cục bộ (127.0.0.1)")
+		noBrowser        = flag.Bool("no-browser", false, "Chạy nền không mở cửa sổ Control Center khi khởi động")
+		noTray           = flag.Bool("no-tray", false, "Tắt biểu tượng khay hệ thống Windows (Taskbar System Tray)")
+		appWindow        = flag.Bool("app-window", true, "Mở cửa sổ Desktop gọn (--app) thay vì tab trình duyệt")
+		preparePro       = flag.Bool("prepare-pro", false, "Cờ tương thích cũ (đồng bộ kho rồi thoát — không cần binary patch)")
+		production       = flag.Bool("production", false, "Chế độ chạy thật 100% (chỉ dùng kho thật, bỏ qua sandbox_runtime)")
 		cleanupDrafts    = flag.Bool("cleanup-drafts", false, "Dọn ngay toàn bộ thẻ nháp [Cần OAuth] rồi thoát")
 		enableAutostart  = flag.Bool("enable-autostart", false, "Đăng ký tự khởi động ngầm cùng Windows rồi thoát")
 		disableAutostart = flag.Bool("disable-autostart", false, "Gỡ bỏ tự khởi động cùng Windows rồi thoát")
+		elevatedRelaunch = flag.Bool("elevated-relaunch", false, "Cờ nội bộ đánh dấu tiến trình đã tự nâng quyền UIPI")
 		importFile       = flag.String("import-file", "", "Đường dẫn tệp chứa refresh_token / JSON cần nạp hàng loạt")
 		proxyURL         = flag.String("proxy", "", "Proxy HTTP/HTTPS tùy chọn (VD: http://127.0.0.1:7890)")
 	)
@@ -203,8 +226,34 @@ func main() {
 		return
 	}
 
+	shortLivedCLI := *showVersion || *enableAutostart || *disableAutostart || *preparePro || *cleanupDrafts
+	selfRID := switcher.CurrentProcessIntegrityRID()
+
+	var singletonLock *idlegate.SingletonLock
+	var singletonMu sync.Mutex
+	releaseSingleton := func() {
+		singletonMu.Lock()
+		defer singletonMu.Unlock()
+		if singletonLock != nil {
+			_ = singletonLock.Close()
+			singletonLock = nil
+		}
+	}
+
 	if *importFile == "" && *port != 0 {
-		singletonLock, alreadyRunning, lockErr := idlegate.AcquireSingletonMutex(idlegate.DefaultBoosterSingletonMutexName())
+		maxTries := 1
+		if *elevatedRelaunch {
+			maxTries = 30
+		}
+		var alreadyRunning bool
+		var lockErr error
+		for attempt := 0; attempt < maxTries; attempt++ {
+			singletonLock, alreadyRunning, lockErr = idlegate.AcquireSingletonMutex(idlegate.DefaultBoosterSingletonMutexName())
+			if !alreadyRunning || attempt == maxTries-1 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		if lockErr != nil {
 			fmt.Fprintf(os.Stderr, "[CẢNH BÁO] Không thể kiểm tra singleton: %v\n", lockErr)
 		} else if alreadyRunning {
@@ -221,7 +270,27 @@ func main() {
 			}
 			return
 		} else if singletonLock != nil {
-			defer singletonLock.Close()
+			defer releaseSingleton()
+		}
+	}
+
+	if shouldDaemonCheckUIPI(*port, *importFile, shortLivedCLI) && selfExe != "" {
+		targetRID := switcher.MaxRunningTargetIntegrityRID()
+		silentAdmin := switcher.IsAdminSplitTokenWithSilentElevation()
+		if switcher.ShouldRelaunchForUIPI(selfRID, targetRID, silentAdmin, *elevatedRelaunch) {
+			releaseSingleton()
+			if rErr := switcher.RelaunchSelfElevated(selfExe, switcher.BuildElevatedRelaunchArgs(os.Args[1:]), *repoRoot); rErr == nil {
+				return
+			}
+			if *importFile == "" && *port != 0 {
+				reLock, reAlready, reErr := idlegate.AcquireSingletonMutex(idlegate.DefaultBoosterSingletonMutexName())
+				if reErr == nil && reAlready {
+					return
+				}
+				singletonMu.Lock()
+				singletonLock = reLock
+				singletonMu.Unlock()
+			}
 		}
 	}
 
@@ -498,12 +567,37 @@ func main() {
 		}
 	}
 
+	uipiHandoffCh := make(chan struct{}, 1)
+	if shouldDaemonCheckUIPI(*port, *importFile, shortLivedCLI) && selfExe != "" && !*elevatedRelaunch && selfRID > 0 && selfRID < switcher.IntegrityRIDHigh {
+		go func() {
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchCtx.Done():
+					return
+				case <-ticker.C:
+					if switcher.ShouldRelaunchForUIPI(selfRID, switcher.MaxRunningTargetIntegrityRID(), switcher.IsAdminSplitTokenWithSilentElevation(), false) {
+						select {
+						case uipiHandoffCh <- struct{}{}:
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
+		relaunchElevated := false
 		select {
 		case <-sigCh:
 		case <-quitCh:
+		case <-uipiHandoffCh:
+			relaunchElevated = true
 		}
 		fmt.Println("[INFO] AGY Auto Switcher Pure-Go đang dừng...")
 		cancelWatch()
@@ -513,6 +607,19 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)
+		if relaunchElevated {
+			if releaseSingleton != nil {
+				releaseSingleton()
+			}
+			relaunchArgs := switcher.BuildElevatedRelaunchArgs(os.Args[1:])
+			if rErr := switcher.RelaunchSelfElevated(selfExe, relaunchArgs, *repoRoot); rErr != nil {
+				fallbackCmd := exec.Command(selfExe, relaunchArgs...)
+				if strings.TrimSpace(*repoRoot) != "" {
+					fallbackCmd.Dir = *repoRoot
+				}
+				_ = fallbackCmd.Start()
+			}
+		}
 	}()
 
 	if serveErr := httpSrv.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {

@@ -507,3 +507,206 @@ func TestScanner_DefaultOpenProfileURL_SpawnsBrowserAtMediumIntegrityEvenFromHig
 		t.Fatalf("unexpected browser args:\ngot:  %v\nwant: %v", rep.Args, strings.Split(wantArgs, "\n"))
 	}
 }
+
+func TestScanner_ConfigStorePerTierAllowAndRecheckSkippedFree(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		val := r.Form.Get("code") + r.Form.Get("refresh_token")
+		switch {
+		case strings.Contains(val, "free"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "ya29.free_tok",
+				"refresh_token": "1//rt_free_tok",
+				"expires_in":    3600,
+			})
+		case strings.Contains(val, "pro"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "ya29.pro_tok",
+				"refresh_token": "1//rt_pro_tok",
+				"expires_in":    3600,
+			})
+		}
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		em := "probe.free@gmail.com"
+		if strings.Contains(auth, "pro_tok") {
+			em = "probe.pro@gmail.com"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"email": em})
+	})
+	mux.HandleFunc("/v1internal:loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if strings.Contains(auth, "pro_tok") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "proj-pro",
+				"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cloudaicompanionProject": "proj-free",
+			"paidTier":                nil,
+			"currentTier":             map[string]any{"id": "free-tier", "name": "Antigravity"},
+		})
+	})
+	mux.HandleFunc("/v1internal:retrieveUserQuotaSummary", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"groups": []map[string]any{
+				{
+					"displayName": "Gemini Models",
+					"buckets": []map[string]any{
+						{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.88},
+					},
+				},
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "mock-cid.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-mock_secret_28_chars_12345678",
+		AuthURL:      srv.URL + "/auth",
+		TokenURL:     srv.URL + "/token",
+		UserInfoURL:  srv.URL + "/userinfo",
+	})
+	quotaStore := switcher.NewQuotaStore(filepath.Join(tmp, "qlogs"), srv.URL)
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+
+	chromeUD := filepath.Join(tmp, "ChromeUD")
+	writeJSONFile(t, filepath.Join(chromeUD, "Local State"), map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 1": map[string]any{"name": "P1", "user_name": "aux.prevfree@gmail.com"},
+				"Profile 2": map[string]any{"name": "P2", "user_name": "probe.free@gmail.com"},
+				"Profile 3": map[string]any{"name": "P3", "user_name": "probe.pro@gmail.com"},
+			},
+		},
+	})
+	for _, pd := range []string{"Profile 1", "Profile 2", "Profile 3"} {
+		writeJSONFile(t, filepath.Join(chromeUD, pd, "Preferences"), map[string]any{})
+	}
+
+	auxDir := filepath.Join(tmp, "aux_tokens")
+	writeJSONFile(t, filepath.Join(auxDir, "f1.json"), map[string]any{
+		"email": "aux.prevfree@gmail.com",
+		"token": map[string]any{"refresh_token": "1//aux_free_prev"},
+	})
+	// Pre-seed stale skipped_free verdict on disk from older Pro-only scanner
+	verdictPath := filepath.Join(tmp, "verdicts.json")
+	writeJSONFile(t, verdictPath, map[string]any{
+		"aux.prevfree@gmail.com": map[string]any{
+			"verdict":       "skipped_free",
+			"detected_tier": "FREE",
+			"note":          "Đã kiểm tra ngầm token cục bộ: Gói FREE",
+			"checked_at":    time.Now().Add(-time.Hour).UTC(),
+		},
+	})
+
+	type openedCall struct {
+		profileDir string
+		authURL    string
+	}
+	var openedMu sync.Mutex
+	var opened []openedCall
+
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:     vStore,
+		Flow:      flowMgr,
+		Quotas:    quotaStore,
+		Config:    cfgStore,
+		CachePath: verdictPath,
+		AuxDirs:   []string{auxDir},
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: false},
+		},
+		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+			return flowMgr.RefreshAccessToken(ctx, rt, "")
+		},
+		OpenProfileURL: func(_ browserscan.BrowserSpec, profileDir string, targetURL string) error {
+			openedMu.Lock()
+			opened = append(opened, openedCall{profileDir: profileDir, authURL: targetURL})
+			openedMu.Unlock()
+			return nil
+		},
+	})
+
+	// 1. Scan with AllowFree=true (default) re-evaluates stale skipped_free aux token and auto-imports aux.prevfree@gmail.com!
+	if _, err := sc.Scan(context.Background()); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if !vStore.HasAuthenticatedAccount("aux.prevfree@gmail.com") {
+		t.Fatal("expected aux.prevfree@gmail.com to be auto-imported when AllowFree=true")
+	}
+
+	// 2. Disable PRO tier (AllowPro=false, AllowFree=true) and probe BOTH probe.free@gmail.com and probe.pro@gmail.com:
+	// FREE must be saved into MultiStore while disabled PRO must be skipped!
+	_, _ = cfgStore.Modify(func(cur switcher.Config) switcher.Config {
+		cur.AllowPro = false
+		cur.AllowFree = true
+		return cur
+	})
+	launched, err := sc.ProbeEmails([]string{"probe.free@gmail.com", "probe.pro@gmail.com"}, "")
+	if err != nil || len(launched) != 2 {
+		t.Fatalf("ProbeEmails failed: launched=%v err=%v", launched, err)
+	}
+	openedMu.Lock()
+	calls := append([]openedCall(nil), opened...)
+	openedMu.Unlock()
+	for _, c := range calls {
+		u, _ := url.Parse(c.authURL)
+		code := "free_code"
+		if c.profileDir == "Profile 3" {
+			code = "pro_code"
+		}
+		resp, gErr := http.Get(u.Query().Get("redirect_uri") + "?code=" + code + "&state=" + url.QueryEscape(u.Query().Get("state")))
+		if gErr != nil {
+			t.Fatalf("callback failed: %v", gErr)
+		}
+		_ = resp.Body.Close()
+	}
+
+	if !vStore.HasAuthenticatedAccount("probe.free@gmail.com") {
+		t.Fatal("expected probe.free@gmail.com (FREE) to be saved when AllowFree=true")
+	}
+	if vStore.HasAuthenticatedAccount("probe.pro@gmail.com") {
+		t.Fatal("expected probe.pro@gmail.com (PRO) to be skipped when AllowPro=false")
+	}
+
+	// 3. Previously skipped high-signal candidate (probe.pro@gmail.com, verdict=skipped_tier) must NOT appear in CandidateEmailsBySignal while AllowPro=false,
+	// and MUST immediately re-appear at #1 in Status() & CandidateEmailsBySignal as soon as AllowPro is toggled back to true!
+	writeErr := os.WriteFile(filepath.Join(chromeUD, "Profile 3", "History"),
+		[]byte("SQLite format 3 ... https://one.google.com/welcome?g1_landing_page=75&utm_source=gemini ..."), 0o644)
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	_, _ = sc.Scan(context.Background())
+	for _, em := range sc.CandidateEmailsBySignal(true) {
+		if em == "probe.pro@gmail.com" {
+			t.Fatal("expected probe.pro@gmail.com excluded from CandidateEmailsBySignal while AllowPro=false")
+		}
+	}
+	_, _ = cfgStore.Modify(func(cur switcher.Config) switcher.Config {
+		cur.AllowPro = true
+		return cur
+	})
+	stReenabled := sc.Status()
+	if stReenabled.HighSignalCount < 1 {
+		t.Fatalf("expected Status().HighSignalCount >= 1 immediately after re-enabling PRO tier, got %+v", stReenabled)
+	}
+	foundInSignalList := false
+	for _, em := range sc.CandidateEmailsBySignal(true) {
+		if em == "probe.pro@gmail.com" {
+			foundInSignalList = true
+		}
+	}
+	if !foundInSignalList {
+		t.Fatalf("expected re-enabled tier candidate probe.pro@gmail.com in CandidateEmailsBySignal, got %v", sc.CandidateEmailsBySignal(true))
+	}
+}

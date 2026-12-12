@@ -116,7 +116,7 @@
     }
     input[type="text"] { width: 100%; }
     input:focus, select:focus, textarea:focus { border-color: var(--accent); }
-    button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, .switch-tile:focus-within {
+    button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, .switch-tile:focus-within, .tier-toggle-chip:focus-within {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
@@ -189,6 +189,59 @@
     .switch-tile input:checked + .switch-slider { background: #0284c7; border-color: #38bdf8; }
     .switch-tile.ultra-tile input:checked + .switch-slider { background: #9333ea; border-color: #c084fc; }
     .switch-tile input:checked + .switch-slider::after { transform: translateX(15px); background: #ffffff; }
+    .cfg-tier-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.82);
+    }
+    .cfg-tier-label { font-size: 12px; font-weight: 700; color: #cbd5e1; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .cfg-tier-chips { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .tier-toggle-chip {
+      position: relative; display: inline-flex; align-items: center; gap: 6px;
+      height: 27px; padding: 0 9px; border-radius: 7px; font-size: 11.3px; font-weight: 800;
+      letter-spacing: 0.3px; background: #0d1526; border: 1px solid rgba(71, 85, 105, 0.55);
+      color: #64748b; cursor: pointer; user-select: none; opacity: 0.56;
+      transition: all 0.15s; white-space: nowrap; font-variant-numeric: tabular-nums;
+    }
+    .tier-toggle-chip:hover { opacity: 0.85; border-color: #64748b; }
+    .tier-toggle-chip input[type="checkbox"] { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+    .tier-toggle-chip .tt-state {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 14px; height: 14px; border-radius: 4px; font-size: 10px; font-weight: 900;
+      background: rgba(51, 65, 85, 0.65); color: #94a3b8;
+    }
+    .tier-toggle-chip .tt-cnt {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 18px; height: 16px; padding: 0 5px; border-radius: 999px;
+      font-size: 10.4px; font-weight: 700; background: rgba(15, 23, 42, 0.72); color: #94a3b8;
+    }
+    .tier-toggle-chip.is-on { opacity: 1; }
+    .tier-toggle-chip.tt-ultra.is-on {
+      background: linear-gradient(135deg, rgba(168, 85, 247, 0.22), rgba(99, 102, 241, 0.18));
+      border-color: rgba(192, 132, 252, 0.62); color: #f3e8ff;
+    }
+    .tier-toggle-chip.tt-ultra.is-on .tt-state { background: #9333ea; color: #fff; }
+    .tier-toggle-chip.tt-ultra.is-on .tt-cnt { color: #e9d5ff; }
+    .tier-toggle-chip.tt-pro.is-on {
+      background: rgba(14, 165, 233, 0.15); border-color: rgba(56, 189, 248, 0.54); color: #7dd3fc;
+    }
+    .tier-toggle-chip.tt-pro.is-on .tt-state { background: #0284c7; color: #fff; }
+    .tier-toggle-chip.tt-pro.is-on .tt-cnt { color: #bae6fd; }
+    .tier-toggle-chip.tt-trial.is-on {
+      background: rgba(245, 158, 11, 0.16); border-color: rgba(251, 191, 36, 0.52); color: #fde68a;
+    }
+    .tier-toggle-chip.tt-trial.is-on .tt-state { background: #d97706; color: #fff; }
+    .tier-toggle-chip.tt-trial.is-on .tt-cnt { color: #fef3c7; }
+    .tier-toggle-chip.tt-free.is-on {
+      background: rgba(16, 185, 129, 0.14); border-color: rgba(52, 211, 153, 0.48); color: #a7f3d0;
+    }
+    .tier-toggle-chip.tt-free.is-on .tt-state { background: #059669; color: #fff; }
+    .tier-toggle-chip.tt-free.is-on .tt-cnt { color: #d1fae5; }
+    .tier-off-warn {
+      display: none; width: 100%; margin-top: 4px; padding: 5px 9px; border-radius: 6px;
+      background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.42);
+      color: #fde68a; font-size: 11.4px; font-weight: 600;
+    }
+    .tier-off-warn.visible { display: block; }
     .cfg-param-bar {
       display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
       margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.8);
@@ -388,6 +441,36 @@
               <span class="switch-slider"></span>
             </label>
           </div>
+          <div class="cfg-tier-bar" id="tierAllowBar">
+            <span class="cfg-tier-label" title="Bật hoặc Tắt độc lập từng loại gói đăng ký. Các gói đang BẬT được xếp ưu tiên tự động ULTRA → PRO → TRIAL → FREE; gói bị TẮT sẽ không tham gia luân chuyển.">🎟️ Cho phép dùng gói:</span>
+            <div class="cfg-tier-chips">
+              <label class="tier-toggle-chip tt-ultra is-on" id="tileAllowUltra" title="Bật/Tắt sử dụng tài khoản gói Google AI Ultra">
+                <input type="checkbox" id="cfgAllowUltra" checked onchange="onConfigControlChange()">
+                <span class="tt-state" id="ttStateUltra">✓</span>
+                <span>✦ ULTRA</span>
+                <span class="tt-cnt" id="tierCntUltra">0</span>
+              </label>
+              <label class="tier-toggle-chip tt-pro is-on" id="tileAllowPro" title="Bật/Tắt sử dụng tài khoản gói Google AI Pro trả phí tiêu chuẩn">
+                <input type="checkbox" id="cfgAllowPro" checked onchange="onConfigControlChange()">
+                <span class="tt-state" id="ttStatePro">✓</span>
+                <span>● PRO</span>
+                <span class="tt-cnt" id="tierCntPro">0</span>
+              </label>
+              <label class="tier-toggle-chip tt-trial is-on" id="tileAllowTrial" title="Bật/Tắt sử dụng tài khoản gói Google AI Pro · Trial (Jio / Dùng thử)">
+                <input type="checkbox" id="cfgAllowTrial" checked onchange="onConfigControlChange()">
+                <span class="tt-state" id="ttStateTrial">✓</span>
+                <span>◐ TRIAL</span>
+                <span class="tt-cnt" id="tierCntTrial">0</span>
+              </label>
+              <label class="tier-toggle-chip tt-free is-on" id="tileAllowFree" title="Bật/Tắt sử dụng tài khoản gói Miễn phí (Antigravity Starter Quota — tự động dùng dự phòng sau gói trả phí hoặc dùng riêng khi tắt gói trả phí)">
+                <input type="checkbox" id="cfgAllowFree" checked onchange="onConfigControlChange()">
+                <span class="tt-state" id="ttStateFree">✓</span>
+                <span>○ FREE</span>
+                <span class="tt-cnt" id="tierCntFree">0</span>
+              </label>
+            </div>
+            <div class="tier-off-warn" id="tierAllOffWarn">⚠️ Bạn đang TẮT toàn bộ 4 loại gói — hãy bật ít nhất 1 loại gói để hệ thống có thể chọn &amp; luân chuyển tài khoản.</div>
+          </div>
         </div>
         <div class="cfg-param-bar">
           <label class="param-group">
@@ -455,7 +538,7 @@
       </div>
 
       <div id="smartScanHint" class="smart-hint-bar">
-        <span>💡 Phát hiện <b id="smartHintProCount">0</b> Gmail nghi vấn gói <b>Pro</b> chưa kết nối trong trình duyệt của bạn.</span>
+        <span>💡 Phát hiện <b id="smartHintProCount">0</b> Gmail khả dụng (thuộc các loại gói đang <b>BẬT</b>) chưa kết nối trong trình duyệt của bạn.</span>
         <div class="row" style="gap:6px;">
           <button class="btn-primary" style="padding:5px 10px;font-size:12px;" onclick="openToolDrawer('scan')">🔎 Mở xem &amp; kiểm tra</button>
           <button class="btn-secondary" style="padding:5px 9px;font-size:11.5px;" onclick="dismissScanHint()" title="Ẩn gợi ý cho danh sách ứng viên hiện tại">✕</button>
@@ -493,22 +576,22 @@
           <div class="row" style="margin-top:8px;gap:12px;">
             <button class="btn-primary" id="btnImport" onclick="importTokens()">📥 Nạp vào kho</button>
             <label style="font-size:12px;color:#cbd5e1;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-              <input type="checkbox" id="chkImportProOnly" checked>
-              <span>Chỉ nạp gói <b>PRO / ULTRA</b> (bỏ qua FREE)</span>
+              <input type="checkbox" id="chkImportProOnly">
+              <span>Chỉ ép nạp riêng <b>PRO / ULTRA</b> (để trống để nạp theo các loại gói đang BẬT, kể cả <b>FREE / TRIAL</b>)</span>
             </label>
           </div>
         </div>
 
         <div id="drawerScan" class="drawer-pane">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-            <p class="desc" style="margin:0;flex:1;min-width:240px;" id="scanSummaryDesc">Chỉ quét <b>Gmail cá nhân (@gmail.com)</b> trên Chrome / Edge / Cốc Cốc (tự loại bỏ tài khoản Workspace), mở đúng Profile gốc và <b>chỉ lưu gói PRO/ULTRA</b>.</p>
+            <p class="desc" style="margin:0;flex:1;min-width:240px;" id="scanSummaryDesc">Chỉ quét <b>Gmail cá nhân (@gmail.com)</b> trên Chrome / Edge / Cốc Cốc (tự loại bỏ tài khoản Workspace), mở đúng Profile gốc và <b>tự động nạp các loại gói đang BẬT</b>.</p>
             <div class="row" style="gap:8px;">
               <label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                 <input type="checkbox" id="chkHideSkippedFree" checked onchange="lastScanSignature=''; refreshStatus();">
-                <span>Ẩn nick đã xác nhận FREE/403 (<span id="skippedFreeCount">0</span>)</span>
+                <span>Ẩn nick 403 / gói đang TẮT (<span id="skippedFreeCount">0</span>)</span>
               </label>
               <button class="btn-secondary" id="btnScanBrowsers" onclick="scanBrowserProfiles()">🔍 Quét lại Trình duyệt</button>
-              <button class="btn-primary" id="btnProbeCandidates" onclick="probeBrowserProfiles([])">🚀 Mở kiểm tra nhóm nghi vấn Pro</button>
+              <button class="btn-primary" id="btnProbeCandidates" onclick="probeBrowserProfiles([])">🚀 Mở nạp nhóm khả dụng</button>
             </div>
           </div>
           <div class="acc-table-wrap">
@@ -581,7 +664,7 @@
       const titles = {
         oauth: '🚀 Thêm Tài khoản OAuth 1-Click',
         import: '📥 Nạp Hàng loạt Refresh Token (Đa định dạng)',
-        scan: '🔍 Quét & Kiểm tra Gmail Pro trong Trình duyệt'
+        scan: '🔍 Quét & Nạp Gmail trong Trình duyệt (Theo loại gói đang BẬT)'
       };
       if (!activeToolTab || !titles[activeToolTab]) {
         closeToolDrawer();
@@ -629,13 +712,22 @@
       document.getElementById('smartScanHint').classList.remove('visible');
     }
 
-    function ensureFastPoll() {
+    let fastPollUntil = 0;
+
+    function ensureFastPoll(durationMs) {
+      if (durationMs && durationMs > 0) {
+        fastPollUntil = Math.max(fastPollUntil, Date.now() + durationMs);
+      }
       if (!fastPollTimer) {
         fastPollTimer = setInterval(refreshStatus, 450);
       }
     }
 
-    function stopFastPoll() {
+    function stopFastPoll(force) {
+      if (!force && Date.now() < fastPollUntil) {
+        return;
+      }
+      fastPollUntil = 0;
       if (fastPollTimer) {
         clearInterval(fastPollTimer);
         fastPollTimer = null;
@@ -747,6 +839,29 @@
       });
     }
 
+    function canonicalTierGroupJs(tierRaw) {
+      const t = (tierRaw || 'PRO').toUpperCase();
+      if (t === 'ULTRA' || t === 'ENTERPRISE') return 'ULTRA';
+      if (t === 'PRO_TRIAL' || t === 'TRIAL') return 'TRIAL';
+      if (t === 'FREE') return 'FREE';
+      return 'PRO';
+    }
+
+    function isTierAllowedInCfgJs(tierRaw, cfg) {
+      if (!cfg) return true;
+      const g = canonicalTierGroupJs(tierRaw);
+      if (g === 'ULTRA') return cfg.allow_ultra !== false;
+      if (g === 'TRIAL') return cfg.allow_trial !== false;
+      if (g === 'FREE') return cfg.allow_free !== false;
+      return cfg.allow_pro !== false;
+    }
+
+    function isFreeWeeklyOnlyGeminiJs(acc) {
+      if (!acc || canonicalTierGroupJs(acc.tier) !== 'FREE') return false;
+      if (acc.five_hour_reset && String(acc.five_hour_reset).trim() !== '') return false;
+      return Math.abs(Number(acc.five_hour_fraction ?? 0) - Number(acc.weekly_fraction ?? 0)) <= 1e-6;
+    }
+
     function syncSwitchTileVisuals() {
       [
         ['tileAutoSwitch', 'cfgAutoSwitch'],
@@ -758,6 +873,30 @@
         const chk = document.getElementById(chkId);
         if (tile && chk) tile.classList.toggle('is-on', !!chk.checked);
       });
+      let enabledTierCount = 0;
+      [
+        ['tileAllowUltra', 'cfgAllowUltra', 'ttStateUltra'],
+        ['tileAllowPro', 'cfgAllowPro', 'ttStatePro'],
+        ['tileAllowTrial', 'cfgAllowTrial', 'ttStateTrial'],
+        ['tileAllowFree', 'cfgAllowFree', 'ttStateFree']
+      ].forEach(([tileId, chkId, stateId]) => {
+        const tile = document.getElementById(tileId);
+        const chk = document.getElementById(chkId);
+        const st = document.getElementById(stateId);
+        const on = !chk || !!chk.checked;
+        if (on) enabledTierCount += 1;
+        if (tile) tile.classList.toggle('is-on', on);
+        if (st) st.textContent = on ? '✓' : '✕';
+      });
+      const ultraAllowedChk = document.getElementById('cfgAllowUltra');
+      const prefUltraTile = document.getElementById('tilePreferUltra');
+      if (prefUltraTile && ultraAllowedChk) {
+        prefUltraTile.style.opacity = ultraAllowedChk.checked ? '1' : '0.55';
+      }
+      const warnAllOff = document.getElementById('tierAllOffWarn');
+      if (warnAllOff) {
+        warnAllOff.classList.toggle('visible', enabledTierCount === 0);
+      }
       const thrGrp = document.getElementById('thresholdControlGroup');
       const wkGrp = document.getElementById('weeklyThresholdControlGroup');
       const autoChk = document.getElementById('cfgAutoSwitch');
@@ -789,6 +928,10 @@
       configDirty = true;
       configEditSeq += 1;
       syncSwitchTileVisuals();
+      if (latestScanPayload) {
+        lastScanSignature = '';
+        renderBrowserScanSection(latestScanPayload);
+      }
       setSaveBadgeState('saving', '⏳ Đang lưu...');
       if (configSaveTimer) clearTimeout(configSaveTimer);
       if (!delayMs || delayMs <= 0) {
@@ -867,14 +1010,14 @@
     }
 
     function renderTierBadgeHtml(tierRaw, acc) {
-      const t = (tierRaw || 'PRO').toUpperCase();
+      const grp = canonicalTierGroupJs(tierRaw);
       let base = '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>';
-      if (t === 'ULTRA' || t === 'ENTERPRISE') {
+      if (grp === 'ULTRA') {
         base = '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>';
-      } else if (t === 'PRO_TRIAL') {
+      } else if (grp === 'TRIAL') {
         base = '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>';
-      } else if (t === 'FREE') {
-        base = '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — tự động bỏ qua khi kho còn gói trả phí)">○ FREE</span>';
+      } else if (grp === 'FREE') {
+        base = '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — được phép sử dụng &amp; tự động dự phòng sau gói trả phí, có thể Bật/Tắt theo gói)">○ FREE</span>';
       }
       const famHtml = acc ? renderFamilyBadgeHtml(acc, false) : '';
       return famHtml ? ('<span class="tier-cell-wrap">' + base + famHtml + '</span>') : base;
@@ -984,10 +1127,18 @@
       '</div>';
     }
 
+    function renderFreeWeeklyOnlyQuotaBar(wkFrac, wkReset, safeEmail, accStatus) {
+      return '<div class="qbar-wrap">' +
+        renderSingleQuotaWindow('Tuần', wkFrac, wkReset, safeEmail, accStatus, currentWkThresholdPct) +
+        '<div style="font-size:10.6px;color:#64748b;margin-top:2px;white-space:nowrap;" title="Gói Free chỉ được Cloud Code cấp chu kỳ hạn mức Tuần (không tách bình 5h riêng), tự động xét theo ngưỡng Tuần">Chu kỳ Tuần (không chia bình 5h)</div>' +
+      '</div>';
+    }
+
     function describeLowQuotaWindowBadge(acc, effPool, wkThrFrac, fhThrFrac) {
       const poolLabel = effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini');
+      const freeWeeklyOnly = isFreeWeeklyOnlyGeminiJs(acc);
       const gemWkLow = (acc.weekly_fraction ?? 0) <= wkThrFrac + 1e-9;
-      const gemFhLow = (acc.five_hour_fraction ?? 0) <= fhThrFrac + 1e-9;
+      const gemFhLow = !freeWeeklyOnly && ((acc.five_hour_fraction ?? 0) <= fhThrFrac + 1e-9);
       const cldWkLow = (acc.claude_weekly_fraction ?? 1) <= wkThrFrac + 1e-9;
       const cldFhLow = (acc.claude_five_hour_fraction ?? 1) <= fhThrFrac + 1e-9;
       let wkLow = false, fhLow = false;
@@ -1174,11 +1325,16 @@
           if (activeAcc && !activeBlocked) {
             const gWkNum = quotaPctValue(activeAcc.weekly_fraction ?? 0);
             const gWkTxt = formatQuotaPct(activeAcc.weekly_fraction ?? 0);
-            const g5hNum = quotaPctValue(activeAcc.five_hour_fraction ?? 0);
-            const g5hTxt = formatQuotaPct(activeAcc.five_hour_fraction ?? 0);
-            let pillsHtml = '<span class="mini-qpill" title="Ngưỡng chuyển: Giờ (5h) ≤ ' + currentFhThresholdPct + '% · Tuần ≤ ' + currentWkThresholdPct + '%">Gemini: <b style="color:' + barColor(gWkNum, currentWkThresholdPct) + ';">Tuần ' + gWkTxt + '%</b> · <b style="color:' + barColor(g5hNum, currentFhThresholdPct) + ';">Giờ (5h) ' + g5hTxt + '%</b></span>';
-            const tierNormAct = (activeAcc.tier || 'PRO').toUpperCase();
-            if ((tierNormAct !== 'FREE' && tierNormAct !== 'PRO_TRIAL') || activeAcc.has_claude_quota) {
+            const actGrp = canonicalTierGroupJs(activeAcc.tier);
+            const actFreeWkOnly = isFreeWeeklyOnlyGeminiJs(activeAcc);
+            let pillsHtml = actFreeWkOnly
+              ? '<span class="mini-qpill" title="Gói Free xét theo ngưỡng Tuần ≤ ' + currentWkThresholdPct + '%">Gemini: <b style="color:' + barColor(gWkNum, currentWkThresholdPct) + ';">Tuần ' + gWkTxt + '%</b></span>'
+              : (function() {
+                  const g5hNum = quotaPctValue(activeAcc.five_hour_fraction ?? 0);
+                  const g5hTxt = formatQuotaPct(activeAcc.five_hour_fraction ?? 0);
+                  return '<span class="mini-qpill" title="Ngưỡng chuyển: Giờ (5h) ≤ ' + currentFhThresholdPct + '% · Tuần ≤ ' + currentWkThresholdPct + '%">Gemini: <b style="color:' + barColor(gWkNum, currentWkThresholdPct) + ';">Tuần ' + gWkTxt + '%</b> · <b style="color:' + barColor(g5hNum, currentFhThresholdPct) + ';">Giờ (5h) ' + g5hTxt + '%</b></span>';
+                })();
+            if ((actGrp !== 'FREE' && actGrp !== 'TRIAL') || activeAcc.has_claude_quota) {
               const cWkNum = quotaPctValue(activeAcc.claude_weekly_fraction ?? 1);
               const cWkTxt = formatQuotaPct(activeAcc.claude_weekly_fraction ?? 1);
               const c5hNum = quotaPctValue(activeAcc.claude_five_hour_fraction ?? 1);
@@ -1246,6 +1402,14 @@
           document.getElementById('cfgAutoResume').checked = !!sw.config.auto_resume_stalled;
           const prefUltraEl = document.getElementById('cfgPreferUltra');
           if (prefUltraEl) prefUltraEl.checked = sw.config.prefer_ultra !== false;
+          const allowUltraEl = document.getElementById('cfgAllowUltra');
+          if (allowUltraEl) allowUltraEl.checked = sw.config.allow_ultra !== false;
+          const allowProEl = document.getElementById('cfgAllowPro');
+          if (allowProEl) allowProEl.checked = sw.config.allow_pro !== false;
+          const allowTrialEl = document.getElementById('cfgAllowTrial');
+          if (allowTrialEl) allowTrialEl.checked = sw.config.allow_trial !== false;
+          const allowFreeEl = document.getElementById('cfgAllowFree');
+          if (allowFreeEl) allowFreeEl.checked = sw.config.allow_free !== false;
           document.getElementById('cfgThresholdPct').value = currentFhThresholdPct;
           const wkEl = document.getElementById('cfgWeeklyThresholdPct');
           if (wkEl) {
@@ -1257,36 +1421,57 @@
           }
           syncSwitchTileVisuals();
         }
+        const effCfg = Object.assign({}, sw.config || {});
+        if (!canApplyServerConfig) {
+          const stratNow = (document.getElementById('cfgRankStrategy') || {}).value || 'smart_burn';
+          effCfg.auto_switch_enabled = document.getElementById('cfgAutoSwitch').checked;
+          effCfg.prefer_ultra = !!(document.getElementById('cfgPreferUltra') && document.getElementById('cfgPreferUltra').checked);
+          effCfg.allow_ultra = document.getElementById('cfgAllowUltra') ? document.getElementById('cfgAllowUltra').checked : true;
+          effCfg.allow_pro = document.getElementById('cfgAllowPro') ? document.getElementById('cfgAllowPro').checked : true;
+          effCfg.allow_trial = document.getElementById('cfgAllowTrial') ? document.getElementById('cfgAllowTrial').checked : true;
+          effCfg.allow_free = document.getElementById('cfgAllowFree') ? document.getElementById('cfgAllowFree').checked : true;
+          effCfg.smart_burn_rate = stratNow === 'smart_burn';
+          effCfg.prefer_high_weekly = stratNow !== 'fiveh_first';
+          effCfg.last_mile_drain = document.getElementById('cfgLastMileDrain').checked;
+        }
         const descEl = document.getElementById('rankingDescLabel');
         if (descEl && sw.config) {
-          const ultraTag = sw.config.prefer_ultra !== false
+          const ultraTag = (effCfg.prefer_ultra !== false && effCfg.allow_ultra !== false)
             ? ' · <b style="color:#d8b4fe;">💎 Ưu tiên ULTRA</b>'
-            : ' · <span style="color:#94a3b8;">ULTRA = PRO theo hạn Reset</span>';
-          if (sw.config.smart_burn_rate) {
-            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#38bdf8;">🔥 Sắp đến hạn Reset dùng trước</b> (Đệm bình 5h' + (sw.config.last_mile_drain ? ' + Vét cạn ~6%' : '') + ')' + ultraTag + '.';
-          } else if (sw.config.prefer_high_weekly) {
-            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#7dd3fc;">📊 Gói → Nhiều Quota Tuần trước → 5h</b>' + ultraTag + '.';
+            : (effCfg.allow_ultra !== false ? ' · <span style="color:#94a3b8;">ULTRA = PRO theo hạn Reset</span>' : '');
+          const enTiers = [];
+          const disTiers = [];
+          [['ULTRA', effCfg.allow_ultra !== false], ['PRO', effCfg.allow_pro !== false], ['TRIAL', effCfg.allow_trial !== false], ['FREE', effCfg.allow_free !== false]].forEach(([nm, ok]) => {
+            if (ok) enTiers.push(nm); else disTiers.push(nm);
+          });
+          const tierChainTag = enTiers.length === 0
+            ? ' · <b style="color:#fbbf24;">⚠️ Đã tắt cả 4 gói</b>'
+            : (' · <span style="color:#a7f3d0;">Gói bật: <b>' + enTiers.join(' → ') + '</b></span>' +
+              (disTiers.length > 0 ? (' <span style="color:#64748b;">(Tắt: ' + disTiers.join(', ') + ')</span>') : ''));
+          if (effCfg.smart_burn_rate) {
+            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#38bdf8;">🔥 Sắp đến hạn Reset dùng trước</b> (Đệm bình 5h' + (effCfg.last_mile_drain ? ' + Vét cạn ~6%' : '') + ')' + ultraTag + tierChainTag + '.';
+          } else if (effCfg.prefer_high_weekly) {
+            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#7dd3fc;">📊 Gói → Nhiều Quota Tuần trước → 5h</b>' + ultraTag + tierChainTag + '.';
           } else {
-            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#7dd3fc;">⚡ Gói → Nhiều Quota 5h trước → Tuần</b>' + ultraTag + '.';
+            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#7dd3fc;">⚡ Gói → Nhiều Quota 5h trước → Tuần</b>' + ultraTag + tierChainTag + '.';
           }
         }
 
         document.getElementById('authCount').textContent = list.length;
         document.getElementById('draftCount').textContent = drafts.length;
-        const ultraCnt = list.filter(a => {
-          const t = (a.tier || 'PRO').toUpperCase();
-          return t === 'ULTRA' || t === 'ENTERPRISE';
-        }).length;
-        const freeCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'FREE').length;
-        const trialCnt = list.filter(a => (a.tier || 'PRO').toUpperCase() === 'PRO_TRIAL').length;
+        const ultraCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'ULTRA').length;
+        const freeCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'FREE').length;
+        const trialCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'TRIAL').length;
         const verifyCnt = list.filter(a => a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required').length;
-        const isPaidProRow = a => {
-          const t = (a.tier || 'PRO').toUpperCase();
-          return t !== 'FREE' && t !== 'ULTRA' && t !== 'ENTERPRISE' && t !== 'PRO_TRIAL';
-        };
+        const isPaidProRow = a => canonicalTierGroupJs(a.tier) === 'PRO';
         const famOwnerCnt = list.filter(a => isPaidProRow(a) && (a.family_role || '').toLowerCase() === 'owner').length;
         const famMemberCnt = list.filter(a => isPaidProRow(a) && (a.family_role || '').toLowerCase() === 'member').length;
         const proCnt = Math.max(0, list.length - ultraCnt - freeCnt - trialCnt);
+        const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+        setTxt('tierCntUltra', ultraCnt);
+        setTxt('tierCntPro', proCnt);
+        setTxt('tierCntTrial', trialCnt);
+        setTxt('tierCntFree', freeCnt);
         let tierParts = [];
         if (ultraCnt > 0) tierParts.push('💎 ' + ultraCnt + ' ULTRA');
         if (proCnt > 0 || (list.length === 0 && ultraCnt === 0)) {
@@ -1315,10 +1500,12 @@
         }
 
         const tbody = document.getElementById('accountsTbody');
+        const cfgSnap = effCfg;
         const sig = JSON.stringify({
           busy: switchingBusy,
           pool: effPool,
-          smart: !!(sw.config && sw.config.smart_burn_rate),
+          smart: !!(cfgSnap.smart_burn_rate),
+          tiers: [cfgSnap.allow_ultra !== false, cfgSnap.allow_pro !== false, cfgSnap.allow_trial !== false, cfgSnap.allow_free !== false],
           fhThr: currentFhThresholdPct,
           wkThr: currentWkThresholdPct,
           rows: list.map(a => [
@@ -1336,10 +1523,9 @@
             (healthMap[(a.email || '').toLowerCase()] || {}).status || ''
           ])
         });
-        const hasPaidBackupForFreeEvac = !!(sw.config && sw.config.auto_switch_enabled) && list.some(x => {
+        const hasEnabledTierBackup = !!(cfgSnap.auto_switch_enabled) && list.some(x => {
           if (x.is_active || x.status === 'off') return false;
-          const xt = (x.tier || 'PRO').toUpperCase();
-          if (xt === 'FREE') return false;
+          if (!isTierAllowedInCfgJs(x.tier, cfgSnap) || x.skip_reason === 'tier_disabled') return false;
           if (x.is_forbidden || x.quota_status === 'VerifyRequired' || x.quota_status === 'Forbidden' || x.skip_reason === 'verify_required' || x.skip_reason === 'forbidden_or_tos') return false;
           const xth = healthMap[(x.email || '').toLowerCase()] || {};
           return xth.status !== 'revoked';
@@ -1353,9 +1539,11 @@
               const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
               const th = healthMap[(a.email || '').toLowerCase()] || {};
               const tierNorm = (a.tier || 'PRO').toUpperCase();
-              const isUltraTier = tierNorm === 'ULTRA' || tierNorm === 'ENTERPRISE';
-              const isFreeTier = tierNorm === 'FREE';
-              const isProTrial = tierNorm === 'PRO_TRIAL';
+              const tierGroupLabel = canonicalTierGroupJs(tierNorm);
+              const isUltraTier = tierGroupLabel === 'ULTRA';
+              const isFreeTier = tierGroupLabel === 'FREE';
+              const isProTrial = tierGroupLabel === 'TRIAL';
+              const isRowTierAllowed = isTierAllowedInCfgJs(tierNorm, cfgSnap) && (!canApplyServerConfig || a.skip_reason !== 'tier_disabled');
               const isVerifyReq = a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required';
               const isForbiddenOrTos = !isVerifyReq && (!!a.is_forbidden || a.quota_status === 'Forbidden' || a.skip_reason === 'forbidden_or_tos');
               const isRevoked = th.status === 'revoked';
@@ -1368,8 +1556,10 @@
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-warn" style="margin-left:3px;" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
               } else if (a.is_active && isForbiddenOrTos) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-danger" style="margin-left:3px;" title="Máy chủ Cloud Code từ chối truy cập 403 Forbidden / ToS">🚫 Bị chặn (403)</span>';
-              } else if (a.is_active && isFreeTier && hasPaidBackupForFreeEvac) {
-                stBadgeHtml = '<span class="badge badge-danger">⏳ Đang sơ tán khỏi Free...</span>';
+              } else if (a.is_active && !isRowTierAllowed && hasEnabledTierBackup) {
+                stBadgeHtml = '<span class="badge badge-warn">⏳ Tắt gói ' + tierGroupLabel + ' · Đang sơ tán...</span>';
+              } else if (a.is_active && !isRowTierAllowed) {
+                stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-muted" style="margin-left:3px;">⏸️ Đã tắt gói ' + tierGroupLabel + '</span>';
               } else if (a.is_active) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
               } else if (isRevoked && a.status === 'off') {
@@ -1378,6 +1568,8 @@
                 stBadgeHtml = '<span class="badge badge-danger" style="cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
               } else if (isVerifyReq && a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span> <span class="badge badge-warn" style="margin-left:3px;">🔐 Cần Verify</span>';
+              } else if (isVerifyReq && !isRowTierAllowed) {
+                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt gói ' + tierGroupLabel + '</span> <span class="badge badge-warn" style="margin-left:3px;" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
               } else if (isVerifyReq) {
                 stBadgeHtml = '<span class="badge badge-warn" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
               } else if (isForbiddenOrTos && a.status === 'off') {
@@ -1386,16 +1578,20 @@
                 stBadgeHtml = '<span class="badge badge-danger" title="Máy chủ Cloud Code trả về 403 Forbidden / ToS — không thể chuyển phiên vào tài khoản này">🚫 Bị chặn (403)</span>';
               } else if (a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>';
+              } else if (a.skip_reason === 'tier_disabled' && canApplyServerConfig) {
+                stBadgeHtml = '<span class="badge badge-muted" title="Loại gói ' + tierGroupLabel + ' đang TẮT trên thanh Cho phép dùng gói — bật lại gói ' + tierGroupLabel + ' để sử dụng">⏸️ Đã tắt gói ' + tierGroupLabel + '</span>';
+              } else if (!isRowTierAllowed) {
+                stBadgeHtml = '<span class="badge badge-muted" title="Loại gói ' + tierGroupLabel + ' đang TẮT trên thanh Cho phép dùng gói — bật lại gói ' + tierGroupLabel + ' để sử dụng">⏸️ Đã tắt gói ' + tierGroupLabel + '</span>';
               } else if (a.skip_reason === 'free_tier') {
-                stBadgeHtml = '<span class="badge badge-muted" title="Tự động bỏ qua khi trong kho còn tài khoản trả phí">⚪ Bỏ qua (Free)</span>';
+                stBadgeHtml = '<span class="badge badge-muted" title="Đã tắt gói Free">⏸️ Đã tắt gói FREE</span>';
               } else if (a.eligible) {
                 stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
-              } else if (a.skip_reason === 'no_claude_on_trial') {
-                stBadgeHtml = '<span class="badge badge-muted" title="Gói Pro Trial/Jio không hỗ trợ model Claude">🔒 Không có Claude</span>';
+              } else if (a.skip_reason === 'no_claude_on_trial' || a.skip_reason === 'no_claude_on_free') {
+                stBadgeHtml = '<span class="badge badge-muted" title="Gói ' + tierGroupLabel + ' không được cấp hạn mức model Claude·GPT">🔒 Không có Claude</span>';
               } else {
                 stBadgeHtml = describeLowQuotaWindowBadge(a, effPool, rawWkThr, rawFhThr);
               }
-              if (a.priority_hint && a.status !== 'off' && !isRevoked && !isVerifyReq && !isForbiddenOrTos && !isFreeTier) {
+              if (a.priority_hint && a.status !== 'off' && isRowTierAllowed && !isRevoked && !isVerifyReq && !isForbiddenOrTos) {
                 const isSmartActive = !!(sw.config && sw.config.smart_burn_rate);
                 const hintColor = !isSmartActive
                   ? '#64748b'
@@ -1425,14 +1621,16 @@
                                 ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.65;" title="Tài khoản bị chặn 403 Forbidden / ToS">🚫 Bị chặn</button>'
                                 : (a.status === 'off'
                                     ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
-                                    : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>')))));
+                                    : (!isRowTierAllowed
+                                        ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.75;" title="Loại gói ' + tierGroupLabel + ' đang TẮT — hãy bật lại gói ' + tierGroupLabel + ' trên thanh cấu hình để chuyển">Tắt gói</button>'
+                                        : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'))))));
 
               const baseTierHtml = isUltraTier
                 ? '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>'
                 : (isProTrial
                     ? '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>'
                     : (isFreeTier
-                        ? '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — tự động bỏ qua khi kho còn gói trả phí)">○ FREE</span>'
+                        ? '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — được phép sử dụng &amp; tự động dự phòng sau gói trả phí, có thể Bật/Tắt theo gói)">○ FREE</span>'
                         : '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>'));
               const famBadgeHtml = renderFamilyBadgeHtml(a, true);
               const tierHtml = famBadgeHtml ? ('<span class="tier-cell-wrap">' + baseTierHtml + famBadgeHtml + '</span>') : baseTierHtml;
@@ -1443,7 +1641,9 @@
                 ? '<span style="color:#fbbf24;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Đang chờ bấm Verify Google 1 lần trên trình duyệt">' + verifyActionMsg + '</span>'
                 : (isForbiddenOrTos
                     ? '<span style="color:#f87171;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Máy chủ từ chối truy cập Cloud Code (403 Forbidden / ToS)">🚫 Không có quyền (403)</span>'
-                    : renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status));
+                    : (isFreeWeeklyOnlyGeminiJs(a)
+                        ? renderFreeWeeklyOnlyQuotaBar(a.weekly_fraction, a.weekly_reset, safeEmail, a.status)
+                        : renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status)));
               const claudeCellHtml = isVerifyReq
                 ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;">Chờ mở khóa Verify</span>'
                 : (isForbiddenOrTos
@@ -1453,7 +1653,7 @@
                         : ((isProTrial && !a.has_claude_quota)
                             ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
                             : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status))));
-              const rowClass = a.is_active ? 'active-row' : (a.status === 'off' ? 'disabled-row' : '');
+              const rowClass = a.is_active ? 'active-row' : ((a.status === 'off' || !isRowTierAllowed) ? 'disabled-row' : '');
               return '<tr class="' + rowClass + '">' +
                 '<td style="color:#64748b;font-weight:700;white-space:nowrap;width:32px;">' + (idx + 1) + '</td>' +
                 '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
@@ -1514,6 +1714,10 @@
       const payload = {
         auto_switch_enabled: document.getElementById('cfgAutoSwitch').checked,
         prefer_ultra: !!(document.getElementById('cfgPreferUltra') && document.getElementById('cfgPreferUltra').checked),
+        allow_ultra: document.getElementById('cfgAllowUltra') ? document.getElementById('cfgAllowUltra').checked : true,
+        allow_pro: document.getElementById('cfgAllowPro') ? document.getElementById('cfgAllowPro').checked : true,
+        allow_trial: document.getElementById('cfgAllowTrial') ? document.getElementById('cfgAllowTrial').checked : true,
+        allow_free: document.getElementById('cfgAllowFree') ? document.getElementById('cfgAllowFree').checked : true,
         smart_burn_rate: strat === 'smart_burn',
         prefer_high_weekly: strat !== 'fiveh_first',
         last_mile_drain: document.getElementById('cfgLastMileDrain').checked,
@@ -1540,9 +1744,8 @@
           const savedWkPct = Math.round(((data.weekly_quota_threshold && data.weekly_quota_threshold > 0) ? data.weekly_quota_threshold : data.quota_threshold) * 1000) / 10;
           setSaveBadgeState('saved', '✓ Đã lưu (Giờ 5h ≤ ' + savedFhPct + '% · Tuần ≤ ' + savedWkPct + '%)');
         }
-        if (data.prefer_ultra && data.auto_switch_enabled) {
-          ensureFastPoll();
-          setTimeout(stopFastPoll, 4500);
+        if (data.auto_switch_enabled) {
+          ensureFastPoll(4500);
         }
       } catch (e) {
         if (saveSeq === configEditSeq) {
@@ -1867,7 +2070,7 @@
         if (okCount > 0 || skipCount > 0) document.getElementById('batchInput').value = '';
         if (okCount > 0 && failCount === 0) closeToolDrawer();
         const parts = [okCount + ' đã nạp'];
-        if (skipCount > 0) parts.push(skipCount + ' bỏ qua (FREE/403)');
+        if (skipCount > 0) parts.push(skipCount + ' bỏ qua (lọc gói/403)');
         if (failCount > 0) parts.push(failCount + ' lỗi token');
         showToast('📥 Hoàn tất: ' + parts.join(', ') + '.', okCount === 0 && skipCount === 0);
         refreshStatus();
@@ -1895,11 +2098,27 @@
       latestScanPayload = bs;
       const allCands = bs.candidates || [];
       const hideFree = !!(document.getElementById('chkHideSkippedFree') && document.getElementById('chkHideSkippedFree').checked);
-      const skippedCnt = allCands.filter(c => c.verdict === 'skipped_free' || c.verdict === 'skipped_forbidden').length;
+      const tierAllowState = {
+        ULTRA: !document.getElementById('cfgAllowUltra') || document.getElementById('cfgAllowUltra').checked,
+        PRO: !document.getElementById('cfgAllowPro') || document.getElementById('cfgAllowPro').checked,
+        TRIAL: !document.getElementById('cfgAllowTrial') || document.getElementById('cfgAllowTrial').checked,
+        FREE: !document.getElementById('cfgAllowFree') || document.getElementById('cfgAllowFree').checked
+      };
+      const isCandSkippedNow = c => {
+        if (c.verdict === 'skipped_forbidden') return true;
+        if (c.verdict === 'skipped_free') {
+          return !tierAllowState[canonicalTierGroupJs(c.detected_tier || 'FREE')];
+        }
+        if (c.verdict === 'skipped_tier') {
+          return !tierAllowState[canonicalTierGroupJs(c.detected_tier || 'PRO')];
+        }
+        return false;
+      };
+      const skippedCnt = allCands.filter(isCandSkippedNow).length;
       const actionableCands = allCands.filter(c =>
         (c.signal_level === 'high' || c.signal_level === 'medium') &&
         c.verdict !== 'added_pro' && c.verdict !== 'auto_imported_pro' &&
-        c.verdict !== 'skipped_free' && c.verdict !== 'skipped_forbidden'
+        !isCandSkippedNow(c)
       );
       const actionableProCnt = actionableCands.length;
 
@@ -1923,24 +2142,24 @@
       if (probeBtn) {
         probeBtn.disabled = actionableProCnt === 0;
         probeBtn.textContent = actionableProCnt > 0
-          ? ('🚀 Mở kiểm tra nhóm nghi vấn Pro (' + actionableProCnt + ')')
-          : '✅ Đã kiểm tra hết nhóm nghi vấn Pro';
+          ? ('🚀 Mở nạp nhóm khả dụng (' + actionableProCnt + ')')
+          : '✅ Đã kiểm tra hết nhóm khả dụng';
       }
 
       if (bs.profiles_scanned > 0) {
         document.getElementById('scanSummaryDesc').innerHTML =
           'Đã quét <b>' + bs.profiles_scanned + '</b> Profile trên <b>' + bs.browsers_found + '</b> trình duyệt · ' +
           'Phát hiện <b>' + bs.total_emails_found + '</b> Gmail cá nhân (<b>' + bs.already_connected + '</b> đã kết nối, <b>' + allCands.length + '</b> chưa kết nối · ' +
-          '<b style="color:#f59e0b;">' + actionableProCnt + ' ứng viên nghi vấn Pro</b> · đã tự loại bỏ tài khoản Workspace).';
+          '<b style="color:#f59e0b;">' + actionableProCnt + ' ứng viên khả dụng</b> · đã tự loại bỏ tài khoản Workspace).';
       }
 
       if (activeToolTab !== 'scan') return;
 
       const visible = hideFree
-        ? allCands.filter(c => c.verdict !== 'skipped_free' && c.verdict !== 'skipped_forbidden')
+        ? allCands.filter(c => !isCandSkippedNow(c))
         : allCands;
 
-      const sig = JSON.stringify({ scanning: !!bs.scanning, hideFree, visible });
+      const sig = JSON.stringify({ scanning: !!bs.scanning, hideFree, tierAllowState, visible });
       if (sig === lastScanSignature) return;
       lastScanSignature = sig;
 
@@ -1949,7 +2168,7 @@
         return;
       }
       if (visible.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="color:#94a3b8;text-align:center;padding:16px;">✨ Không còn Profile nghi vấn nào chưa kiểm tra (bỏ chọn "Ẩn nick đã xác nhận FREE/403" nếu muốn xem toàn bộ).</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" style="color:#94a3b8;text-align:center;padding:16px;">✨ Không còn Profile khả dụng nào chưa kết nối (bỏ chọn "Ẩn nick 403 / gói đang TẮT" nếu muốn xem toàn bộ).</td></tr>';
         return;
       }
 
@@ -1970,15 +2189,21 @@
         } else if (c.verdict === 'added_pro' || c.verdict === 'auto_imported_pro') {
           statusHtml = '<span style="color:#4ade80;font-weight:600;font-size:12px;">✅ ' + (c.note || ('Đã nạp gói ' + (c.detected_tier || 'PRO'))) + '</span>';
           btnLabel = '✓ Đã nạp';
-        } else if (c.verdict === 'skipped_free') {
-          statusHtml = '<span style="color:#94a3b8;font-size:12px;">⚪ ' + (c.note || 'Gói FREE — Đã bỏ qua') + '</span>';
-          btnLabel = '🔄 Check lại';
+        } else if (c.verdict === 'skipped_free' || c.verdict === 'skipped_tier') {
+          if (!isCandSkippedNow(c)) {
+            const detGrp = canonicalTierGroupJs(c.detected_tier || 'FREE');
+            statusHtml = '<span style="color:#a7f3d0;font-size:12px;">🟢 Gói ' + detGrp + ' (đang BẬT cho phép dùng — bấm để xác thực OAuth &amp; nạp vào kho)</span>';
+            btnLabel = '➕ Nạp gói ' + detGrp;
+          } else {
+            statusHtml = '<span style="color:#94a3b8;font-size:12px;">⚪ ' + (c.note || 'Gói đang TẮT — Đã bỏ qua') + '</span>';
+            btnLabel = '🔄 Check lại';
+          }
         } else if (c.verdict === 'skipped_forbidden') {
           statusHtml = '<span style="color:#f87171;font-size:12px;">🚫 ' + (c.note || '403 Không hỗ trợ — Đã bỏ qua') + '</span>';
           btnLabel = '🔄 Check lại';
         }
 
-        const rowDim = (c.verdict === 'skipped_free' || c.verdict === 'skipped_forbidden') ? ' class="disabled-row"' : '';
+        const rowDim = isCandSkippedNow(c) ? ' class="disabled-row"' : '';
         const btnDisabled = (c.verdict === 'added_pro' || c.verdict === 'auto_imported_pro') ? ' disabled' : '';
 
         return '<tr' + rowDim + '>' +
@@ -2006,7 +2231,7 @@
         }
         lastScanSignature = '';
         renderBrowserScanSection(data);
-        const msgExtra = data.auto_imported_count > 0 ? (' · Đã tự nạp ngay ' + data.auto_imported_count + ' nick PRO!') : '';
+        const msgExtra = data.auto_imported_count > 0 ? (' · Đã tự nạp ngay ' + data.auto_imported_count + ' tài khoản!') : '';
         showToast('🔍 Đã quét ' + data.profiles_scanned + ' Profile trình duyệt' + msgExtra, false);
         refreshStatus();
       } finally {
@@ -2030,11 +2255,10 @@
         return;
       }
       const cnt = (data.launched || []).length;
-      showToast('🚀 Đã mở đúng ' + cnt + ' Profile trình duyệt! Hãy bấm Continue — hệ thống sẽ tự nạp nick PRO và tự bỏ qua nick FREE.', false);
+      showToast('🚀 Đã mở đúng ' + cnt + ' Profile trình duyệt! Hãy bấm Continue — hệ thống sẽ tự nạp các tài khoản thuộc loại gói đang BẬT.', false);
       lastScanSignature = '';
       if (data.status) renderBrowserScanSection(data.status);
-      ensureFastPoll();
-      setTimeout(stopFastPoll, 15000);
+      ensureFastPoll(15000);
     }
 
     async function cleanupDrafts() {

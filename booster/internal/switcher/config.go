@@ -17,6 +17,28 @@ const (
 	PoolModeBoth   = "both"
 )
 
+// Canonical subscription tier group identifiers exposed for per-tier enable/disable controls.
+const (
+	TierGroupUltra = "ULTRA"
+	TierGroupPro   = "PRO"
+	TierGroupTrial = "TRIAL"
+	TierGroupFree  = "FREE"
+)
+
+// CanonicalTierGroup maps raw Cloud Code / stored tier names into the 4 Control Center tier groups.
+func CanonicalTierGroup(tier string) string {
+	switch strings.ToUpper(strings.TrimSpace(tier)) {
+	case "ULTRA", "ENTERPRISE":
+		return TierGroupUltra
+	case "PRO_TRIAL", "TRIAL":
+		return TierGroupTrial
+	case "FREE":
+		return TierGroupFree
+	default:
+		return TierGroupPro
+	}
+}
+
 // DefaultWeeklyQuotaThreshold is the recommended deep-drain threshold (2%) for the 7-day Weekly quota window
 // when separated from the short-term 5-hour (QuotaThreshold) window.
 const DefaultWeeklyQuotaThreshold = 0.02
@@ -31,6 +53,11 @@ type Config struct {
 	LowCreditsThreshold  int     `json:"low_credits_threshold"`
 	PreferHighWeekly     bool    `json:"prefer_high_weekly"`
 	PreferUltra          bool    `json:"prefer_ultra"`
+	AllowUltra           bool    `json:"allow_ultra"`
+	AllowPro             bool    `json:"allow_pro"`
+	AllowTrial           bool    `json:"allow_trial"`
+	AllowFree            bool    `json:"allow_free"`
+	TiersConfigured      bool    `json:"tiers_configured,omitempty"`
 	SmartBurnRate        bool    `json:"smart_burn_rate"`
 	LastMileDrain        bool    `json:"last_mile_drain"`
 	QuotaPoolMode        string  `json:"quota_pool_mode"`
@@ -48,6 +75,11 @@ func DefaultConfig() Config {
 		LowCreditsThreshold: 50,
 		PreferHighWeekly:    true,
 		PreferUltra:         true,
+		AllowUltra:          true,
+		AllowPro:            true,
+		AllowTrial:          true,
+		AllowFree:           true,
+		TiersConfigured:     true,
 		SmartBurnRate:       true,
 		LastMileDrain:       true,
 		QuotaPoolMode:       PoolModeAuto,
@@ -92,6 +124,26 @@ func (c Config) EffectiveWeeklyThreshold() float64 {
 	return c.EffectiveFiveHourThreshold()
 }
 
+// IsTierEnabled reports whether accounts belonging to tier ("ULTRA", "PRO", "PRO_TRIAL"/"TRIAL", "FREE")
+// are currently allowed to participate in candidate selection and automatic switching.
+// Uninitialized Go Config{} struct literals (where TiersConfigured and all 4 Allow* fields are false)
+// default to allowing all 4 tiers for backward compatibility.
+func (c Config) IsTierEnabled(tier string) bool {
+	if !c.TiersConfigured && !c.AllowUltra && !c.AllowPro && !c.AllowTrial && !c.AllowFree {
+		return true
+	}
+	switch CanonicalTierGroup(tier) {
+	case TierGroupUltra:
+		return c.AllowUltra
+	case TierGroupTrial:
+		return c.AllowTrial
+	case TierGroupFree:
+		return c.AllowFree
+	default:
+		return c.AllowPro
+	}
+}
+
 func normalizePoolMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case PoolModeGemini:
@@ -106,6 +158,15 @@ func normalizePoolMode(mode string) string {
 }
 
 func normalizeConfig(c Config) Config {
+	if !c.TiersConfigured && !c.AllowUltra && !c.AllowPro && !c.AllowTrial && !c.AllowFree {
+		c.AllowUltra = true
+		c.AllowPro = true
+		c.AllowTrial = true
+		c.AllowFree = true
+		c.TiersConfigured = true
+	} else if c.AllowUltra || c.AllowPro || c.AllowTrial || c.AllowFree {
+		c.TiersConfigured = true
+	}
 	if c.QuotaThreshold < 0.02 {
 		c.QuotaThreshold = 0.02
 	} else if c.QuotaThreshold > 0.95 {

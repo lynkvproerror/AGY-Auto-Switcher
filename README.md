@@ -12,8 +12,8 @@
 
 ## Tính năng chính của AGY Auto Switcher (Pure-Go Engine)
 
-- **Pure-Go Autonomous Switcher & Smart Burn-Rate:** Tự động nhận diện model đang chạy (`Gemini` / `Claude·GPT`), xếp hạng thông minh theo áp lực hạn Reset Tuần + bình 5h, tách biệt độc lập ngưỡng bình Giờ/5h (`10%`) và bình Tuần (`2%`) cho mọi gói chống chuyển sớm / Ping-Pong, đối chiếu chéo đa tầng chống nhận nhầm gói `FREE` tạm thời, ưu tiên gói `ULTRA`, vét cạn phút chót (`Last-Mile Drain`), và tự mồi đồng hồ chu kỳ.
-- **Safe Idle-Gate & Zero-Reload UI Live-Sync V2:** Theo dõi tiến trình `language_server` + phiên Agent đang chạy để chỉ chuyển tài khoản ở nhịp an toàn, đồng bộ IPC `0ms` (`storage:update-items` chặn trước ConnectRPC `GetUserStatus`) triệt tiêu tận gốc popup Onboarding không cần tải lại cửa sổ, kèm chốt chặn Win32 `JobObject` UIA siêu nhẹ (`<35 MB` RAM).
+- **Pure-Go Autonomous Switcher & Smart Burn-Rate:** Tự động nhận diện model đang chạy (`Gemini` / `Claude·GPT`), xếp hạng thông minh theo áp lực hạn Reset Tuần + bình 5h, cho phép sử dụng đầy đủ gói `FREE` (tính chuẩn theo chu kỳ Tuần) kèm bộ 4 công tắc bật/tắt độc lập cho từng loại gói (`✦ ULTRA` / `● PRO` / `◐ TRIAL` / `○ FREE`), tách biệt độc lập ngưỡng bình Giờ/5h (`10%`) và bình Tuần (`1%–2%`) chống chuyển sớm / Ping-Pong, đối chiếu chéo đa tầng chống nhận nhầm gói `FREE` tạm thời, vét cạn phút chót (`Last-Mile Drain`), và tự mồi đồng hồ chu kỳ.
+- **Safe Idle-Gate & Zero-Reload UI Live-Sync V2 (UIPI-Safe):** Theo dõi tiến trình `language_server` + phiên Agent đang chạy để chỉ chuyển tài khoản ở nhịp an toàn; tự động cân bằng mức đặc quyền `High IL (0x3000)` chống khóa giao diện Windows UIPI (và tự hạ về `Medium IL (0x2000)` khi mở trình duyệt người dùng), chặn trước luồng `/connect-websocket` & `fetch` `GetUserStatus` + lớp áo tàng hình CSS `0px` kết hợp trình canh C# Portal UIA `<20ms` triệt tiêu 100% popup Onboarding không cần tải lại cửa sổ.
 - **Windows 11 System Tray Icon (Khay hệ thống Taskbar):** Tự động hiển thị icon chính thức dưới góc phải thanh Taskbar (`Shell_NotifyIconW`, Per-Monitor V2 DPI), click chuột trái để bật/ẩn tức thì cửa sổ Control Center và click chuột phải để bật/tắt nhanh Auto-Switch, đổi tài khoản tối ưu, làm mới Quota hoặc thoát dịch vụ nền.
 - **Quản lý Vai trò Family (`👑 Chủ Fam` / `👨‍👩‍👧 Fam` / `👤 Cá nhân`) & Đồng bộ Nhãn Gói Chính Xác:** Cập nhật chính xác nhãn `✦ ULTRA` / `● PRO` / `◐ TRIAL` / `○ FREE` trên mọi ca biên (kể cả khi tài khoản đang chờ `🔐 Mở Verify`), tắt mặc định kết nối Chrome CDP để trình duyệt không bao giờ hiện thanh cảnh báo tự động hóa.
 - **Khởi động ngầm cùng Windows (Windowless Autostart):** Biên dịch chuẩn `WINDOWS_GUI` (`-H=windowsgui`, 0 cửa sổ Terminal đen), bật/tắt tự khởi động ngay trên Control Center (`127.0.0.1:18990`), menu chuột phải khay Taskbar hoặc cờ `--enable-autostart` / `--disable-autostart`.
@@ -33,7 +33,7 @@
   - `internal/oauthflow/` & `internal/pecred/` — Luồng OAuth PKCE & nạp thông số runtime.
   - `internal/server/` — Giao diện Control Center (`http://127.0.0.1:18990`) + REST API.
 - `assets/` — Bộ logo chính thức (`agy-logo.svg`, `agy-logo.png`, `agy-logo.ico`).
-- `specs/` — Bộ đặc tả kỹ thuật Spec-Driven Development (`001` → `047`).
+- `specs/` — Bộ đặc tả kỹ thuật Spec-Driven Development (`001` → `049`).
 
 ## Build & Kiểm thử (Windows)
 

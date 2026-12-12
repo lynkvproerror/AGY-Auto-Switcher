@@ -59,6 +59,19 @@ func isBlockedOnProTrial(modelID string) bool {
 	return false
 }
 
+// IsFreeWeeklyOnlyGemini reports whether an account belongs to the FREE tier and has no separate 5-hour Gemini
+// quota bucket (Cloud Code grants FREE accounts only a single 7-day gemini-weekly bucket, so quota.go mirrors
+// FiveHourFraction = WeeklyFraction with an empty FiveHourReset).
+func IsFreeWeeklyOnlyGemini(tier string, wkFrac, fhFrac float64, fhReset string) bool {
+	if CanonicalTierGroup(tier) != TierGroupFree {
+		return false
+	}
+	if strings.TrimSpace(fhReset) != "" {
+		return false
+	}
+	return math.Abs(fhFrac-wkFrac) <= 1e-6
+}
+
 // SupportsRequiredModels evaluates whether this account is compatible with all active conversation models.
 // Any model recorded in UnsupportedModels (e.g. from a prior HTTP 404 entity cohort rejection) immediately marks
 // the account incompatible; PRO_TRIAL accounts additionally reject Carbon, Neon, and Claude models; and if
@@ -67,7 +80,9 @@ func (q AccountQuota) SupportsRequiredModels(required []string) bool {
 	if len(required) == 0 {
 		return true
 	}
-	isTrial := strings.EqualFold(strings.TrimSpace(q.Tier), "PRO_TRIAL")
+	tierGrp := CanonicalTierGroup(q.Tier)
+	isTrial := tierGrp == TierGroupTrial
+	isFreeStarter := tierGrp == TierGroupFree && !q.HasClaudeQuota
 	unsup := make(map[string]bool, len(q.UnsupportedModels))
 	for _, m := range q.UnsupportedModels {
 		if t := strings.TrimSpace(m); t != "" {
@@ -85,7 +100,7 @@ func (q AccountQuota) SupportsRequiredModels(required []string) bool {
 		if r == "" {
 			continue
 		}
-		if isTrial && isBlockedOnProTrial(r) {
+		if (isTrial || (isFreeStarter && len(sup) == 0)) && isBlockedOnProTrial(r) {
 			return false
 		}
 		if unsup[r] {
@@ -170,7 +185,7 @@ func effectiveTierRank(tier string, preferUltra bool) int {
 		return 3
 	case "PRO", "PLUS", "STANDARD":
 		return 3
-	case "PRO_TRIAL":
+	case "PRO_TRIAL", "TRIAL":
 		return 2
 	default:
 		return 1
@@ -219,7 +234,7 @@ type singlePoolSmartMetrics struct {
 	hint           string
 }
 
-func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg Config, now time.Time) singlePoolSmartMetrics {
+func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, weeklyOnly bool, cfg Config, now time.Time) singlePoolSmartMetrics {
 	hrsWk := 168.0
 	hasOpenWk := false
 	if tWk, ok := ParseResetTimestamp(wkReset); ok {
@@ -231,12 +246,17 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 	}
 
 	hrsFh := math.Inf(1)
-	if tFh, ok := ParseResetTimestamp(fhReset); ok {
-		hrsFh = tFh.Sub(now).Hours()
+	if !weeklyOnly {
+		if tFh, ok := ParseResetTimestamp(fhReset); ok {
+			hrsFh = tFh.Sub(now).Hours()
+		}
 	}
 
 	wkBase := cfg.EffectiveWeeklyThreshold()
 	fhBase := cfg.EffectiveFiveHourThreshold()
+	if weeklyOnly {
+		fhBase = wkBase
+	}
 	ultWkFloor := wkBase
 	ultFhFloor := fhBase
 	if cfg.LastMileDrain {
@@ -245,7 +265,11 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 		} else {
 			ultWkFloor = math.Min(wkBase, 0.06)
 		}
-		ultFhFloor = math.Min(fhBase, 0.06)
+		if weeklyOnly {
+			ultFhFloor = ultWkFloor
+		} else {
+			ultFhFloor = math.Min(fhBase, 0.06)
+		}
 	}
 
 	rawBurnPerDay := (wk * 100.0) / (hrsWk / 24.0)
@@ -260,15 +284,20 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 		lastMileWkMin = math.Max(0.02, ultWkFloor+0.01)
 	}
 	lastMileFhMin := math.Min(fhBase, 0.12)
+	if weeklyOnly {
+		lastMileFhMin = lastMileWkMin
+	}
 	isLastMileWk := cfg.LastMileDrain && hasOpenWk && hrsWk > 0 && hrsWk <= 6.0 && wk >= lastMileWkMin && fh >= lastMileFhMin
-	isLastMile5h := cfg.LastMileDrain && hrsFh > 0 && hrsFh <= 0.75 && wk >= math.Max(wkBase+0.15, 0.35) && fh >= math.Max(0.03, ultFhFloor+0.01)
+	isLastMile5h := !weeklyOnly && cfg.LastMileDrain && hrsFh > 0 && hrsFh <= 0.75 && wk >= math.Max(wkBase+0.15, 0.35) && fh >= math.Max(0.03, ultFhFloor+0.01)
 
 	wkExit := wkBase
 	if isLastMileWk {
 		wkExit = ultWkFloor
 	}
 	fhExit := fhBase
-	if isLastMileWk || isLastMile5h {
+	if weeklyOnly {
+		fhExit = wkExit
+	} else if isLastMileWk || isLastMile5h {
 		fhExit = ultFhFloor
 	}
 
@@ -283,7 +312,7 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 		minReqFhRunway = 0.06
 	}
 	wkConstrained := wkRunway < minReqWkRunway-1e-6
-	fhConstrained := fhRunway < minReqFhRunway-1e-6
+	fhConstrained := !weeklyOnly && fhRunway < minReqFhRunway-1e-6
 	runwayTier := 1
 	if wkConstrained || fhConstrained {
 		runwayTier = 0
@@ -342,16 +371,17 @@ func computeSinglePoolSmartMetrics(wk, fh float64, wkReset, fhReset string, cfg 
 }
 
 func computeSmartMetricsAt(c *Candidate, pool string, cfg Config, now time.Time) {
+	gemWeeklyOnly := IsFreeWeeklyOnlyGemini(c.Tier, c.WeeklyFraction, c.FiveHourFraction, c.FiveHourReset)
 	switch pool {
 	case PoolModeClaude:
-		m := computeSinglePoolSmartMetrics(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset, cfg, now)
+		m := computeSinglePoolSmartMetrics(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset, false, cfg, now)
 		c.BurnRatePctPerDay = m.burnPerDay
 		c.SmartScore = m.score
 		c.runwayTier = m.runwayTier
 		c.PriorityHint = m.hint
 	case PoolModeBoth:
-		mGem := computeSinglePoolSmartMetrics(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset, cfg, now)
-		mCld := computeSinglePoolSmartMetrics(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset, cfg, now)
+		mGem := computeSinglePoolSmartMetrics(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset, gemWeeklyOnly, cfg, now)
+		mCld := computeSinglePoolSmartMetrics(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset, c.ClaudeFiveHourReset, false, cfg, now)
 		tier := mGem.runwayTier
 		if mCld.runwayTier < tier {
 			tier = mCld.runwayTier
@@ -379,7 +409,7 @@ func computeSmartMetricsAt(c *Candidate, pool string, cfg Config, now time.Time)
 		c.SmartScore = chosen.score
 		c.PriorityHint = chosen.hint
 	default:
-		m := computeSinglePoolSmartMetrics(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset, cfg, now)
+		m := computeSinglePoolSmartMetrics(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset, c.FiveHourReset, gemWeeklyOnly, cfg, now)
 		c.BurnRatePctPerDay = m.burnPerDay
 		c.SmartScore = m.score
 		c.runwayTier = m.runwayTier
@@ -399,8 +429,12 @@ func isCandidateLastMileEligible(c Candidate, pool string, cfg Config, now time.
 		lastMileWkMin = math.Max(0.02, ultWkFloor+0.01)
 	}
 	lastMileFhMin := math.Min(fhBase, 0.12)
-	check := func(wk, fh float64, wkReset string) bool {
-		if wk < lastMileWkMin || fh < lastMileFhMin {
+	gemFhMin := lastMileFhMin
+	if IsFreeWeeklyOnlyGemini(c.Tier, c.WeeklyFraction, c.FiveHourFraction, c.FiveHourReset) {
+		gemFhMin = lastMileWkMin
+	}
+	check := func(wk, fh, fhMin float64, wkReset string) bool {
+		if wk < lastMileWkMin || fh < fhMin {
 			return false
 		}
 		tWk, ok := ParseResetTimestamp(wkReset)
@@ -412,14 +446,14 @@ func isCandidateLastMileEligible(c Candidate, pool string, cfg Config, now time.
 	}
 	switch pool {
 	case PoolModeClaude:
-		return check(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset)
+		return check(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, lastMileFhMin, c.ClaudeWeeklyReset)
 	case PoolModeBoth:
-		return (check(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset) ||
-			check(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, c.ClaudeWeeklyReset)) &&
-			c.WeeklyFraction >= lastMileWkMin && c.FiveHourFraction >= lastMileFhMin &&
+		return (check(c.WeeklyFraction, c.FiveHourFraction, gemFhMin, c.WeeklyReset) ||
+			check(c.ClaudeWeeklyFraction, c.ClaudeFiveHourFraction, lastMileFhMin, c.ClaudeWeeklyReset)) &&
+			c.WeeklyFraction >= lastMileWkMin && c.FiveHourFraction >= gemFhMin &&
 			c.ClaudeWeeklyFraction >= lastMileWkMin && c.ClaudeFiveHourFraction >= lastMileFhMin
 	default:
-		return check(c.WeeklyFraction, c.FiveHourFraction, c.WeeklyReset)
+		return check(c.WeeklyFraction, c.FiveHourFraction, gemFhMin, c.WeeklyReset)
 	}
 }
 
@@ -450,14 +484,14 @@ func compareCandidatesForPoolWithConfig(a, b Candidate, cfg Config, pool string)
 	return a.Email < b.Email
 }
 
-func isBelowPoolWindowThresholds(wk, fh, cwk, cfh, wkThr, fhThr float64, pool string) bool {
+func isBelowPoolWindowThresholds(wk, fh, cwk, cfh, wkThr, gemFhThr, cldFhThr float64, pool string) bool {
 	switch pool {
 	case PoolModeClaude:
-		return cwk <= wkThr || cfh <= fhThr
+		return cwk <= wkThr || cfh <= cldFhThr
 	case PoolModeBoth:
-		return wk <= wkThr || fh <= fhThr || cwk <= wkThr || cfh <= fhThr
+		return wk <= wkThr || fh <= gemFhThr || cwk <= wkThr || cfh <= cldFhThr
 	default:
-		return wk <= wkThr || fh <= fhThr
+		return wk <= wkThr || fh <= gemFhThr
 	}
 }
 
@@ -466,14 +500,18 @@ func isAboveFallbackFloor(c Candidate, pool string) bool {
 		wkFloor = 0.01
 		fhFloor = 0.02
 	)
+	gemFhFloor := fhFloor
+	if IsFreeWeeklyOnlyGemini(c.Tier, c.WeeklyFraction, c.FiveHourFraction, c.FiveHourReset) {
+		gemFhFloor = wkFloor
+	}
 	switch pool {
 	case PoolModeClaude:
 		return c.ClaudeWeeklyFraction > wkFloor && c.ClaudeFiveHourFraction > fhFloor
 	case PoolModeBoth:
-		return c.WeeklyFraction > wkFloor && c.FiveHourFraction > fhFloor &&
+		return c.WeeklyFraction > wkFloor && c.FiveHourFraction > gemFhFloor &&
 			c.ClaudeWeeklyFraction > wkFloor && c.ClaudeFiveHourFraction > fhFloor
 	default:
-		return c.WeeklyFraction > wkFloor && c.FiveHourFraction > fhFloor
+		return c.WeeklyFraction > wkFloor && c.FiveHourFraction > gemFhFloor
 	}
 }
 
@@ -502,31 +540,6 @@ func BuildAccountViewsForPool(
 	now := time.Now().UTC()
 	out := make([]Candidate, 0, len(creds))
 
-	hasPaidAccount := false
-	for _, c := range creds {
-		em := strings.ToLower(strings.TrimSpace(c.Email))
-		if em == "" {
-			continue
-		}
-		st := strings.ToLower(strings.TrimSpace(c.Status))
-		if st != "" && st != "on" {
-			continue
-		}
-		t := strings.ToUpper(strings.TrimSpace(c.Tier))
-		if q, ok := quotas[em]; ok {
-			if q.IsForbidden || q.TosBlocked {
-				continue
-			}
-			if strings.TrimSpace(q.Tier) != "" {
-				t = strings.ToUpper(strings.TrimSpace(q.Tier))
-			}
-		}
-		if t == "" || tierRank(t) >= 2 {
-			hasPaidAccount = true
-			break
-		}
-	}
-
 	for _, c := range creds {
 		email := strings.ToLower(strings.TrimSpace(c.Email))
 		if email == "" {
@@ -546,12 +559,13 @@ func BuildAccountViewsForPool(
 			tier = "PRO"
 		}
 
+		tierGrp := CanonicalTierGroup(tier)
 		wk := 0.50
 		fh := 0.50
 		cwk := 1.0
 		cfh := 1.0
 		minMod := 0.50
-		if tier == "FREE" || tier == "PRO_TRIAL" {
+		if tierGrp == TierGroupFree || tierGrp == TierGroupTrial {
 			cwk = 0.0
 			cfh = 0.0
 		}
@@ -561,7 +575,7 @@ func BuildAccountViewsForPool(
 			if q.HasClaudeQuota || q.ClaudeWeeklyFraction > 0 || q.ClaudeFiveHourFraction > 0 || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "" {
 				cwk = q.ClaudeWeeklyFraction
 				cfh = q.ClaudeFiveHourFraction
-			} else if tier == "FREE" || tier == "PRO_TRIAL" {
+			} else if tierGrp == TierGroupFree || tierGrp == TierGroupTrial {
 				cwk = 0.0
 				cfh = 0.0
 			}
@@ -613,6 +627,11 @@ func BuildAccountViewsForPool(
 			minThr := math.Min(evalWkThr, evalFhThr)
 			evalWkThr, evalFhThr = minThr, minThr
 		}
+		evalGemFhThr := evalFhThr
+		if hasQ && IsFreeWeeklyOnlyGemini(tier, wk, fh, q.FiveHourReset) {
+			evalGemFhThr = evalWkThr
+		}
+		belowWindowThr := hasQ && isBelowPoolWindowThresholds(wk, fh, cwk, cfh, evalWkThr, evalGemFhThr, evalFhThr, pool)
 
 		switch {
 		case cand.IsActive:
@@ -631,13 +650,17 @@ func BuildAccountViewsForPool(
 		case health != nil && health[email].Status == vault.HealthRevoked:
 			cand.Eligible = false
 			cand.SkipReason = "token_revoked"
-		case tier == "FREE" && hasPaidAccount:
+		case !cfg.IsTierEnabled(tier):
 			cand.Eligible = false
-			cand.SkipReason = "free_tier"
-		case tier == "PRO_TRIAL" && (pool == PoolModeClaude || pool == PoolModeBoth):
+			cand.SkipReason = "tier_disabled"
+		case (tierGrp == TierGroupTrial || tierGrp == TierGroupFree) && !cand.HasClaudeQuota && (pool == PoolModeClaude || pool == PoolModeBoth):
 			cand.Eligible = false
-			cand.SkipReason = "no_claude_on_trial"
-		case hasQ && isBelowPoolWindowThresholds(wk, fh, cwk, cfh, evalWkThr, evalFhThr, pool) && !(cfg.LastMileDrain && !q.FromLiveSummaryOnly && isCandidateLastMileEligible(cand, pool, cfg, now)):
+			if tierGrp == TierGroupFree {
+				cand.SkipReason = "no_claude_on_free"
+			} else {
+				cand.SkipReason = "no_claude_on_trial"
+			}
+		case belowWindowThr && !(cfg.LastMileDrain && !q.FromLiveSummaryOnly && isCandidateLastMileEligible(cand, pool, cfg, now)):
 			cand.Eligible = false
 			cand.SkipReason = "below_threshold"
 		}

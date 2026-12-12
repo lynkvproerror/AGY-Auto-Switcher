@@ -176,12 +176,25 @@ func TestTierDowngrade_DetectionAndStoreSync_AndDisabledAccountQuotaRefresh(t *t
 	if enDrop.Tier != "FREE" {
 		t.Fatalf("expected enabled_drop@example.com Tier=FREE immediately after refresh, got %q", enDrop.Tier)
 	}
-	if enDrop.Eligible || enDrop.SkipReason != "free_tier" {
-		t.Fatalf("expected enabled_drop@example.com to be ineligible (free_tier) when PRO accounts exist, got %+v", enDrop)
+	if !enDrop.Eligible || enDrop.SkipReason != "" {
+		t.Fatalf("expected enabled_drop@example.com (FREE) to remain eligible by default when AllowFree=true (ranked behind PRO), got %+v", enDrop)
 	}
 	if enDrop.HasClaudeQuota || enDrop.ClaudeWeeklyFraction != 0.0 || enDrop.ClaudeFiveHourFraction != 0.0 {
 		t.Fatalf("expected FREE account to report 0%% Claude quota, got %+v", enDrop)
 	}
+	_, _ = cfgStore.Modify(func(cur switcher.Config) switcher.Config {
+		cur.AllowFree = false
+		return cur
+	})
+	for _, c := range eng.Status().Accounts {
+		if c.Email == "enabled_drop@example.com" && (c.Eligible || c.SkipReason != "tier_disabled") {
+			t.Fatalf("expected enabled_drop@example.com to become ineligible (tier_disabled) when AllowFree=false, got %+v", c)
+		}
+	}
+	_, _ = cfgStore.Modify(func(cur switcher.Config) switcher.Config {
+		cur.AllowFree = true
+		return cur
+	})
 
 	disDrop := byEmail["disabled_drop@example.com"]
 	if disDrop.Tier != "FREE" || disDrop.Status != "off" {

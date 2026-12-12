@@ -387,7 +387,7 @@ func (e *Engine) PrimeUntouchedTimers(ctx context.Context, manual bool) (PrimeRe
 			q = fetchedQ
 		}
 
-		if !isPaidEligibleForPrime(q) {
+		if !isPaidEligibleForPrime(q) || !cfg.IsTierEnabled(q.Tier) {
 			rep.SkippedAccounts++
 			continue
 		}
@@ -421,7 +421,7 @@ func (e *Engine) PrimeUntouchedTimers(ctx context.Context, manual bool) (PrimeRe
 				em := strings.ToLower(strings.TrimSpace(cand.Email))
 				c, okCred := credByEmail[em]
 				q, okQ := e.deps.Quotas.Get(em)
-				if !okCred || !okQ || !isPaidEligibleForPrime(q) {
+				if !okCred || !okQ || !isPaidEligibleForPrime(q) || !cfg.IsTierEnabled(q.Tier) {
 					continue
 				}
 				// Only inspect the literal top PreWarm5hCount standby slots at the head of the queue!

@@ -430,6 +430,7 @@ func main() {
 		Store:     vStore,
 		Flow:      flowMgr,
 		Quotas:    quotaStore,
+		Config:    cfgStore,
 		CachePath: filepath.Join(*repoRoot, "logs", "browser_scan_verdicts.json"),
 		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 			return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
@@ -495,12 +496,23 @@ func main() {
 					cur.AutoSwitchEnabled = !cur.AutoSwitchEnabled
 					return cur
 				})
-				if uErr == nil && updated.AutoSwitchEnabled && updated.PreferUltra && swEngine != nil {
-					go func() {
-						uCtx, cancel := context.WithTimeout(watchCtx, 90*time.Second)
-						defer cancel()
-						_, _, _ = swEngine.PromoteToUltraIfPreferred(uCtx)
-					}()
+				if uErr == nil && updated.AutoSwitchEnabled && swEngine != nil {
+					anyTierDisabled := !updated.AllowUltra || !updated.AllowPro || !updated.AllowTrial || !updated.AllowFree
+					needUltra := updated.PreferUltra && updated.AllowUltra
+					if anyTierDisabled || needUltra {
+						go func(checkDisabled, checkUltra bool) {
+							uCtx, cancel := context.WithTimeout(watchCtx, 90*time.Second)
+							defer cancel()
+							if checkDisabled {
+								if evac, _, _ := swEngine.EvacuateIfActiveTierDisabled(uCtx); evac {
+									return
+								}
+							}
+							if checkUltra {
+								_, _, _ = swEngine.PromoteToUltraIfPreferred(uCtx)
+							}
+						}(anyTierDisabled, needUltra)
+					}
 				}
 				return updated.AutoSwitchEnabled, uErr
 			},

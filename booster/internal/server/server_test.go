@@ -2559,3 +2559,536 @@ func TestServer_UISyncStatusAndSystrayStatusEndpoints_AndOutOfSyncWaitResync(t *
 		t.Fatalf("expected instant (<120ms) seeded wait response, took %v ev=%+v", time.Since(t0), ev)
 	}
 }
+
+func TestServer_PerTierTogglesConfigEvacuationAndUI(t *testing.T) {
+	var mu sync.Mutex
+	activeEmail := "pro@example.com"
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, acc := range []struct{ email, tier string }{
+		{"pro@example.com", "PRO"},
+		{"ultra@example.com", "ULTRA"},
+		{"trial@example.com", "PRO_TRIAL"},
+		{"free@example.com", "FREE"},
+	} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: acc.email, AccessToken: "tok-" + acc.email, RefreshToken: "rt-" + acc.email,
+			Expiry: time.Now().Add(time.Hour), Tier: acc.tier, Status: "on",
+		})
+	}
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	_, _ = cfgStore.Modify(func(cur switcher.Config) switcher.Config {
+		cur.PreferUltra = false
+		return cur
+	})
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "pro@example.com", Tier: "PRO", WeeklyFraction: 0.90, FiveHourFraction: 0.90})
+	qs.Set(switcher.AccountQuota{Email: "ultra@example.com", Tier: "ULTRA", WeeklyFraction: 0.95, FiveHourFraction: 0.95})
+	qs.Set(switcher.AccountQuota{Email: "trial@example.com", Tier: "PRO_TRIAL", WeeklyFraction: 0.92, FiveHourFraction: 0.92})
+	qs.Set(switcher.AccountQuota{Email: "free@example.com", Tier: "FREE", WeeklyFraction: 0.88, FiveHourFraction: 0.88})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			activeEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Control Center HTML includes all 4 per-tier toggle inputs and disabled-tier badge text
+	respUI, err := http.Get(ts.URL + "/")
+	if err != nil || respUI.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(respUI.Body)
+	_ = respUI.Body.Close()
+	html := buf.String()
+	for _, needle := range []string{`id="cfgAllowUltra"`, `id="cfgAllowPro"`, `id="cfgAllowTrial"`, `id="cfgAllowFree"`, `tier_disabled`, `Đã tắt gói`} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("expected %q in Control Center HTML", needle)
+		}
+	}
+
+	// 2. GET /api/status reports all 4 tiers enabled by default and free@example.com Eligible=true!
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %v", err)
+	}
+	var stPayload struct {
+		Switcher struct {
+			Config   switcher.Config      `json:"config"`
+			Accounts []switcher.Candidate `json:"accounts"`
+		} `json:"switcher"`
+	}
+	_ = json.NewDecoder(stResp.Body).Decode(&stPayload)
+	_ = stResp.Body.Close()
+	if !stPayload.Switcher.Config.AllowUltra || !stPayload.Switcher.Config.AllowPro || !stPayload.Switcher.Config.AllowTrial || !stPayload.Switcher.Config.AllowFree {
+		t.Fatalf("expected all 4 tiers enabled by default in /api/status, got %+v", stPayload.Switcher.Config)
+	}
+	foundFreeEligible := false
+	for _, a := range stPayload.Switcher.Accounts {
+		if a.Email == "free@example.com" && a.Eligible {
+			foundFreeEligible = true
+		}
+	}
+	if !foundFreeEligible {
+		t.Fatalf("expected free@example.com Eligible=true in /api/status, got %+v", stPayload.Switcher.Accounts)
+	}
+
+	// 3. POST /api/switcher/config disabling ULTRA, PRO, and TRIAL (leaving ONLY FREE enabled) immediately evacuates active pro@example.com onto free@example.com!
+	patchRes, err := http.Post(ts.URL+"/api/switcher/config", "application/json",
+		strings.NewReader(`{"allow_ultra":false,"allow_pro":false,"allow_trial":false,"allow_free":true}`))
+	if err != nil || patchRes.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/config failed: %v %v", patchRes, err)
+	}
+	var updatedCfg switcher.Config
+	_ = json.NewDecoder(patchRes.Body).Decode(&updatedCfg)
+	_ = patchRes.Body.Close()
+	if updatedCfg.AllowUltra || updatedCfg.AllowPro || updatedCfg.AllowTrial || !updatedCfg.AllowFree {
+		t.Fatalf("unexpected updated config: %+v", updatedCfg)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		cur := activeEmail
+		mu.Unlock()
+		if cur == "free@example.com" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	curAfterEvac := activeEmail
+	mu.Unlock()
+	if curAfterEvac != "free@example.com" {
+		t.Fatalf("expected disabling PRO/ULTRA/TRIAL to auto-evacuate active session onto free@example.com, got %q", curAfterEvac)
+	}
+
+	// 4. Manual switch onto disabled PRO tier returns 400 Bad Request
+	swRes, err := http.Post(ts.URL+"/api/switcher/switch", "application/json", strings.NewReader(`{"email":"pro@example.com"}`))
+	if err != nil {
+		t.Fatalf("POST /api/switcher/switch err: %v", err)
+	}
+	_ = swRes.Body.Close()
+	if swRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request switching manually onto disabled PRO tier, got %d", swRes.StatusCode)
+	}
+
+	// 5. Disabling all 4 tiers persists all-false and marks all standby accounts tier_disabled
+	allOffRes, err := http.Post(ts.URL+"/api/switcher/config", "application/json",
+		strings.NewReader(`{"allow_free":false}`))
+	if err != nil || allOffRes.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/config all-off failed: %v %v", allOffRes, err)
+	}
+	_ = json.NewDecoder(allOffRes.Body).Decode(&updatedCfg)
+	_ = allOffRes.Body.Close()
+	if updatedCfg.AllowUltra || updatedCfg.AllowPro || updatedCfg.AllowTrial || updatedCfg.AllowFree {
+		t.Fatalf("expected all 4 tiers false when disabled, got %+v", updatedCfg)
+	}
+	stResp2, _ := http.Get(ts.URL + "/api/status")
+	_ = json.NewDecoder(stResp2.Body).Decode(&stPayload)
+	_ = stResp2.Body.Close()
+	for _, a := range stPayload.Switcher.Accounts {
+		if !a.IsActive && (a.Eligible || a.SkipReason != "tier_disabled") {
+			t.Fatalf("expected non-active account %s to have SkipReason=tier_disabled when all tiers off, got %+v", a.Email, a)
+		}
+	}
+}
+
+func TestServer_HeadlessChromiumDOM_PerTierTogglesRapidClickScanAndViewport430(t *testing.T) {
+	browserBin := findHeadlessChromiumBinary()
+	if browserBin == "" {
+		t.Skip("headless Chromium/Edge binary not found on host; skipping live browser DOM tier toggle E2E test")
+	}
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, acc := range []struct{ email, tier string }{
+		{"active.pro@example.com", "PRO"},
+		{"standby.ultra@example.com", "ULTRA"},
+		{"standby.trial@example.com", "TRIAL"},
+		{"standby.free8@example.com", "FREE"},
+	} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: acc.email, AccessToken: "tok-" + acc.email, RefreshToken: "rt-" + acc.email,
+			Expiry: time.Now().Add(time.Hour), Tier: acc.tier, Status: "on",
+		})
+	}
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+	_, _ = cfgStore.Modify(func(cur switcher.Config) switcher.Config {
+		cur.QuotaThreshold = 0.10       // Giờ 5h <= 10%
+		cur.WeeklyQuotaThreshold = 0.01 // Tuần <= 1%
+		cur.PreferUltra = false
+		cur.AutoPrimeTimers = false
+		return cur
+	})
+
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "active.pro@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.70, FiveHourFraction: 0.70})
+	qs.Set(switcher.AccountQuota{Email: "standby.ultra@example.com", Tier: "ULTRA", ProjectID: "p", WeeklyFraction: 0.90, FiveHourFraction: 0.90})
+	qs.Set(switcher.AccountQuota{Email: "standby.trial@example.com", Tier: "TRIAL", ProjectID: "p", WeeklyFraction: 0.85, FiveHourFraction: 0.85})
+	// FREE weekly-only account at 8% (< 10% 5h threshold, > 1% Weekly threshold)
+	qs.Set(switcher.AccountQuota{Email: "standby.free8@example.com", Tier: "FREE", ProjectID: "p", WeeklyFraction: 0.08, FiveHourFraction: 0.08})
+
+	var mu sync.Mutex
+	activeEmail := "active.pro@example.com"
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			activeEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	// Configure BrowserScanner with 1 previously-skipped high-signal FREE Gmail profile and 1 403 profile
+	writeTestJSON := func(p string, v any) {
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		raw, _ := json.Marshal(v)
+		if wErr := os.WriteFile(p, raw, 0o644); wErr != nil {
+			t.Fatal(wErr)
+		}
+	}
+	chromeUD := filepath.Join(tmp, "ChromeUD")
+	writeTestJSON(filepath.Join(chromeUD, "Local State"), map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 1": map[string]any{"name": "FreeHigh", "user_name": "prev.free@gmail.com"},
+				"Profile 2": map[string]any{"name": "Forbid403", "user_name": "forbid.403@gmail.com"},
+			},
+		},
+	})
+	for _, pd := range []string{"Profile 1", "Profile 2"} {
+		writeTestJSON(filepath.Join(chromeUD, pd, "Preferences"), map[string]any{})
+	}
+	_ = os.WriteFile(filepath.Join(chromeUD, "Profile 1", "History"),
+		[]byte("SQLite format 3 ... https://one.google.com/welcome?g1_landing_page=75&utm_source=gemini ..."), 0o644)
+	verdictPath := filepath.Join(tmp, "verdicts.json")
+	writeTestJSON(verdictPath, map[string]any{
+		"prev.free@gmail.com": map[string]any{
+			"verdict":       "skipped_free",
+			"detected_tier": "FREE",
+			"note":          "Gói FREE — đã tự động bỏ qua, không nạp vào Switcher",
+			"checked_at":    time.Now().Add(-time.Hour).UTC(),
+		},
+		"forbid.403@gmail.com": map[string]any{
+			"verdict":       "skipped_forbidden",
+			"detected_tier": "403",
+			"note":          "403 Không hỗ trợ",
+			"checked_at":    time.Now().Add(-time.Hour).UTC(),
+		},
+	})
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:     vStore,
+		Flow:      flowMgr,
+		Quotas:    qs,
+		Config:    cfgStore,
+		CachePath: verdictPath,
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD, IsDefaultUserData: false},
+		},
+		OpenProfileURL: func(browserscan.BrowserSpec, string, string) error { return nil },
+	})
+	_, _ = sc.Scan(context.Background())
+
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetBrowserScanner(sc)
+	baseHandler := appSrv.Handler()
+
+	var configDelayMs atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/switcher/config" {
+			if d := configDelayMs.Load(); d > 0 {
+				time.Sleep(time.Duration(d) * time.Millisecond)
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 22*time.Second)
+	defer cancel()
+
+	userDataDir, err := os.MkdirTemp("", "agy-headless-tier-dom-*")
+	if err != nil {
+		t.Fatalf("create headless profile dir: %v", err)
+	}
+	var cdp *miniCDPConn
+	cmd := exec.CommandContext(ctx, browserBin,
+		"--headless=new",
+		"--disable-gpu",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-extensions",
+		"--disable-background-networking",
+		"--disable-sync",
+		"--window-size=1120,820",
+		"--remote-debugging-port=0",
+		"--user-data-dir="+userDataDir,
+		ts.URL+"/",
+	)
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(userDataDir)
+		t.Fatalf("launch headless chromium: %v", err)
+	}
+	defer func() {
+		if cdp != nil {
+			_, _ = cdp.call("Browser.close", map[string]any{})
+			cdp.close()
+		}
+		if cmd.Process != nil {
+			_ = exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid)).Run()
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		for i := 0; i < 15; i++ {
+			if os.RemoveAll(userDataDir) == nil {
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}()
+
+	dtPortFile := filepath.Join(userDataDir, "DevToolsActivePort")
+	var cdpPort int
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, rErr := os.ReadFile(dtPortFile); rErr == nil {
+			lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+			if len(lines) >= 1 {
+				if p, pErr := strconv.Atoi(strings.TrimSpace(lines[0])); pErr == nil && p > 0 {
+					cdpPort = p
+					break
+				}
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if cdpPort == 0 || cdpPort == 9222 {
+		t.Fatalf("failed to read isolated non-9222 DevToolsActivePort from %s: got %d", dtPortFile, cdpPort)
+	}
+
+	var pageWS string
+	for time.Now().Before(deadline) {
+		resp, gErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", cdpPort))
+		if gErr == nil {
+			var targets []struct {
+				Type string `json:"type"`
+				URL  string `json:"url"`
+				WS   string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&targets)
+			_ = resp.Body.Close()
+			for _, tg := range targets {
+				if tg.Type == "page" && strings.HasPrefix(tg.URL, ts.URL) && tg.WS != "" {
+					pageWS = tg.WS
+					break
+				}
+			}
+			if pageWS != "" {
+				break
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if pageWS == "" {
+		t.Fatalf("timed out waiting for headless Chromium page target on port %d", cdpPort)
+	}
+
+	cdp, err = dialMiniCDP(ctx, pageWS)
+	if err != nil {
+		t.Fatalf("dialMiniCDP: %v", err)
+	}
+
+	// 1. Verify initial DOM: 1 ULTRA, 1 PRO, 1 TRIAL (raw "TRIAL" alias!), 1 FREE; FREE at 8% Weekly is "✓ Sẵn sàng" (no fake 5h warning);
+	// and Browser Scan shows prev.free@gmail.com with "➕ Nạp gói FREE" & #scanCandidateCount == "1"!
+	var initSnap struct {
+		Ready       bool   `json:"ready"`
+		Counts      string `json:"counts"`
+		FreeRowText string `json:"freeRowText"`
+		TrialRowTxt string `json:"trialRowTxt"`
+		ScanCandCnt string `json:"scanCandCnt"`
+		ScanTblText string `json:"scanTblText"`
+		ProbeDis    bool   `json:"probeDis"`
+	}
+	for attempt := 0; attempt < 40; attempt++ {
+		_ = cdp.evalJSON(`
+			const rows = Array.from(document.querySelectorAll('#accountsTbody tr'));
+			if (rows.length < 4) return { ready: false };
+			if (document.getElementById('toolDrawer') && !document.getElementById('toolDrawer').classList.contains('open')) {
+				openToolDrawer('scan');
+			}
+			const freeRow = rows.find(r => r.innerText.includes('standby.free8@example.com'));
+			const trialRow = rows.find(r => r.innerText.includes('standby.trial@example.com'));
+			return {
+				ready: true,
+				counts: ['tierCntUltra','tierCntPro','tierCntTrial','tierCntFree'].map(id => document.getElementById(id).textContent).join(','),
+				freeRowText: freeRow ? freeRow.innerText : '',
+				trialRowTxt: trialRow ? trialRow.innerText : '',
+				scanCandCnt: document.getElementById('scanCandidateCount').textContent,
+				scanTblText: document.getElementById('browserScanTbody').innerText,
+				probeDis: document.getElementById('btnProbeCandidates').disabled
+			};
+		`, &initSnap)
+		if initSnap.Ready && strings.Contains(initSnap.ScanTblText, "prev.free@gmail.com") {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if initSnap.Counts != "1,1,1,1" {
+		t.Fatalf("expected tier counts 1,1,1,1 (including raw TRIAL alias), got %q", initSnap.Counts)
+	}
+	if !strings.Contains(initSnap.TrialRowTxt, "TRIAL") {
+		t.Fatalf("expected raw TRIAL row to render ◐ TRIAL badge, got %q", initSnap.TrialRowTxt)
+	}
+	if !strings.Contains(initSnap.FreeRowText, "Sẵn sàng") || !strings.Contains(initSnap.FreeRowText, "Chu kỳ Tuần (không chia bình 5h)") || strings.Contains(initSnap.FreeRowText, "Chạm ngưỡng 5h") {
+		t.Fatalf("expected FREE 8%% Weekly row to render 'Sẵn sàng' + weekly-only caption without false 5h warning, got:\n%s", initSnap.FreeRowText)
+	}
+	if initSnap.ScanCandCnt != "1" || initSnap.ProbeDis || !strings.Contains(initSnap.ScanTblText, "➕ Nạp gói FREE") {
+		t.Fatalf("expected Browser Scan drawer to surface prev.free@gmail.com with '➕ Nạp gói FREE' and enabled probe button, got %+v", initSnap)
+	}
+
+	// 2. Rapidly click all 4 tier toggle chips OFF in sequence while POST /api/switcher/config has 180ms server latency:
+	// configSaveQueued MUST coalesce and persist all 4 false without losing rapid clicks, #tierAllOffWarn must become visible,
+	// and prev.free@gmail.com must automatically hide from Browser Scan!
+	configDelayMs.Store(180)
+	if err := cdp.evalJSON(`
+		document.getElementById('tileAllowUltra').click();
+		document.getElementById('tileAllowPro').click();
+		document.getElementById('tileAllowTrial').click();
+		document.getElementById('tileAllowFree').click();
+		return true;
+	`, nil); err != nil {
+		t.Fatalf("rapid click all 4 tier chips off: %v", err)
+	}
+
+	var allOffDOM struct {
+		WarnVisible bool   `json:"warnVisible"`
+		States      string `json:"states"`
+		TableText   string `json:"tableText"`
+		ScanCandCnt string `json:"scanCandCnt"`
+		ScanTblText string `json:"scanTblText"`
+	}
+	waitDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		_ = cdp.evalJSON(`
+			return {
+				warnVisible: document.getElementById('tierAllOffWarn').classList.contains('visible'),
+				states: ['ttStateUltra','ttStatePro','ttStateTrial','ttStateFree'].map(id => document.getElementById(id).textContent).join(','),
+				tableText: document.getElementById('accountsTbody').innerText,
+				scanCandCnt: document.getElementById('scanCandidateCount').textContent,
+				scanTblText: document.getElementById('browserScanTbody').innerText
+			};
+		`, &allOffDOM)
+		saved := cfgStore.Get()
+		if !saved.AllowUltra && !saved.AllowPro && !saved.AllowTrial && !saved.AllowFree &&
+			allOffDOM.WarnVisible && strings.Contains(allOffDOM.TableText, "Đã tắt gói FREE") &&
+			!strings.Contains(allOffDOM.ScanTblText, "prev.free@gmail.com") {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	savedAllOff := cfgStore.Get()
+	if savedAllOff.AllowUltra || savedAllOff.AllowPro || savedAllOff.AllowTrial || savedAllOff.AllowFree {
+		t.Fatalf("RAPID CLICK RACE BUG: expected all 4 tiers persisted false in ConfigStore, got %+v", savedAllOff)
+	}
+	if !allOffDOM.WarnVisible || allOffDOM.States != "✕,✕,✕,✕" {
+		t.Fatalf("expected #tierAllOffWarn visible and states ✕,✕,✕,✕, got %+v", allOffDOM)
+	}
+	if allOffDOM.ScanCandCnt != "0" || strings.Contains(allOffDOM.ScanTblText, "prev.free@gmail.com") {
+		t.Fatalf("expected prev.free@gmail.com hidden from Browser Scan when FREE toggled off, got %+v", allOffDOM)
+	}
+
+	// 3. Re-enable ONLY FREE (#tileAllowFree.click()) -> active.pro@example.com auto-evacuates onto standby.free8@example.com
+	// and fast-polling updates the live DOM active label to standby.free8@example.com!
+	configDelayMs.Store(0)
+	if err := cdp.evalJSON(`document.getElementById('tileAllowFree').click(); return true;`, nil); err != nil {
+		t.Fatalf("click tileAllowFree on: %v", err)
+	}
+	var afterFreeOn struct {
+		ActiveLabel string `json:"activeLabel"`
+		ActivePill  string `json:"activePill"`
+		WarnVisible bool   `json:"warnVisible"`
+	}
+	evacDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(evacDeadline) {
+		_ = cdp.evalJSON(`
+			return {
+				activeLabel: document.getElementById('activeEmailLabel').textContent,
+				activePill: document.getElementById('activeQuotaPills').innerText,
+				warnVisible: document.getElementById('tierAllOffWarn').classList.contains('visible')
+			};
+		`, &afterFreeOn)
+		if afterFreeOn.ActiveLabel == "standby.free8@example.com" {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if afterFreeOn.ActiveLabel != "standby.free8@example.com" || afterFreeOn.WarnVisible {
+		t.Fatalf("expected active session evacuated onto standby.free8@example.com and warning cleared, got %+v", afterFreeOn)
+	}
+	if strings.Contains(afterFreeOn.ActivePill, "Giờ (5h)") || !strings.Contains(afterFreeOn.ActivePill, "Tuần 8.0%") {
+		t.Fatalf("expected active FREE pill to show 'Tuần 8.0%%' without misleading 'Giờ (5h)', got %q", afterFreeOn.ActivePill)
+	}
+
+	// 4. Verify narrow mobile viewport (<480px: 430x820) flex-wrap layout of #tierAllowBar without horizontal clipping
+	_, err = cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": 430, "height": 820, "deviceScaleFactor": 1, "mobile": false,
+	})
+	if err != nil {
+		t.Fatalf("setDeviceMetricsOverride(430x820): %v", err)
+	}
+	var tierBarLayout struct {
+		Clipped bool `json:"clipped"`
+	}
+	if err := cdp.evalJSON(`
+		const bar = document.getElementById('tierAllowBar').getBoundingClientRect();
+		const chips = Array.from(document.querySelectorAll('#tierAllowBar .tier-toggle-chip'));
+		const clipped = chips.some(ch => {
+			const r = ch.getBoundingClientRect();
+			return r.right > bar.right + 2 || r.left < bar.left - 2;
+		});
+		return { clipped };
+	`, &tierBarLayout); err != nil {
+		t.Fatalf("evalJSON 430px tierAllowBar layout: %v", err)
+	}
+	if tierBarLayout.Clipped {
+		t.Fatalf("expected zero horizontal chip clipping inside #tierAllowBar at 430px viewport")
+	}
+}

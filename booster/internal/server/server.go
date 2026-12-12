@@ -352,6 +352,10 @@ func (s *Server) Handler() http.Handler {
 			LowCreditsThreshold    *int     `json:"low_credits_threshold"`
 			PreferHighWeekly       *bool    `json:"prefer_high_weekly"`
 			PreferUltra            *bool    `json:"prefer_ultra"`
+			AllowUltra             *bool    `json:"allow_ultra"`
+			AllowPro               *bool    `json:"allow_pro"`
+			AllowTrial             *bool    `json:"allow_trial"`
+			AllowFree              *bool    `json:"allow_free"`
 			SmartBurnRate          *bool    `json:"smart_burn_rate"`
 			LastMileDrain          *bool    `json:"last_mile_drain"`
 			QuotaPoolMode          *string  `json:"quota_pool_mode"`
@@ -390,6 +394,22 @@ func (s *Server) Handler() http.Handler {
 			if patch.PreferUltra != nil {
 				cur.PreferUltra = *patch.PreferUltra
 			}
+			if patch.AllowUltra != nil {
+				cur.AllowUltra = *patch.AllowUltra
+				cur.TiersConfigured = true
+			}
+			if patch.AllowPro != nil {
+				cur.AllowPro = *patch.AllowPro
+				cur.TiersConfigured = true
+			}
+			if patch.AllowTrial != nil {
+				cur.AllowTrial = *patch.AllowTrial
+				cur.TiersConfigured = true
+			}
+			if patch.AllowFree != nil {
+				cur.AllowFree = *patch.AllowFree
+				cur.TiersConfigured = true
+			}
 			if patch.SmartBurnRate != nil {
 				cur.SmartBurnRate = *patch.SmartBurnRate
 			}
@@ -417,12 +437,24 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		if updated.AutoSwitchEnabled && updated.PreferUltra && s.switcherEngine != nil {
-			go func() {
-				uCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-				defer cancel()
-				_, _, _ = s.switcherEngine.PromoteToUltraIfPreferred(uCtx)
-			}()
+		if updated.AutoSwitchEnabled && s.switcherEngine != nil {
+			anyTierDisabled := !updated.AllowUltra || !updated.AllowPro || !updated.AllowTrial || !updated.AllowFree
+			needUltraPromo := updated.PreferUltra && updated.AllowUltra
+			if anyTierDisabled || needUltraPromo {
+				go func(checkDisabled, checkUltra bool) {
+					uCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+					defer cancel()
+					if checkDisabled {
+						evac, _, _ := s.switcherEngine.EvacuateIfActiveTierDisabled(uCtx)
+						if evac {
+							return
+						}
+					}
+					if checkUltra {
+						_, _, _ = s.switcherEngine.PromoteToUltraIfPreferred(uCtx)
+					}
+				}(anyTierDisabled, needUltraPromo)
+			}
 		}
 		writeJSON(w, http.StatusOK, updated)
 	})
@@ -932,7 +964,7 @@ func (s *Server) Handler() http.Handler {
 			targets = s.browserScanner.CandidateEmailsBySignal(includeMedium)
 		}
 		if len(targets) == 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Không còn ứng viên nghi vấn Pro nào chưa kiểm tra"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Không còn ứng viên khả dụng nào (theo các loại gói đang BẬT) chưa kiểm tra"})
 			return
 		}
 		launched, err := s.browserScanner.ProbeEmails(targets, req.ProxyURL)

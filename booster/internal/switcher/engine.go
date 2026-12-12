@@ -128,11 +128,12 @@ type Engine struct {
 	pinnedEmail         string
 	pinnedBySwitcher    bool
 	lastOnboardingEmail string
-	refreshDone         int
-	refreshTotal        int
-	events              []SwitchEvent
-	freeConfirmInFlight map[string]uint64
-	freeConfirmedReady  map[string]bool
+	refreshDone           int
+	refreshTotal          int
+	events                []SwitchEvent
+	freeConfirmInFlight   map[string]uint64
+	freeConfirmedReady    map[string]bool
+	observedPaidInSession map[string]bool
 }
 
 // NewEngine constructs a Pure-Go Switcher Engine with production defaults for any omitted OS callbacks.
@@ -188,15 +189,28 @@ func NewEngine(deps EngineDeps) *Engine {
 	if !hasMockedOS && deps.DismissOnboarding == nil {
 		deps.DismissOnboarding = DismissOnboardingModal
 	}
-	return &Engine{
-		deps:                deps,
-		state:               StateIdle,
-		statusMsg:           "Sẵn sàng tự động luân chuyển",
-		switchSeq:           1,
-		lastResetRefresh:    make(map[string]time.Time),
-		freeConfirmInFlight: make(map[string]uint64),
-		freeConfirmedReady:  make(map[string]bool),
+	eng := &Engine{
+		deps:                  deps,
+		state:                 StateIdle,
+		statusMsg:             "Sẵn sàng tự động luân chuyển",
+		switchSeq:             1,
+		lastResetRefresh:      make(map[string]time.Time),
+		freeConfirmInFlight:   make(map[string]uint64),
+		freeConfirmedReady:    make(map[string]bool),
+		observedPaidInSession: make(map[string]bool),
 	}
+	if deps.Store != nil {
+		if creds, err := deps.Store.ListAccountCredentials(); err == nil {
+			for _, c := range creds {
+				em := strings.ToLower(strings.TrimSpace(c.Email))
+				t := strings.ToUpper(strings.TrimSpace(c.Tier))
+				if em != "" && t != "" && t != "FREE" {
+					eng.observedPaidInSession[em] = true
+				}
+			}
+		}
+	}
+	return eng
 }
 
 func (e *Engine) setState(state string, msg string, lastErr string) {
@@ -304,12 +318,21 @@ func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchRe
 	activeEmail, activePool := e.currentActiveContext()
 	target := strings.ToLower(strings.TrimSpace(targetEmail))
 
-	// Guard against manually switching onto a disabled ("off") account!
+	// Guard against manually switching onto a disabled ("off") account or a disabled subscription tier!
 	if target != "" && e.deps.Store != nil {
-		if existingCred, gErr := e.deps.Store.GetAccountCredential(target); gErr == nil && strings.EqualFold(existingCred.Status, "off") {
-			err := fmt.Errorf("tài khoản %s đang ở trạng thái TẮT (hãy bấm Bật trước khi chuyển)", target)
-			e.setState(StateIdle, err.Error(), err.Error())
-			return SwitchResult{}, err
+		if existingCred, gErr := e.deps.Store.GetAccountCredential(target); gErr == nil {
+			if strings.EqualFold(existingCred.Status, "off") {
+				err := fmt.Errorf("tài khoản %s đang ở trạng thái TẮT (hãy bấm Bật trước khi chuyển)", target)
+				e.setState(StateIdle, err.Error(), err.Error())
+				return SwitchResult{}, err
+			}
+			resolvedTier := e.resolveAccountTier(target)
+			if e.deps.Config != nil && !e.deps.Config.Get().IsTierEnabled(resolvedTier) {
+				grp := CanonicalTierGroup(resolvedTier)
+				err := fmt.Errorf("loại gói %s của %s đang TẮT trong cấu hình (hãy bật lại gói %s trước khi chuyển)", grp, target, grp)
+				e.setState(StateIdle, err.Error(), err.Error())
+				return SwitchResult{}, err
+			}
 		}
 	}
 
@@ -369,6 +392,116 @@ func (e *Engine) RemoveAccountQuota(email string) {
 	if e.deps.Quotas.Delete(email) {
 		_ = e.deps.Quotas.SaveToDisk()
 	}
+}
+
+func (e *Engine) resolveAccountTier(email string) string {
+	em := strings.ToLower(strings.TrimSpace(email))
+	if em == "" {
+		return "PRO"
+	}
+	if e != nil && e.deps.Quotas != nil {
+		if q, ok := e.deps.Quotas.Get(em); ok && strings.TrimSpace(q.Tier) != "" {
+			return strings.ToUpper(strings.TrimSpace(q.Tier))
+		}
+	}
+	if e != nil && e.deps.Store != nil {
+		if cred, err := e.deps.Store.GetAccountCredential(em); err == nil && strings.TrimSpace(cred.Tier) != "" {
+			return strings.ToUpper(strings.TrimSpace(cred.Tier))
+		}
+	}
+	return "PRO"
+}
+
+// EvacuateIfActiveTierDisabled safely evacuates the currently running Antigravity IDE session onto the #1 ranked
+// enabled-tier backup candidate whenever the active account's subscription tier group has been toggled OFF in Config.
+func (e *Engine) EvacuateIfActiveTierDisabled(ctx context.Context) (bool, string, error) {
+	if e == nil || e.deps.Config == nil || e.deps.Store == nil {
+		return false, "", nil
+	}
+	if !e.autoMu.TryLock() {
+		return false, "", nil
+	}
+	defer e.autoMu.Unlock()
+
+	activeEmail, curPool := e.currentActiveContext()
+	activeEmail = strings.ToLower(strings.TrimSpace(activeEmail))
+	if activeEmail == "" {
+		return false, "", nil
+	}
+	activeTier := e.resolveAccountTier(activeEmail)
+	if CanonicalTierGroup(activeTier) == TierGroupFree {
+		if sum := e.deps.QueryActiveSummary(); sum != nil && strings.EqualFold(strings.TrimSpace(sum.Email), activeEmail) {
+			if ClassifyLivePaidTier(sum.UserTierName, sum.UserTierID) != "" || sum.HasClaudeQuota {
+				e.updateActiveQuotaSummaryIfManaged(sum)
+				return false, "", nil
+			}
+		}
+		if q, hasQ := e.deps.Quotas.Get(activeEmail); hasQ && q.HasClaudeQuota {
+			return false, "", nil
+		}
+		if !e.deps.Config.Get().IsTierEnabled(activeTier) {
+			e.stateMu.RLock()
+			wasPaid := e.observedPaidInSession[activeEmail]
+			e.stateMu.RUnlock()
+			if wasPaid {
+				qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
+				n, rErr := e.RefreshQuotas(qCtx, activeEmail)
+				cancelQ()
+				confirmedFree := false
+				if (rErr == nil && n > 0) || errors.Is(rErr, ErrQuotaForbidden) {
+					if qAfter, okAfter := e.deps.Quotas.Get(activeEmail); okAfter && CanonicalTierGroup(qAfter.Tier) == TierGroupFree && !qAfter.HasClaudeQuota {
+						confirmedFree = true
+					}
+				}
+				if !confirmedFree {
+					return false, "", nil
+				}
+			}
+		}
+	}
+	if e.deps.Config.Get().IsTierEnabled(activeTier) {
+		return false, "", nil
+	}
+
+	ranked, err := e.rankCandidates(activeEmail, curPool)
+	if err != nil || len(ranked) == 0 {
+		return false, "", nil
+	}
+
+	e.stateMu.Lock()
+	if strings.EqualFold(e.pinnedEmail, activeEmail) {
+		e.pinnedEmail = ""
+		e.pinnedBySwitcher = false
+	}
+	e.stateMu.Unlock()
+
+	if e.deps.HotSwapLS == nil {
+		if err := e.waitAutoIdleIfBusy(ctx, "tier_disabled_evacuation"); err != nil {
+			return false, "", err
+		}
+	}
+
+	e.switchMu.Lock()
+	defer e.switchMu.Unlock()
+
+	nowActive, nowPool := e.currentActiveContext()
+	nowActive = strings.ToLower(strings.TrimSpace(nowActive))
+	if nowActive == "" {
+		return false, "", nil
+	}
+	nowTier := e.resolveAccountTier(nowActive)
+	if e.deps.Config.Get().IsTierEnabled(nowTier) {
+		return false, nowActive, nil
+	}
+	cred, prepErr := e.selectAndPrepareCandidate(ctx, nowActive, nowPool)
+	if prepErr != nil {
+		return false, "", prepErr
+	}
+	res, swErr := e.executePreparedSwitchLocked(ctx, nowActive, cred, "auto", "tier_disabled_evacuation")
+	if swErr != nil {
+		return false, "", swErr
+	}
+	return true, res.ToEmail, nil
 }
 
 // EvacuateIfActiveDisabled clears any pinned reference to disabledEmail and, if disabledEmail is currently
@@ -455,13 +588,21 @@ func (e *Engine) EvacuateIfActiveDowngraded(ctx context.Context, downgradedEmail
 	if q, hasQ := e.deps.Quotas.Get(target); hasQ && (!strings.EqualFold(strings.TrimSpace(q.Tier), "FREE") || q.HasClaudeQuota) {
 		return false, "", nil
 	}
+	// Once 2 consecutive Cloud Code polls (with zero live language_server contradiction) confirm FREE,
+	// clear observedPaidInSession up front so WatchLoop never loops in an infinite 3s RefreshQuotas storm
+	// when no above-threshold paid backup is currently available.
+	e.stateMu.Lock()
+	delete(e.observedPaidInSession, target)
+	e.stateMu.Unlock()
+
 	ranked, err := e.rankCandidates(target, curPool)
 	if err != nil || len(ranked) == 0 {
 		return false, "", nil
 	}
 	hasPaidCand := false
+	freeAllowed := e.deps.Config == nil || e.deps.Config.Get().IsTierEnabled(TierGroupFree)
 	for _, r := range ranked {
-		if tierRank(r.Tier) >= 2 {
+		if tierRank(r.Tier) >= 2 && (!freeAllowed || r.SkipReason == "") {
 			hasPaidCand = true
 			break
 		}
@@ -890,6 +1031,9 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 	e.switchSeq++
 	e.pinnedEmail = targetEmail
 	e.pinnedBySwitcher = true
+	if CanonicalTierGroup(e.resolveAccountTier(targetEmail)) == TierGroupFree {
+		delete(e.observedPaidInSession, targetEmail)
+	}
 	delete(e.freeConfirmInFlight, targetEmail)
 	delete(e.freeConfirmedReady, targetEmail)
 	if fromNorm != "" {
@@ -1072,6 +1216,14 @@ func (e *Engine) syncAccountTierToStore(cred vault.StoredCredential, q AccountQu
 	liveTier := strings.ToUpper(strings.TrimSpace(q.Tier))
 	if !q.TierVerified {
 		liveTier = strings.ToUpper(strings.TrimSpace(cred.Tier))
+	}
+	if liveTier != "" && liveTier != "FREE" {
+		em := strings.ToLower(strings.TrimSpace(cred.Email))
+		if em != "" {
+			e.stateMu.Lock()
+			e.observedPaidInSession[em] = true
+			e.stateMu.Unlock()
+		}
 	}
 	liveProj := strings.TrimSpace(q.ProjectID)
 	if liveTier == "" && liveProj == "" {
@@ -1501,6 +1653,10 @@ func ComputePoolWindowThresholds(
 		}
 	}
 
+	if hasQuota && effectivePool == PoolModeGemini && IsFreeWeeklyOnlyGemini(tier, quota.WeeklyFraction, quota.FiveHourFraction, quota.FiveHourReset) {
+		return weeklyThreshold, weeklyThreshold
+	}
+
 	if isUltraTier(tier) {
 		ultraConc := math.Min(0.02, concurrencyHeadroom*0.25)
 		ultraCtx := math.Min(0.02, ctxExtra*0.20)
@@ -1606,9 +1762,18 @@ func EvaluateAutoSwitchTriggerWithContext(
 		return v, has
 	}
 
-	evalWindowed := func(wkFrac, fhFrac float64, hasBucket bool, sumFrac float64, hasSum bool) (bool, string, float64, float64) {
+	evalWindowed := func(wkFrac, fhFrac float64, hasBucket bool, weeklyOnly bool, sumFrac float64, hasSum bool) (bool, string, float64, float64) {
 		if hasBucket {
 			effWk, effFh := wkFrac, fhFrac
+			if weeklyOnly {
+				if hasSum && sumFrac < effWk {
+					effWk = sumFrac
+				}
+				if effWk <= wkThr {
+					return true, "Tuần", effWk, wkThr
+				}
+				return false, "", 0, 0
+			}
 			if hasSum {
 				// GetUserStatus reports a single min(weekly, 5h) per model. Because the 5h bucket capacity is ~3x-5x smaller
 				// than the 7-day Weekly bucket, 5h burns ~4x faster per token than Weekly and can overtake Weekly as min(wk, 5h)
@@ -1632,6 +1797,12 @@ func EvaluateAutoSwitchTriggerWithContext(
 			return false, "", 0, 0
 		}
 		if hasSum {
+			if weeklyOnly {
+				if sumFrac <= wkThr {
+					return true, "Tuần", sumFrac, wkThr
+				}
+				return false, "", 0, 0
+			}
 			if cfg.WeeklyQuotaThreshold > 0 {
 				minThr := math.Min(wkThr, fhThr)
 				if sumFrac <= minThr {
@@ -1652,11 +1823,13 @@ func EvaluateAutoSwitchTriggerWithContext(
 		return false, "", 0, 0
 	}
 
+	gemWeeklyOnly := hasQuota && IsFreeWeeklyOnlyGemini(tier, quota.WeeklyFraction, quota.FiveHourFraction, quota.FiveHourReset)
+
 	switch effectivePool {
 	case PoolModeClaude:
 		sFrac, hasS := extractSumClaude()
 		hasCldBucket := (hasCloudBuckets && quota.HasClaudeQuota) || (!hasS && hasQuota && !quota.FromLiveSummaryOnly)
-		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, sFrac, hasS); trig {
+		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, false, sFrac, hasS); trig {
 			return effectivePool, fmt.Sprintf("quota Claude·GPT %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	case PoolModeBoth:
@@ -1665,7 +1838,7 @@ func EvaluateAutoSwitchTriggerWithContext(
 			sGem, hasSGem = sum.GeminiMinFraction, true
 		}
 		hasGemBucket := hasCloudBuckets || (!hasSGem && hasQuota && !quota.FromLiveSummaryOnly)
-		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, sGem, hasSGem); trig {
+		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, gemWeeklyOnly, sGem, hasSGem); trig {
 			return effectivePool, fmt.Sprintf("quota Gemini/Claude %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 		sCld, hasSCld := falseFraction(0, false)
@@ -1673,13 +1846,13 @@ func EvaluateAutoSwitchTriggerWithContext(
 			sCld, hasSCld = sum.ClaudeMinFraction, true
 		}
 		hasCldBucket := (hasCloudBuckets && quota.HasClaudeQuota) || (!hasSCld && hasQuota && !quota.FromLiveSummaryOnly && sum == nil)
-		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, sCld, hasSCld); trig {
+		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, false, sCld, hasSCld); trig {
 			return effectivePool, fmt.Sprintf("quota Gemini/Claude %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	default: // PoolModeGemini
 		sGem, hasSGem := extractSumGemini()
 		hasGemBucket := hasCloudBuckets || (!hasSGem && hasQuota && !quota.FromLiveSummaryOnly)
-		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, sGem, hasSGem); trig {
+		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, gemWeeklyOnly, sGem, hasSGem); trig {
 			return effectivePool, fmt.Sprintf("quota Gemini %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	}
@@ -1850,7 +2023,7 @@ func (e *Engine) FindProactiveUltraCandidate(
 	maxCtxTokens int,
 ) (Candidate, bool) {
 	cfg := e.deps.Config.Get()
-	if !cfg.AutoSwitchEnabled || !cfg.PreferUltra {
+	if !cfg.AutoSwitchEnabled || !cfg.PreferUltra || !cfg.IsTierEnabled(TierGroupUltra) {
 		return Candidate{}, false
 	}
 	actNorm := strings.ToLower(strings.TrimSpace(activeEmail))
@@ -1936,7 +2109,7 @@ func (e *Engine) PromoteToUltraIfPreferred(ctx context.Context) (bool, string, e
 		return false, "", nil
 	}
 	cfg := e.deps.Config.Get()
-	if !cfg.AutoSwitchEnabled || !cfg.PreferUltra {
+	if !cfg.AutoSwitchEnabled || !cfg.PreferUltra || !cfg.IsTierEnabled(TierGroupUltra) {
 		return false, "", nil
 	}
 	if !e.autoMu.TryLock() {
@@ -2039,11 +2212,13 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	}
 
 	cred, err := e.deps.Store.GetAccountCredential(pinned)
-	if err != nil || strings.TrimSpace(cred.AccessToken) == "" || strings.EqualFold(cred.Status, "off") {
-		if err == nil && strings.EqualFold(cred.Status, "off") {
+	pinnedTierDisabled := e.deps.Config != nil && e.deps.Config.Get().AutoSwitchEnabled && !e.deps.Config.Get().IsTierEnabled(e.resolveAccountTier(pinned))
+	if err != nil || strings.TrimSpace(cred.AccessToken) == "" || strings.EqualFold(cred.Status, "off") || pinnedTierDisabled {
+		if (err == nil && strings.EqualFold(cred.Status, "off")) || pinnedTierDisabled {
 			e.stateMu.Lock()
 			if strings.EqualFold(e.pinnedEmail, pinned) {
 				e.pinnedEmail = ""
+				e.pinnedBySwitcher = false
 			}
 			e.stateMu.Unlock()
 		}
@@ -2209,17 +2384,31 @@ func (e *Engine) Run(ctx context.Context) {
 						continue
 					}
 				}
-				// If the currently running IDE account downgraded to FREE while AutoSwitchEnabled is ON, require 2 consecutive
-				// independent Cloud Code polls confirming FREE (and zero contradiction from live language_server userTier / Claude quota)
-				// before evacuating to PRO/ULTRA!
-				if e.deps.Config.Get().AutoSwitchEnabled {
+				// Active-account tier enforcement while AutoSwitchEnabled is ON:
+				// - When FREE tier is ALLOWED (default), active FREE sessions are never forcibly evacuated.
+				// - When FREE tier is DISABLED (!curCfg.IsTierEnabled(TierGroupFree)), require 2 consecutive independent Cloud Code
+				//   polls confirming FREE (with zero contradiction from live language_server userTier / Claude quota) before evacuating.
+				// - When ULTRA / PRO / TRIAL tier is DISABLED while an account of that tier is active, evacuate onto an enabled-tier backup.
+				curCfg := e.deps.Config.Get()
+				if curCfg.AutoSwitchEnabled {
 					emNorm := strings.ToLower(strings.TrimSpace(sum.Email))
 					livePaid := ClassifyLivePaidTier(sum.UserTierName, sum.UserTierID)
 					actQ, qOK := e.deps.Quotas.Get(emNorm)
 					e.stateMu.RLock()
 					manualGrace := e.lastSwitchMode == "manual" && !e.lastSwitchedAt.IsZero() && time.Since(e.lastSwitchedAt) < 15*time.Second
+					wasPaidInSession := e.observedPaidInSession[emNorm]
 					e.stateMu.RUnlock()
-					if !manualGrace && qOK && strings.EqualFold(actQ.Tier, "FREE") && livePaid == "" && !sum.HasClaudeQuota && !actQ.HasClaudeQuota {
+					if livePaid != "" {
+						e.stateMu.Lock()
+						e.observedPaidInSession[emNorm] = true
+						e.stateMu.Unlock()
+					}
+					activeTier := e.resolveAccountTier(emNorm)
+					if livePaid != "" {
+						activeTier = livePaid
+					}
+					shouldGuardFreeActive := !curCfg.IsTierEnabled(TierGroupFree) || wasPaidInSession
+					if shouldGuardFreeActive && !manualGrace && qOK && strings.EqualFold(actQ.Tier, "FREE") && livePaid == "" && !sum.HasClaudeQuota && !actQ.HasClaudeQuota {
 						e.stateMu.Lock()
 						curSeq := e.switchSeq
 						confirmed := e.freeConfirmedReady[emNorm]
@@ -2242,6 +2431,8 @@ func (e *Engine) Run(ctx context.Context) {
 							continue
 						}
 						if !inFlight {
+							lastActivePollEmail = sum.Email
+							lastActiveQuotaPoll = time.Now()
 							go func(targetEm string, seqSnap uint64) {
 								qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
 								n, rErr := e.RefreshQuotas(qCtx, targetEm)
@@ -2266,10 +2457,20 @@ func (e *Engine) Run(ctx context.Context) {
 								e.stateMu.Unlock()
 							}(emNorm, curSeq)
 						}
-					} else if emNorm != "" {
-						e.stateMu.Lock()
-						delete(e.freeConfirmedReady, emNorm)
-						e.stateMu.Unlock()
+					} else {
+						if emNorm != "" {
+							e.stateMu.Lock()
+							delete(e.freeConfirmedReady, emNorm)
+							e.stateMu.Unlock()
+						}
+						if !manualGrace && CanonicalTierGroup(activeTier) != TierGroupFree && !curCfg.IsTierEnabled(activeTier) {
+							go func() {
+								evCtx, cancelEv := context.WithTimeout(ctx, 90*time.Second)
+								defer cancelEv()
+								_, _, _ = e.EvacuateIfActiveTierDisabled(evCtx)
+							}()
+							continue
+						}
 					}
 				}
 			}
@@ -2400,6 +2601,25 @@ func (e *Engine) VerifyAndHydrateImportedAccount(ctx context.Context, acc oauthf
 		if q.Tier != "PRO" && q.Tier != "ULTRA" {
 			e.deps.Quotas.Delete(acc.Email)
 			return false, "Gói " + q.Tier + " — đã tự động bỏ qua", nil
+		}
+		if e.deps.Config != nil && !e.deps.Config.Get().IsTierEnabled(q.Tier) {
+			e.deps.Quotas.Delete(acc.Email)
+			return false, "Gói " + CanonicalTierGroup(q.Tier) + " đang TẮT — đã tự động bỏ qua", nil
+		}
+	} else {
+		hasResolvedTier := (qErr == nil || errors.Is(qErr, ErrQuotaForbidden)) && strings.TrimSpace(q.Tier) != ""
+		if hasResolvedTier && e.deps.Config != nil && !e.deps.Config.Get().IsTierEnabled(q.Tier) {
+			e.deps.Quotas.Delete(acc.Email)
+			return false, "Gói " + CanonicalTierGroup(q.Tier) + " đang TẮT — đã tự động bỏ qua", nil
+		}
+		if errors.Is(qErr, ErrQuotaForbidden) {
+			if q.Status == "VerifyRequired" {
+				e.deps.Quotas.Set(q)
+				_ = e.deps.Quotas.SaveToDisk()
+				return true, q.Tier, nil
+			}
+			e.deps.Quotas.Delete(acc.Email)
+			return false, "403 Không có quyền truy cập Cloud Code — đã tự động bỏ qua", nil
 		}
 	}
 

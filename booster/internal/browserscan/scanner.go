@@ -66,22 +66,65 @@ type cachedVerdict struct {
 
 // ScannerConfig configures the local browser profile discovery and tier-filtered OAuth verifier.
 type ScannerConfig struct {
-	Store            *vault.MultiStore
-	Flow             *oauthflow.Manager
-	Quotas           *switcher.QuotaStore
-	CachePath        string
-	AuxDirs          []string
+	Store                 *vault.MultiStore
+	Flow                  *oauthflow.Manager
+	Quotas                *switcher.QuotaStore
+	Config                *switcher.ConfigStore
+	CachePath             string
+	AuxDirs               []string
 	CustomBrowsers        []BrowserSpec
 	AllowHostDevToolsPort bool
 	IncludeWorkspace      bool
-	Refresher        switcher.TokenRefresher
-	OpenProfileURL   func(spec BrowserSpec, profileDir string, targetURL string) error
+	Refresher             switcher.TokenRefresher
+	OpenProfileURL        func(spec BrowserSpec, profileDir string, targetURL string) error
 }
 
 // IsPersonalGmail returns true if email belongs to consumer @gmail.com or @googlemail.com.
 func IsPersonalGmail(email string) bool {
 	em := strings.ToLower(strings.TrimSpace(email))
 	return strings.HasSuffix(em, "@gmail.com") || strings.HasSuffix(em, "@googlemail.com")
+}
+
+func (sc *Scanner) isTierAllowed(tier string) bool {
+	t := strings.ToUpper(strings.TrimSpace(tier))
+	if sc == nil || sc.cfg.Config == nil {
+		return t == "PRO" || t == "ULTRA"
+	}
+	if t == "" {
+		t = "FREE"
+	}
+	return sc.cfg.Config.Get().IsTierEnabled(t)
+}
+
+func (sc *Scanner) isCandidateCurrentlySkipped(verdict string, detectedTier string) bool {
+	switch verdict {
+	case "skipped_forbidden":
+		return true
+	case "skipped_free":
+		t := strings.TrimSpace(detectedTier)
+		if t == "" {
+			t = "FREE"
+		}
+		return !sc.isTierAllowed(t)
+	case "skipped_tier":
+		return !sc.isTierAllowed(detectedTier)
+	default:
+		return false
+	}
+}
+
+func (sc *Scanner) candidateRankWeight(c ProfileCandidate) int {
+	if sc.isCandidateCurrentlySkipped(c.Verdict, c.DetectedTier) {
+		return 10
+	}
+	switch c.SignalLevel {
+	case "high":
+		return 1
+	case "medium":
+		return 2
+	default:
+		return 3
+	}
 }
 
 // Scanner coordinates local browser profile scanning and tier-gated account onboarding.
@@ -440,7 +483,7 @@ func (sc *Scanner) loadAuxRefreshTokens(skipEmails map[string]bool) map[string]s
 	return out
 }
 
-// Status returns the current scan snapshot with live probing states overlaid.
+// Status returns the current scan snapshot with live probing states and dynamic per-tier filtering overlaid.
 func (sc *Scanner) Status() ScanSummary {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
@@ -448,6 +491,8 @@ func (sc *Scanner) Status() ScanSummary {
 	if len(sc.lastSnap.Candidates) > 0 {
 		cp.Candidates = make([]ProfileCandidate, len(sc.lastSnap.Candidates))
 		copy(cp.Candidates, sc.lastSnap.Candidates)
+		highCnt := 0
+		medCnt := 0
 		for i := range cp.Candidates {
 			em := cp.Candidates[i].Email
 			if v, ok := sc.verdicts[em]; ok {
@@ -461,7 +506,25 @@ func (sc *Scanner) Status() ScanSummary {
 					cp.Candidates[i].Verdict = "probing"
 				}
 			}
+			c := cp.Candidates[i]
+			if c.Verdict != "added_pro" && c.Verdict != "auto_imported_pro" && !sc.isCandidateCurrentlySkipped(c.Verdict, c.DetectedTier) {
+				switch c.SignalLevel {
+				case "high":
+					highCnt++
+				case "medium":
+					medCnt++
+				}
+			}
 		}
+		sort.Slice(cp.Candidates, func(i, j int) bool {
+			wi, wj := sc.candidateRankWeight(cp.Candidates[i]), sc.candidateRankWeight(cp.Candidates[j])
+			if wi != wj {
+				return wi < wj
+			}
+			return cp.Candidates[i].Email < cp.Candidates[j].Email
+		})
+		cp.HighSignalCount = highCnt
+		cp.MediumSignalCount = medCnt
 	}
 	return cp
 }
@@ -596,7 +659,9 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 			if connected[em] || auxTokens[em] == "" {
 				continue
 			}
-			if _, hasVerdict := sc.verdicts[em]; !hasVerdict {
+			v, hasVerdict := sc.verdicts[em]
+			recheckAllowed := hasVerdict && (v.Verdict == "skipped_free" || v.Verdict == "skipped_tier") && sc.isTierAllowed(v.DetectedTier)
+			if !hasVerdict || recheckAllowed {
 				toCheck = append(toCheck, em)
 			}
 		}
@@ -626,7 +691,7 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 				}, sc.cfg.Refresher)
 
 				now := time.Now().UTC()
-				if qErr == nil && !q.IsForbidden && (q.Tier == "PRO" || q.Tier == "ULTRA") {
+				if qErr == nil && !q.IsForbidden && sc.isTierAllowed(q.Tier) {
 					if sc.cfg.Store != nil {
 						_ = sc.cfg.Store.SaveAuthenticatedAccount(vault.AccountInput{
 							Email:        email,
@@ -660,21 +725,38 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 				if sc.cfg.Store == nil || !sc.cfg.Store.HasAuthenticatedAccount(email) {
 					sc.cfg.Quotas.Delete(email)
 				}
+				isVerifyReq := errors.Is(qErr, switcher.ErrQuotaForbidden) && q.Status == "VerifyRequired"
 				sc.mu.Lock()
-				if qErr != nil || q.IsForbidden {
+				if (qErr != nil || q.IsForbidden) && !isVerifyReq {
 					sc.verdicts[email] = cachedVerdict{
 						Verdict:      "skipped_forbidden",
 						DetectedTier: "403",
-						Note:         "Đã kiểm tra ngầm: Không có quyền truy cập gói AI Pro (403)",
+						Note:         "Đã kiểm tra ngầm: Không có quyền truy cập Cloud Code (403)",
 						CheckedAt:    now,
 					}
-				} else {
+				} else if !sc.isTierAllowed(q.Tier) {
+					detTier := strings.ToUpper(strings.TrimSpace(q.Tier))
+					if detTier == "" {
+						detTier = "FREE"
+					}
+					vCode := "skipped_free"
+					vNote := "Đã kiểm tra ngầm token cục bộ: Gói FREE"
+					if sc.cfg.Config != nil {
+						grp := switcher.CanonicalTierGroup(detTier)
+						if grp != switcher.TierGroupFree {
+							vCode = "skipped_tier"
+						}
+						vNote = "Đã kiểm tra ngầm token cục bộ: Gói " + grp + " đang TẮT"
+					}
 					sc.verdicts[email] = cachedVerdict{
-						Verdict:      "skipped_free",
-						DetectedTier: "FREE",
-						Note:         "Đã kiểm tra ngầm token cục bộ: Gói FREE",
+						Verdict:      vCode,
+						DetectedTier: detTier,
+						Note:         vNote,
 						CheckedAt:    now,
 					}
+				} else if isVerifyReq {
+					// Leave verdict empty so allowed-tier accounts awaiting 1-time Google Verify remain visible for interactive OAuth onboarding.
+					delete(sc.verdicts, email)
 				}
 				sc.mu.Unlock()
 			}(em, auxTokens[em])
@@ -700,7 +782,7 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 
 		sigLevel, sigReason := inspectHistorySignals(filepath.Join(found.spec.UserDataDir, found.profileDir, "History"))
 		v := sc.verdicts[em]
-		if v.Verdict != "skipped_free" && v.Verdict != "skipped_forbidden" {
+		if !sc.isCandidateCurrentlySkipped(v.Verdict, v.DetectedTier) {
 			switch sigLevel {
 			case "high":
 				highCount++
@@ -724,21 +806,8 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 	}
 	sc.saveVerdictsLocked()
 
-	rankWeight := func(c ProfileCandidate) int {
-		if c.Verdict == "skipped_free" || c.Verdict == "skipped_forbidden" {
-			return 10
-		}
-		switch c.SignalLevel {
-		case "high":
-			return 1
-		case "medium":
-			return 2
-		default:
-			return 3
-		}
-	}
 	sort.Slice(candidates, func(i, j int) bool {
-		wi, wj := rankWeight(candidates[i]), rankWeight(candidates[j])
+		wi, wj := sc.candidateRankWeight(candidates[i]), sc.candidateRankWeight(candidates[j])
 		if wi != wj {
 			return wi < wj
 		}
@@ -807,7 +876,8 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 			}, sc.cfg.Refresher)
 
 			now := time.Now().UTC()
-			if qErr == nil && !q.IsForbidden && (q.Tier == "PRO" || q.Tier == "ULTRA") {
+			isVerifyReq := errors.Is(qErr, switcher.ErrQuotaForbidden) && q.Status == "VerifyRequired"
+			if ((qErr == nil && !q.IsForbidden) || isVerifyReq) && sc.isTierAllowed(q.Tier) {
 				if sc.cfg.Store != nil {
 					if sErr := sc.cfg.Store.SaveAuthenticatedAccount(vault.AccountInput{
 						Email:        actualEm,
@@ -828,7 +898,16 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 				sc.mu.Lock()
 				delete(sc.probing, targetEm)
 				delete(sc.probing, actualEm)
-				note := fmt.Sprintf("Đã nạp gói %s (Gemini %.0f%% · Claude %.0f%%)", q.Tier, q.WeeklyFraction*100, q.ClaudeWeeklyFraction*100)
+				note := fmt.Sprintf("Đã nạp gói %s (Gemini %.0f%%)", q.Tier, q.WeeklyFraction*100)
+				cbTitle := "✅ Phát hiện gói " + q.Tier + " — Đã tự động nạp vào Switcher!"
+				cbMsg := fmt.Sprintf("%s (%s) đã được lưu và đồng bộ hạn mức thành công.", actualEm, q.Tier)
+				if isVerifyReq {
+					note = fmt.Sprintf("Đã nạp gói %s (Cần bấm Mở Verify 1 lần trên bảng điều khiển)", q.Tier)
+					cbTitle = "🔐 Đã nạp gói " + q.Tier + " — Hãy bấm \"Mở Verify\" trên bảng điều khiển để mở khóa!"
+					cbMsg = fmt.Sprintf("%s (%s) đã được lưu vào kho; vui lòng bấm nút Mở Verify trên giao diện để xác minh 1 lần với Google.", actualEm, q.Tier)
+				} else if q.HasClaudeQuota {
+					note = fmt.Sprintf("Đã nạp gói %s (Gemini %.0f%% · Claude %.0f%%)", q.Tier, q.WeeklyFraction*100, q.ClaudeWeeklyFraction*100)
+				}
 				sc.verdicts[actualEm] = cachedVerdict{
 					Verdict:      "added_pro",
 					DetectedTier: q.Tier,
@@ -844,8 +923,8 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 				return oauthflow.ProbeCallbackResult{
 					Saved:   true,
 					Tier:    q.Tier,
-					Title:   "✅ Phát hiện gói " + q.Tier + " — Đã tự động nạp vào Switcher!",
-					Message: fmt.Sprintf("%s (%s) đã được lưu và đồng bộ hạn mức thành công.", actualEm, q.Tier),
+					Title:   cbTitle,
+					Message: cbMsg,
 				}, nil
 			}
 
@@ -853,12 +932,24 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 				sc.cfg.Quotas.Delete(actualEm)
 			}
 			verdictCode := "skipped_free"
-			tierLabel := "FREE"
+			tierLabel := strings.ToUpper(strings.TrimSpace(q.Tier))
+			if tierLabel == "" {
+				tierLabel = "FREE"
+			}
 			note := "Gói FREE — đã tự động bỏ qua, không nạp vào Switcher"
-			if qErr != nil || q.IsForbidden {
+			cbTitle := "ℹ️ Không có gói PRO (" + tierLabel + ") — Đã tự động bỏ qua"
+			if (qErr != nil || q.IsForbidden) && !isVerifyReq {
 				verdictCode = "skipped_forbidden"
 				tierLabel = "403"
-				note = "Tài khoản không hỗ trợ AI Pro (403) — đã tự động bỏ qua"
+				note = "Tài khoản không có quyền truy cập Cloud Code (403) — đã tự động bỏ qua"
+				cbTitle = "ℹ️ Tài khoản bị từ chối quyền Cloud Code (403) — Đã tự động bỏ qua"
+			} else if sc.cfg.Config != nil {
+				grp := switcher.CanonicalTierGroup(tierLabel)
+				if grp != switcher.TierGroupFree {
+					verdictCode = "skipped_tier"
+				}
+				note = "Gói " + grp + " đang TẮT — đã tự động bỏ qua, không nạp vào Switcher"
+				cbTitle = "ℹ️ Gói " + grp + " đang TẮT — Đã tự động bỏ qua"
 			}
 
 			sc.mu.Lock()
@@ -879,7 +970,7 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 			return oauthflow.ProbeCallbackResult{
 				Saved:   false,
 				Tier:    tierLabel,
-				Title:   "ℹ️ Không có gói PRO (" + tierLabel + ") — Đã tự động bỏ qua",
+				Title:   cbTitle,
 				Message: fmt.Sprintf("Tài khoản %s hiện ở trạng thái %s nên không được nạp vào danh sách luân chuyển.", actualEm, tierLabel),
 			}, nil
 		})
@@ -907,12 +998,12 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 }
 
 // CandidateEmailsBySignal returns unconnected candidate emails matching the requested signal levels
-// that have not already been verified as skipped_free/skipped_forbidden/added_pro.
+// whose subscription tier has not been excluded as forbidden or currently disabled.
 func (sc *Scanner) CandidateEmailsBySignal(includeMedium bool) []string {
 	snap := sc.Status()
 	var out []string
 	for _, c := range snap.Candidates {
-		if c.Verdict == "added_pro" || c.Verdict == "auto_imported_pro" || c.Verdict == "skipped_free" || c.Verdict == "skipped_forbidden" {
+		if c.Verdict == "added_pro" || c.Verdict == "auto_imported_pro" || c.Verdict == "probing" || sc.isCandidateCurrentlySkipped(c.Verdict, c.DetectedTier) {
 			continue
 		}
 		if c.SignalLevel == "high" || (includeMedium && c.SignalLevel == "medium") {

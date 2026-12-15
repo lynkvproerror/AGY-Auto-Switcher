@@ -54,6 +54,8 @@ var (
 		"LegacyGeneric:target=gemini:antigravity",
 	}
 	optionalUnifiedTargetIDs = []string{
+		"gemini:antigravity-unified",
+		"LegacyGeneric:target=gemini:antigravity-unified",
 		"antigravity-unified",
 		"LegacyGeneric:target=antigravity-unified",
 	}
@@ -216,21 +218,33 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 			"writer_id":      p.WriterID,
 			"token":          p.Token,
 		}
-		geminiRoot := filepath.Join(home, ".gemini")
-		if st, sErr := os.Stat(geminiRoot); sErr == nil && st.IsDir() {
-			_ = writeJSONAtomicFile(filepath.Join(geminiRoot, "jetski-standalone-oauth-token"), fallbackPayload)
-		}
-		for _, dir := range []string{
-			filepath.Join(home, ".gemini", "antigravity-cli"),
-			filepath.Join(home, ".gemini", "jetski"),
-		} {
-			if st, sErr := os.Stat(dir); sErr == nil && st.IsDir() {
-				_ = writeJSONAtomicFile(filepath.Join(dir, "antigravity-oauth-token"), fallbackPayload)
-			}
-		}
+		syncStandaloneTokenFiles(home, fallbackPayload)
 	}
 
 	return nil
+}
+
+func syncStandaloneTokenFiles(home string, fallbackPayload map[string]any) {
+	home = strings.TrimSpace(home)
+	if home == "" || fallbackPayload == nil {
+		return
+	}
+	geminiRoot := filepath.Join(home, ".gemini")
+	if st, sErr := os.Stat(geminiRoot); sErr == nil && st.IsDir() {
+		_ = writeJSONAtomicFile(filepath.Join(geminiRoot, "jetski-standalone-oauth-token"), fallbackPayload)
+		unifiedTokPath := filepath.Join(geminiRoot, "jetski-standalone-oauth-token-unified")
+		if stUnified, uErr := os.Stat(unifiedTokPath); uErr == nil && !stUnified.IsDir() {
+			_ = writeJSONAtomicFile(unifiedTokPath, fallbackPayload)
+		}
+	}
+	for _, dir := range []string{
+		filepath.Join(geminiRoot, "antigravity-cli"),
+		filepath.Join(geminiRoot, "jetski"),
+	} {
+		if st, sErr := os.Stat(dir); sErr == nil && st.IsDir() {
+			_ = writeJSONAtomicFile(filepath.Join(dir, "antigravity-oauth-token"), fallbackPayload)
+		}
+	}
 }
 
 func readWinCredBlob(target string) ([]byte, error) {
@@ -259,9 +273,9 @@ func readWinCredBlob(target string) ([]byte, error) {
 	return out, nil
 }
 
-// DefaultReadWinCredAccessToken reads the currently stored OAuth access_token from WinCred gemini:antigravity.
+// DefaultReadWinCredAccessToken reads the currently stored OAuth access_token from WinCred gemini:antigravity (or gemini:antigravity-unified fallback).
 func DefaultReadWinCredAccessToken() string {
-	for _, target := range wincredTargetIDs {
+	for _, target := range append(append([]string(nil), wincredTargetIDs...), optionalUnifiedTargetIDs...) {
 		raw, err := readWinCredBlob(target)
 		if err != nil {
 			continue
@@ -274,10 +288,10 @@ func DefaultReadWinCredAccessToken() string {
 	return ""
 }
 
-// DefaultReadWinCredEmail reads the currently stored account email (id_token_email / email) from WinCred gemini:antigravity,
-// remaining invariant even when background RefreshQuotas rotates access_token in accounts_store.
+// DefaultReadWinCredEmail reads the currently stored account email (id_token_email / email) from WinCred gemini:antigravity
+// (or gemini:antigravity-unified fallback), remaining invariant even when background RefreshQuotas rotates access_token in accounts_store.
 func DefaultReadWinCredEmail() string {
-	for _, target := range wincredTargetIDs {
+	for _, target := range append(append([]string(nil), wincredTargetIDs...), optionalUnifiedTargetIDs...) {
 		raw, err := readWinCredBlob(target)
 		if err != nil {
 			continue
@@ -295,10 +309,10 @@ func DefaultReadWinCredEmail() string {
 	return ""
 }
 
-// DefaultReadWinCredWriterID reads the writer_id stamp from WinCred gemini:antigravity so ReconcilePinnedAccount
+// DefaultReadWinCredWriterID reads the writer_id stamp from WinCred gemini:antigravity (or gemini:antigravity-unified fallback) so ReconcilePinnedAccount
 // can distinguish AGY Auto Switcher writes ("agy-purego-*") from stale language_server onTokenRefreshed overwrites.
 func DefaultReadWinCredWriterID() string {
-	for _, target := range wincredTargetIDs {
+	for _, target := range append(append([]string(nil), wincredTargetIDs...), optionalUnifiedTargetIDs...) {
 		raw, err := readWinCredBlob(target)
 		if err != nil {
 			continue

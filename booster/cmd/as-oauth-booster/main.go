@@ -33,6 +33,34 @@ import (
 
 const boosterVersion = "2.0.0-purego"
 
+const asyncToggleEvacuationTimeout = 25 * time.Minute
+
+func dispatchAutoSwitchToggleEvacuation(parentCtx context.Context, swEngine *switcher.Engine, updated switcher.Config) {
+	if !updated.AutoSwitchEnabled || swEngine == nil {
+		return
+	}
+	anyTierDisabled := !updated.AllowUltra || !updated.AllowPro || !updated.AllowTrial || !updated.AllowFree
+	needUltra := updated.PreferUltra && updated.AllowUltra
+	if !anyTierDisabled && !needUltra {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	go func(checkDisabled, checkUltra bool) {
+		uCtx, cancel := context.WithTimeout(parentCtx, asyncToggleEvacuationTimeout)
+		defer cancel()
+		if checkDisabled {
+			if evac, _, _ := swEngine.EvacuateIfActiveTierDisabled(uCtx); evac {
+				return
+			}
+		}
+		if checkUltra {
+			_, _, _ = swEngine.PromoteToUltraIfPreferred(uCtx)
+		}
+	}(anyTierDisabled, needUltra)
+}
+
 func openBrowserURL(targetURL string) error {
 	cleanURL, err := switcher.ValidateMediumIntegrityURL(targetURL)
 	if err != nil {
@@ -551,23 +579,8 @@ func main() {
 					cur.AutoSwitchEnabled = !cur.AutoSwitchEnabled
 					return cur
 				})
-				if uErr == nil && updated.AutoSwitchEnabled && swEngine != nil {
-					anyTierDisabled := !updated.AllowUltra || !updated.AllowPro || !updated.AllowTrial || !updated.AllowFree
-					needUltra := updated.PreferUltra && updated.AllowUltra
-					if anyTierDisabled || needUltra {
-						go func(checkDisabled, checkUltra bool) {
-							uCtx, cancel := context.WithTimeout(watchCtx, 90*time.Second)
-							defer cancel()
-							if checkDisabled {
-								if evac, _, _ := swEngine.EvacuateIfActiveTierDisabled(uCtx); evac {
-									return
-								}
-							}
-							if checkUltra {
-								_, _, _ = swEngine.PromoteToUltraIfPreferred(uCtx)
-							}
-						}(anyTierDisabled, needUltra)
-					}
+				if uErr == nil {
+					dispatchAutoSwitchToggleEvacuation(watchCtx, swEngine, updated)
 				}
 				return updated.AutoSwitchEnabled, uErr
 			},

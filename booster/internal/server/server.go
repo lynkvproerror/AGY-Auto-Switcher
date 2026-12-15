@@ -27,6 +27,10 @@ import (
 //go:embed ui/index.html
 var embeddedUI embed.FS
 
+// defaultAsyncEvacuationTimeout matches Engine.Run's 25-minute turn-boundary budget so
+// user-triggered tier disables, Ultra promotions, and account-off evacuations do not abort early.
+const defaultAsyncEvacuationTimeout = 25 * time.Minute
+
 // BrowserOpener opens a URL in the user's browser or frameless app window.
 type BrowserOpener func(url string) error
 
@@ -444,7 +448,7 @@ func (s *Server) Handler() http.Handler {
 			needUltraPromo := updated.PreferUltra && updated.AllowUltra
 			if anyTierDisabled || needUltraPromo {
 				go func(checkDisabled, checkUltra bool) {
-					uCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+					uCtx, cancel := context.WithTimeout(context.Background(), defaultAsyncEvacuationTimeout)
 					defer cancel()
 					if checkDisabled {
 						evac, _, _ := s.switcherEngine.EvacuateIfActiveTierDisabled(uCtx)
@@ -510,12 +514,14 @@ func (s *Server) Handler() http.Handler {
 				evacuating = true
 				targetOff := req.Email
 				go func() {
-					evCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+					evCtx, cancel := context.WithTimeout(context.Background(), defaultAsyncEvacuationTimeout)
 					defer cancel()
 					_, _, _ = s.switcherEngine.EvacuateIfActiveDisabled(evCtx, targetOff)
 				}()
 			} else {
-				_, _, _ = s.switcherEngine.EvacuateIfActiveDisabled(r.Context(), req.Email)
+				evCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultAsyncEvacuationTimeout)
+				defer cancel()
+				_, _, _ = s.switcherEngine.EvacuateIfActiveDisabled(evCtx, req.Email)
 			}
 		} else if strings.EqualFold(strings.TrimSpace(req.Status), "on") && s.switcherEngine != nil {
 			targetOn := strings.TrimSpace(req.Email)

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"as-oauth-booster/internal/idlegate"
@@ -54,8 +55,9 @@ type BridgeStatus struct {
 
 // BridgeManager manages non-disruptive staging, atomic swap, and backup restoration of the UI bundle.
 type BridgeManager struct {
-	mu  sync.Mutex
-	cfg BridgeConfig
+	mu         sync.Mutex
+	activating atomic.Int32
+	cfg        BridgeConfig
 }
 
 // DefaultAntigravityAsarPath locates the standard local installation archive path on Windows.
@@ -537,6 +539,22 @@ func (m *BridgeManager) EnsureBridge() (BridgeStatus, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.ensureBridgeLocked()
+}
+
+func (m *BridgeManager) ensureBridgeFromWatcher() (BridgeStatus, error) {
+	if m == nil || strings.TrimSpace(m.cfg.AsarPath) == "" {
+		return BridgeStatus{}, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activating.Load() > 0 {
+		return m.statusLocked(), nil
+	}
+	return m.ensureBridgeLocked()
+}
+
+func (m *BridgeManager) ensureBridgeLocked() (BridgeStatus, error) {
 
 	diskRaw, err := os.ReadFile(m.cfg.AsarPath)
 	if err != nil {
@@ -625,6 +643,9 @@ func (m *BridgeManager) ActivateNow(ctx context.Context) (BridgeStatus, error) {
 	if m == nil {
 		return BridgeStatus{}, nil
 	}
+	m.activating.Add(1)
+	defer m.activating.Add(-1)
+
 	m.mu.Lock()
 	restartFn := m.cfg.RestartUIWindow
 	stopFn := m.cfg.StopUIWindow
@@ -727,9 +748,9 @@ func (m *BridgeManager) RunAutoApplyWatcher(ctx context.Context) {
 		return m.cfg.IsUpdaterRunning != nil && m.cfg.IsUpdaterRunning()
 	}
 
-	sawUpdaterBusy := updaterBusy()
+	sawUpdaterBusy := updaterBusy() || m.activating.Load() > 0
 	if !sawUpdaterBusy {
-		_, _ = m.EnsureBridge()
+		_, _ = m.ensureBridgeFromWatcher()
 	}
 
 	ticker := time.NewTicker(1200 * time.Millisecond)
@@ -745,7 +766,7 @@ func (m *BridgeManager) RunAutoApplyWatcher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if updaterBusy() {
+			if updaterBusy() || m.activating.Load() > 0 {
 				sawUpdaterBusy = true
 				continue
 			}
@@ -763,7 +784,7 @@ func (m *BridgeManager) RunAutoApplyWatcher(ctx context.Context) {
 			}
 			// Apply immediately when staged is waiting and Antigravity.exe just exited, OR re-stage/patch right after an update!
 			if (st.StagedReady && (m.cfg.IsAppRunning == nil || !m.cfg.IsAppRunning())) || ((modChanged || justFinishedUpdate) && !st.AsarPatched) {
-				_, _ = m.EnsureBridge()
+				_, _ = m.ensureBridgeFromWatcher()
 				if info2, err2 := os.Stat(m.cfg.AsarPath); err2 == nil {
 					lastModTime = info2.ModTime()
 				}

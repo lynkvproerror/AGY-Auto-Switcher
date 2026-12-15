@@ -3,6 +3,7 @@
 package switcher
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,4 +122,112 @@ func TestLiveWindowsExplorerShellWindowsOpenBroker_SpawnsHiddenHelperAtMediumInt
 	if !strings.Contains(report, "ADMIN_ENABLED=False") {
 		t.Fatalf("expected Explorer ShellWindows open broker child to have BUILTIN\\Administrators disabled (unelevated), got:\n%s", report)
 	}
+}
+
+func TestOptionalUnifiedTargetIDs_IncludesGeminiPrefixedV2411Slots(t *testing.T) {
+	want := map[string]bool{
+		"gemini:antigravity-unified":                      false,
+		"LegacyGeneric:target=gemini:antigravity-unified": false,
+	}
+	for _, id := range optionalUnifiedTargetIDs {
+		if _, ok := want[id]; ok {
+			want[id] = true
+		}
+	}
+	for k, seen := range want {
+		if !seen {
+			t.Fatalf("missing v2.41.1 slottedTokenStorage WinCred target %q in optionalUnifiedTargetIDs (%v)", k, optionalUnifiedTargetIDs)
+		}
+	}
+}
+
+func TestSyncStandaloneTokenFiles_ConditionalUnifiedMirror(t *testing.T) {
+	payload := map[string]any{
+		"access_token":   "ya29.test-access",
+		"refresh_token":  "1//test-refresh",
+		"token_type":     "Bearer",
+		"auth_method":    "consumer",
+		"id_token_email": "active@example.com",
+		"email":          "active@example.com",
+		"writer_id":      "agy-purego-123",
+	}
+
+	// Nil payload and empty home must be no-ops.
+	emptyHome := t.TempDir()
+	syncStandaloneTokenFiles("", payload)
+	syncStandaloneTokenFiles(emptyHome, nil)
+	if _, err := os.Stat(filepath.Join(emptyHome, ".gemini")); !os.IsNotExist(err) {
+		t.Fatalf("expected nil payload not to create .gemini, got err=%v", err)
+	}
+
+	// (a) When .gemini exists without jetski-standalone-oauth-token-unified,
+	// jetski-standalone-oauth-token is written and jetski-standalone-oauth-token-unified is NOT prematurely created.
+	home := t.TempDir()
+	geminiDir := filepath.Join(home, ".gemini")
+	if err := os.MkdirAll(geminiDir, 0o700); err != nil {
+		t.Fatalf("mkdir .gemini: %v", err)
+	}
+	syncStandaloneTokenFiles(home, payload)
+
+	standalonePath := filepath.Join(geminiDir, "jetski-standalone-oauth-token")
+	unifiedPath := filepath.Join(geminiDir, "jetski-standalone-oauth-token-unified")
+	cliTokPath := filepath.Join(geminiDir, "antigravity-cli", "antigravity-oauth-token")
+	jetskiTokPath := filepath.Join(geminiDir, "jetski", "antigravity-oauth-token")
+
+	assertTokenFileEmail := func(path, wantEmail, wantAccess string) {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		if doc["email"] != wantEmail || doc["id_token_email"] != wantEmail {
+			t.Fatalf("%s email mismatch: got email=%v id_token_email=%v, want %q", path, doc["email"], doc["id_token_email"], wantEmail)
+		}
+		if doc["access_token"] != wantAccess {
+			t.Fatalf("%s access_token mismatch: got %v, want %q", path, doc["access_token"], wantAccess)
+		}
+	}
+
+	assertTokenFileEmail(standalonePath, "active@example.com", "ya29.test-access")
+	if _, err := os.Stat(unifiedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s NOT to be prematurely created, got err=%v", unifiedPath, err)
+	}
+	if _, err := os.Stat(cliTokPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be created when antigravity-cli dir absent, got err=%v", cliTokPath, err)
+	}
+	if _, err := os.Stat(jetskiTokPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be created when jetski dir absent, got err=%v", jetskiTokPath, err)
+	}
+
+	// (b) & (c) When jetski-standalone-oauth-token-unified and antigravity-cli / jetski dirs already exist,
+	// all of them are atomically updated with the active credential payload.
+	if err := os.WriteFile(unifiedPath, []byte(`{"email":"stale@example.com","access_token":"stale"}`), 0o600); err != nil {
+		t.Fatalf("seed unified token: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cliTokPath), 0o700); err != nil {
+		t.Fatalf("mkdir antigravity-cli: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(jetskiTokPath), 0o700); err != nil {
+		t.Fatalf("mkdir jetski: %v", err)
+	}
+
+	updatedPayload := map[string]any{
+		"access_token":   "ya29.updated-access",
+		"refresh_token":  "1//updated-refresh",
+		"token_type":     "Bearer",
+		"auth_method":    "consumer",
+		"id_token_email": "next@example.com",
+		"email":          "next@example.com",
+		"writer_id":      "agy-purego-456",
+	}
+	syncStandaloneTokenFiles(home, updatedPayload)
+
+	assertTokenFileEmail(standalonePath, "next@example.com", "ya29.updated-access")
+	assertTokenFileEmail(unifiedPath, "next@example.com", "ya29.updated-access")
+	assertTokenFileEmail(cliTokPath, "next@example.com", "ya29.updated-access")
+	assertTokenFileEmail(jetskiTokPath, "next@example.com", "ya29.updated-access")
 }

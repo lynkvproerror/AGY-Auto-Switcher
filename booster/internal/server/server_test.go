@@ -3461,3 +3461,207 @@ func TestServer_UISyncActivateHonorsReleaseDebounceUnderLanguageServerRPC(t *tes
 	}
 }
 
+func TestServer_SwitcherConfigAndToggleAccount_Use25MinuteEvacuationBudget(t *testing.T) {
+	type deadlineCapture struct {
+		hasDeadline bool
+		remaining   time.Duration
+		ctxErr      error
+		target      string
+	}
+
+	setupEnv := func(t *testing.T, activeEmail string, missFirstActiveCheck bool) (http.Handler, *switcher.Engine, <-chan deadlineCapture, <-chan struct{}) {
+		t.Helper()
+		tmp := t.TempDir()
+		vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+		for _, acc := range []struct {
+			email string
+			tier  string
+		}{
+			{"free@example.com", "FREE"},
+			{"pro@example.com", "PRO"},
+			{"backup@example.com", "PRO"},
+		} {
+			if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+				Email:        acc.email,
+				AccessToken:  "tok-" + acc.email,
+				RefreshToken: "rt-" + acc.email,
+				Expiry:       time.Now().Add(2 * time.Hour),
+				Tier:         acc.tier,
+				Status:       "on",
+			}); err != nil {
+				t.Fatalf("SaveAuthenticatedAccount(%s): %v", acc.email, err)
+			}
+		}
+
+		cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+		if _, err := cfgStore.Modify(func(c switcher.Config) switcher.Config {
+			c.AutoSwitchEnabled = true
+			c.AutoPrimeTimers = false
+			c.AutoResumeStalled = true
+			c.AllowUltra = true
+			c.AllowPro = true
+			c.AllowTrial = true
+			c.AllowFree = true
+			return c
+		}); err != nil {
+			t.Fatalf("cfgStore.Modify: %v", err)
+		}
+
+		qs := switcher.NewQuotaStore(filepath.Join(tmp, "quota_log"), "")
+		qs.Set(switcher.AccountQuota{Email: "free@example.com", Tier: "FREE", WeeklyFraction: 0.90, FiveHourFraction: 0.90})
+		qs.Set(switcher.AccountQuota{Email: "pro@example.com", Tier: "PRO", WeeklyFraction: 0.95, FiveHourFraction: 0.95})
+		qs.Set(switcher.AccountQuota{Email: "backup@example.com", Tier: "PRO", WeeklyFraction: 0.92, FiveHourFraction: 0.92})
+
+		var mu sync.Mutex
+		curActive := activeEmail
+		var queryCalls atomic.Int32
+		capturedCh := make(chan deadlineCapture, 4)
+		doneCh := make(chan struct{}, 4)
+
+		eng := switcher.NewEngine(switcher.EngineDeps{
+			Store:            vStore,
+			Config:           cfgStore,
+			Quotas:           qs,
+			WriteCredentials: func(vault.StoredCredential) error { return nil },
+			HotSwapLS: func(ctx context.Context, target string) (string, bool, error) {
+				dl, ok := ctx.Deadline()
+				capturedCh <- deadlineCapture{
+					hasDeadline: ok,
+					remaining:   time.Until(dl),
+					ctxErr:      ctx.Err(),
+					target:      target,
+				}
+				mu.Lock()
+				curActive = target
+				mu.Unlock()
+				return target, true, nil
+			},
+			OnHotSwitched: func(string) {
+				select {
+				case doneCh <- struct{}{}:
+				default:
+				}
+			},
+			QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+				n := queryCalls.Add(1)
+				if missFirstActiveCheck && n == 1 {
+					return nil
+				}
+				mu.Lock()
+				em := curActive
+				mu.Unlock()
+				return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+			},
+		})
+
+		flowMgr := oauthflow.NewManager(oauthflow.Config{})
+		t.Cleanup(flowMgr.CancelPending)
+		appSrv := server.New(vStore, flowMgr, nil)
+		appSrv.SetSwitcherEngine(eng, cfgStore)
+		return appSrv.Handler(), eng, capturedCh, doneCh
+	}
+
+	t.Run("config_tier_disable_evacuation_uses_25m_deadline", func(t *testing.T) {
+		handler, _, capturedCh, doneCh := setupEnv(t, "free@example.com", false)
+		ts := httptest.NewServer(handler)
+		defer ts.Close()
+
+		resp, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"allow_free":false}`))
+		if err != nil {
+			t.Fatalf("POST /api/switcher/config: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+		}
+
+		select {
+		case got := <-capturedCh:
+			if !got.hasDeadline || got.remaining < 20*time.Minute {
+				t.Fatalf("expected >=20m evacuation deadline from /api/switcher/config, got hasDeadline=%v remaining=%v", got.hasDeadline, got.remaining)
+			}
+			if got.ctxErr != nil {
+				t.Fatalf("expected non-cancelled context, got %v", got.ctxErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for /api/switcher/config async evacuation")
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for async evacuation goroutine completion")
+		}
+	})
+
+	t.Run("toggle_account_active_off_uses_25m_deadline", func(t *testing.T) {
+		handler, _, capturedCh, doneCh := setupEnv(t, "pro@example.com", false)
+		ts := httptest.NewServer(handler)
+		defer ts.Close()
+
+		resp, err := http.Post(ts.URL+"/api/switcher/toggle-account", "application/json", strings.NewReader(`{"email":"pro@example.com","status":"off"}`))
+		if err != nil {
+			t.Fatalf("POST /api/switcher/toggle-account: %v", err)
+		}
+		var body struct {
+			EvacuatingActive bool `json:"evacuating_active"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !body.EvacuatingActive {
+			t.Fatalf("expected 200 OK with evacuating_active=true, got status=%d body=%+v", resp.StatusCode, body)
+		}
+
+		select {
+		case got := <-capturedCh:
+			if !got.hasDeadline || got.remaining < 20*time.Minute {
+				t.Fatalf("expected >=20m evacuation deadline from /api/switcher/toggle-account, got hasDeadline=%v remaining=%v", got.hasDeadline, got.remaining)
+			}
+			if got.ctxErr != nil {
+				t.Fatalf("expected non-cancelled context, got %v", got.ctxErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for /api/switcher/toggle-account async evacuation")
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for async toggle-account goroutine completion")
+		}
+	})
+
+	t.Run("toggle_account_else_branch_detaches_cancelled_request_ctx_with_25m_deadline", func(t *testing.T) {
+		handler, _, capturedCh, _ := setupEnv(t, "pro@example.com", true)
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		cancelReq() // Simulate HTTP client disconnect before/during fallback evacuation
+
+		req := httptest.NewRequest(http.MethodPost, "/api/switcher/toggle-account", strings.NewReader(`{"email":"pro@example.com","status":"off"}`)).WithContext(reqCtx)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			EvacuatingActive bool `json:"evacuating_active"`
+		}
+		_ = json.NewDecoder(rec.Body).Decode(&body)
+		if body.EvacuatingActive {
+			t.Fatalf("expected evacuating_active=false on else branch when initial IsActiveEmail missed active account")
+		}
+
+		select {
+		case got := <-capturedCh:
+			if got.ctxErr != nil {
+				t.Fatalf("expected else branch to detach cancelled request context via context.WithoutCancel, got ctxErr=%v", got.ctxErr)
+			}
+			if !got.hasDeadline || got.remaining < 20*time.Minute {
+				t.Fatalf("expected >=20m evacuation deadline on else branch, got hasDeadline=%v remaining=%v", got.hasDeadline, got.remaining)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected else branch to run EvacuateIfActiveDisabled")
+		}
+	})
+}
+

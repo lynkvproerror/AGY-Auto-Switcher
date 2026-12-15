@@ -12,11 +12,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
+	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/server"
 	"as-oauth-booster/internal/switcher"
@@ -360,5 +362,169 @@ func TestOpenDesktopAppWindow_SpawnsAtMediumIntegrityAndBrowserURLRejectsUnsafeS
 	if !strings.Contains(joined, "--app="+uiURL) || !strings.Contains(joined, "--user-data-dir="+wantProf) {
 		t.Fatalf("unexpected app window args: %v", rep.Args)
 	}
+}
+
+func TestDispatchAutoSwitchToggleEvacuation_Uses25MinuteDeadlineAndCancelsWithParent(t *testing.T) {
+	newTestEngine := func(t *testing.T, hotSwapFn func(ctx context.Context, target string) (string, bool, error), onDone func()) (*switcher.Engine, switcher.Config) {
+		t.Helper()
+		tmp := t.TempDir()
+		vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+		for _, acc := range []struct {
+			email string
+			tier  string
+		}{
+			{"free@example.com", "FREE"},
+			{"pro@example.com", "PRO"},
+		} {
+			if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+				Email:        acc.email,
+				AccessToken:  "tok-" + acc.email,
+				RefreshToken: "rt-" + acc.email,
+				Expiry:       time.Now().Add(2 * time.Hour),
+				Tier:         acc.tier,
+				Status:       "on",
+			}); err != nil {
+				t.Fatalf("SaveAuthenticatedAccount(%s): %v", acc.email, err)
+			}
+		}
+
+		cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+		updated, err := cfgStore.Modify(func(c switcher.Config) switcher.Config {
+			c.AutoSwitchEnabled = true
+			c.AutoPrimeTimers = false
+			c.AutoResumeStalled = true
+			c.AllowUltra = true
+			c.AllowPro = true
+			c.AllowTrial = true
+			c.AllowFree = false
+			return c
+		})
+		if err != nil {
+			t.Fatalf("cfgStore.Modify: %v", err)
+		}
+
+		qs := switcher.NewQuotaStore(filepath.Join(tmp, "quota_log"), "")
+		qs.Set(switcher.AccountQuota{Email: "free@example.com", Tier: "FREE", WeeklyFraction: 0.90, FiveHourFraction: 0.90})
+		qs.Set(switcher.AccountQuota{Email: "pro@example.com", Tier: "PRO", WeeklyFraction: 0.95, FiveHourFraction: 0.95})
+
+		var mu sync.Mutex
+		activeEmail := "free@example.com"
+		eng := switcher.NewEngine(switcher.EngineDeps{
+			Store:            vStore,
+			Config:           cfgStore,
+			Quotas:           qs,
+			WriteCredentials: func(vault.StoredCredential) error { return nil },
+			HotSwapLS: func(ctx context.Context, target string) (string, bool, error) {
+				em, ok, hErr := hotSwapFn(ctx, target)
+				if ok {
+					mu.Lock()
+					activeEmail = target
+					mu.Unlock()
+				}
+				return em, ok, hErr
+			},
+			OnHotSwitched: func(string) {
+				if onDone != nil {
+					onDone()
+				}
+			},
+			QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+				mu.Lock()
+				em := activeEmail
+				mu.Unlock()
+				return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+			},
+		})
+		return eng, updated
+	}
+
+	t.Run("supplies_25m_deadline", func(t *testing.T) {
+		type res struct {
+			hasDeadline bool
+			remaining   time.Duration
+			ctxErr      error
+		}
+		gotCh := make(chan res, 1)
+		doneCh := make(chan struct{}, 1)
+
+		parentCtx, cancelParent := context.WithCancel(context.Background())
+		defer cancelParent()
+
+		eng, updated := newTestEngine(t, func(ctx context.Context, target string) (string, bool, error) {
+			dl, ok := ctx.Deadline()
+			gotCh <- res{hasDeadline: ok, remaining: time.Until(dl), ctxErr: ctx.Err()}
+			return target, true, nil
+		}, func() {
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+		})
+
+		dispatchAutoSwitchToggleEvacuation(parentCtx, eng, updated)
+
+		select {
+		case got := <-gotCh:
+			if !got.hasDeadline || got.remaining < 20*time.Minute {
+				t.Fatalf("expected >=20m evacuation deadline, got hasDeadline=%v remaining=%v", got.hasDeadline, got.remaining)
+			}
+			if got.ctxErr != nil {
+				t.Fatalf("expected nil ctxErr, got %v", got.ctxErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for dispatchAutoSwitchToggleEvacuation")
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for evacuation completion")
+		}
+	})
+
+	t.Run("cancels_cleanly_when_parent_ctx_cancels", func(t *testing.T) {
+		startedCh := make(chan struct{}, 1)
+		cancelledCh := make(chan error, 1)
+
+		parentCtx, cancelParent := context.WithCancel(context.Background())
+		defer cancelParent()
+
+		eng, updated := newTestEngine(t, func(ctx context.Context, target string) (string, bool, error) {
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			cancelledCh <- ctx.Err()
+			return "", false, ctx.Err()
+		}, nil)
+
+		dispatchAutoSwitchToggleEvacuation(parentCtx, eng, updated)
+
+		select {
+		case <-startedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for evacuation goroutine to enter HotSwapLS")
+		}
+
+		cancelParent()
+
+		select {
+		case err := <-cancelledCh:
+			if err != context.Canceled {
+				t.Fatalf("expected context.Canceled after parent cancel, got %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for child context cancellation")
+		}
+
+		// Wait until EvacuateIfActiveTierDisabled has recorded the failed switch and released autoMu.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(eng.Status().Events) > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 }
 

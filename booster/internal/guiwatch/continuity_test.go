@@ -953,3 +953,451 @@ func TestLiveHostCompatibility_CapturePreSwitchSnapshotReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestContinuityCoordinator_HotSwapResumesRunningThreadDroppedByRendererReloadWithoutTouchingHealthyThread(t *testing.T) {
+	var mu sync.Mutex
+	droppedByReload := false
+	sendCounts := map[string]int{}
+	sentModels := map[string]string{}
+
+	brainDir := t.TempDir()
+	// conv-dropped: was mid-turn waiting after tool_calls when v2.40.1 window.location.reload() cut the stream
+	droppedLogDir := filepath.Join(brainDir, "conv-dropped", ".system_generated", "logs")
+	_ = os.MkdirAll(droppedLogDir, 0o755)
+	_ = os.WriteFile(filepath.Join(droppedLogDir, "transcript.jsonl"), []byte(
+		`{"source":"USER","type":"USER_INPUT","text":"continue coding"}`+"\n"+
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","tool_calls":[{"name":"read_file"}]}`+"\n",
+	), 0o644)
+
+	// conv-finished: finished cleanly with a final text response (no tool_calls, status != interrupted) -> MUST NOT be re-prompted!
+	finishedLogDir := filepath.Join(brainDir, "conv-finished", ".system_generated", "logs")
+	_ = os.MkdirAll(finishedLogDir, 0o755)
+	_ = os.WriteFile(filepath.Join(finishedLogDir, "transcript.jsonl"), []byte(
+		`{"source":"USER","type":"USER_INPUT","text":"hello"}`+"\n"+
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","tool_calls":[]}`+"\n",
+	), 0o644)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "lynkv.next@example.com",
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{
+						"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+					},
+					"clientModelConfigs": []map[string]any{
+						{"label": "Gemini 4 Carbon (High)", "modelId": "gemini-4-carbon-high", "modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"}},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		dropped := droppedByReload
+		mu.Unlock()
+		droppedStatus := "CASCADE_RUN_STATUS_RUNNING"
+		finishedStatus := "CASCADE_RUN_STATUS_RUNNING"
+		if dropped {
+			droppedStatus = "CASCADE_RUN_STATUS_IDLE"
+			finishedStatus = "CASCADE_RUN_STATUS_IDLE"
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"conv-still-running": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "stepCount": 12, "lastModifiedTime": nowStr},
+				"conv-dropped":       map[string]any{"status": droppedStatus, "stepCount": 8, "lastModifiedTime": nowStr},
+				"conv-finished":      map[string]any{"status": finishedStatus, "stepCount": 5, "lastModifiedTime": nowStr},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", func(w http.ResponseWriter, _ *http.Request) {
+		// Zero ERROR_MESSAGE steps in trajectory (stream cancelled cleanly by UI reload!)
+		_ = json.NewEncoder(w).Encode(map[string]any{"steps": []any{}})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SmartFocusConversation", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeID     string `json:"cascadeId"`
+			CascadeConfig struct {
+				PlannerConfig struct {
+					PlanModel string `json:"planModel"`
+				} `json:"plannerConfig"`
+			} `json:"cascadeConfig"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		sendCounts[body.CascadeID]++
+		sentModels[body.CascadeID] = body.CascadeConfig.PlannerConfig.PlanModel
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	daemonDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":888,"httpPort":%s,"csrfToken":"csrf-888"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:            daemonDir,
+		BrainDir:             brainDir,
+		IsProcessAlive:       func(pid uint32) bool { return pid == 888 },
+		HistoryDirs:          []string{t.TempDir()},
+		VerifyTimeout:        2 * time.Second,
+		PollInterval:         15 * time.Millisecond,
+		SettleDelay:          15 * time.Millisecond,
+		HotSwapWatchWindow:   240 * time.Millisecond,
+		HotSwapWatchInterval: 35 * time.Millisecond,
+	})
+
+	// 1. Capture pre-HotSwap in-memory snapshot while all 3 threads are RUNNING
+	snap := coord.CapturePreHotSwap(context.Background())
+	if len(snap) != 3 {
+		t.Fatalf("expected 3 pre-hotswap running threads captured, got %d", len(snap))
+	}
+
+	// 2. Simulate delayed UI reload (+65ms after hot-swap) dropping conv-dropped mid-turn while conv-finished finished cleanly
+	go func() {
+		time.Sleep(65 * time.Millisecond)
+		mu.Lock()
+		droppedByReload = true
+		mu.Unlock()
+	}()
+
+	coord.HandleHotSwapTransition(context.Background(), "lynkv.next@example.com")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sendCounts["conv-still-running"] != 0 {
+		t.Fatalf("conv-still-running must receive 0 prompts, got %d", sendCounts["conv-still-running"])
+	}
+	if sendCounts["conv-finished"] != 0 {
+		t.Fatalf("cleanly completed conv-finished must receive 0 prompts, got %d", sendCounts["conv-finished"])
+	}
+	if sendCounts["conv-dropped"] != 1 {
+		t.Fatalf("expected mid-turn dropped conv-dropped resumed exactly once during HotSwap watch window, got %d", sendCounts["conv-dropped"])
+	}
+	if sentModels["conv-dropped"] != "MODEL_PLACEHOLDER_M427" {
+		t.Fatalf("expected conv-dropped resumed on MODEL_PLACEHOLDER_M427, got %q", sentModels["conv-dropped"])
+	}
+}
+
+func TestContinuityCoordinator_HotSwapRescuesSwitchCanceledAndGenericErrorStepsWhileIgnoringLateUserCancel(t *testing.T) {
+	var mu sync.Mutex
+	switchAborted := false
+	lateUserCanceled := false
+	sendCounts := map[string]int{}
+
+	brainDir := t.TempDir()
+	writeTranscript := func(convID string, body string) {
+		dir := filepath.Join(brainDir, convID, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Exact forensic reproduction of 13:54:13 switch-canceled tool step (no "error" key, status="CANCELED")
+	writeTranscript("conv-switch-canceled",
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"run tests"}`+"\n"+
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","tool_calls":[{"name":"call_mcp_tool"}]}`+"\n"+
+			`{"source":"MODEL","type":"GENERIC","status":"CANCELED","content":"Step was canceled"}`+"\n",
+	)
+	// Generic tool step with status="ERROR" and no separate "error" JSON field
+	writeTranscript("conv-generic-error",
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"build"}`+"\n"+
+			`{"source":"MODEL","type":"GENERIC","status":"ERROR","content":"FAIL build interrupted"}`+"\n",
+	)
+	// Conversation that survives the hot-swap and is manually canceled by the user much later
+	writeTranscript("conv-late-user-cancel",
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"long task"}`+"\n"+
+			`{"source":"MODEL","type":"GENERIC","status":"CANCELED","content":"Step was canceled"}`+"\n",
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "next.pro@example.com",
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{
+						"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+					},
+					"clientModelConfigs": []map[string]any{
+						{"label": "Gemini 4 Carbon (High)", "modelId": "gemini-4-carbon-high", "modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"}},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		aborted := switchAborted
+		lateCancel := lateUserCanceled
+		mu.Unlock()
+
+		swStatus := "CASCADE_RUN_STATUS_RUNNING"
+		if aborted {
+			swStatus = "CASCADE_RUN_STATUS_IDLE"
+		}
+		lateStatus := "CASCADE_RUN_STATUS_RUNNING"
+		if lateCancel {
+			lateStatus = "CASCADE_RUN_STATUS_IDLE"
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"conv-switch-canceled":  map[string]any{"status": swStatus, "stepCount": 14, "lastModifiedTime": nowStr},
+				"conv-generic-error":    map[string]any{"status": swStatus, "stepCount": 9, "lastModifiedTime": nowStr},
+				"conv-late-user-cancel": map[string]any{"status": lateStatus, "stepCount": 20, "lastModifiedTime": nowStr},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"steps": []any{}})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SmartFocusConversation", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeID string `json:"cascadeId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		sendCounts[body.CascadeID]++
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	daemonDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":777,"httpPort":%s,"csrfToken":"csrf-777"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:                 daemonDir,
+		BrainDir:                  brainDir,
+		IsProcessAlive:            func(pid uint32) bool { return pid == 777 },
+		HistoryDirs:               []string{t.TempDir()},
+		VerifyTimeout:             2 * time.Second,
+		PollInterval:              15 * time.Millisecond,
+		SettleDelay:               20 * time.Millisecond,
+		HotSwapWatchWindow:        260 * time.Millisecond,
+		HotSwapWatchInterval:      30 * time.Millisecond,
+		HotSwapCancelRescueWindow: 80 * time.Millisecond,
+	})
+
+	// 1. Snapshot while all 3 root threads are RUNNING right before hot-swap
+	if snap := coord.CapturePreHotSwap(context.Background()); len(snap) != 3 {
+		t.Fatalf("expected 3 pre-hotswap running threads, got %d", len(snap))
+	}
+	// Immediate hot-swap abort hits conv-switch-canceled and conv-generic-error before SettleDelay completes
+	mu.Lock()
+	switchAborted = true
+	mu.Unlock()
+
+	// Manual user cancel happens at +150ms (well past 80ms HotSwapCancelRescueWindow)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		mu.Lock()
+		lateUserCanceled = true
+		mu.Unlock()
+	}()
+
+	coord.HandleHotSwapTransition(context.Background(), "next.pro@example.com")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sendCounts["conv-switch-canceled"] != 1 {
+		t.Fatalf("expected switch-canceled running thread rescued once, got %d", sendCounts["conv-switch-canceled"])
+	}
+	if sendCounts["conv-generic-error"] != 1 {
+		t.Fatalf("expected generic-error running thread rescued once, got %d", sendCounts["conv-generic-error"])
+	}
+	if sendCounts["conv-late-user-cancel"] != 0 {
+		t.Fatalf("late manual user cancel must NOT be auto-resumed, got %d", sendCounts["conv-late-user-cancel"])
+	}
+}
+
+func TestContinuityCoordinator_HotSwapRescuesIdleRootWhenRunningChildSubagentCanceledMidTurn(t *testing.T) {
+	var mu sync.Mutex
+	subagentDropped := false
+	sendCounts := map[string]int{}
+	sentModels := map[string]string{}
+
+	brainDir := t.TempDir()
+	writeTranscript := func(convID string, body string) {
+		dir := filepath.Join(brainDir, convID, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Exact reproduction of 15:17:21 & 15:33:29: root conversation is IDLE after invoke_subagent,
+	// while child subagent is RUNNING and gets CANCELED mid-turn by emergency hot-swap.
+	writeTranscript("root-hosting-canceled-sub",
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"/boost fix bug"}`+"\n"+
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","tool_calls":[{"name":"invoke_subagent"}]}`+"\n"+
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"Waiting for DeepCoder subagent."}`+"\n",
+	)
+	writeTranscript("sub-canceled-midturn",
+		`{"source":"USER","type":"USER_INPUT","status":"DONE","content":"implement fix"}`+"\n"+
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","model":"gemini-4-carbon-high","content":""}`+"\n",
+	)
+
+	// Control group: IDLE root whose running subagent completes cleanly without error/cancel -> MUST receive 0 prompts!
+	writeTranscript("root-hosting-clean-sub",
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"research"}`+"\n"+
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"Waiting for research subagent."}`+"\n",
+	)
+	writeTranscript("sub-completed-cleanly",
+		`{"source":"USER","type":"USER_INPUT","status":"DONE","content":"check docs"}`+"\n"+
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","content":"All docs verified."}`+"\n",
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "melosy.next@example.com",
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{
+						"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+					},
+					"clientModelConfigs": []map[string]any{
+						{"label": "Gemini 4 Carbon (High)", "modelId": "gemini-4-carbon-high", "modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"}},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		dropped := subagentDropped
+		mu.Unlock()
+		subStatus := "CASCADE_RUN_STATUS_RUNNING"
+		if dropped {
+			subStatus = "CASCADE_RUN_STATUS_IDLE"
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"root-hosting-canceled-sub": map[string]any{
+					"status":           "CASCADE_RUN_STATUS_IDLE",
+					"stepCount":        42,
+					"lastModifiedTime": nowStr,
+					"annotations":      map[string]any{"lastUserViewTime": nowStr},
+				},
+				"sub-canceled-midturn": map[string]any{
+					"status":             subStatus,
+					"stepCount":          90,
+					"lastModifiedTime":   nowStr,
+					"trajectoryMetadata": map[string]any{"rootConversationId": "root-hosting-canceled-sub"},
+				},
+				"root-hosting-clean-sub": map[string]any{
+					"status":           "CASCADE_RUN_STATUS_IDLE",
+					"stepCount":        15,
+					"lastModifiedTime": nowStr,
+				},
+				"sub-completed-cleanly": map[string]any{
+					"status":             subStatus,
+					"stepCount":          12,
+					"lastModifiedTime":   nowStr,
+					"trajectoryMetadata": map[string]any{"rootConversationId": "root-hosting-clean-sub"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"steps": []any{}})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SmartFocusConversation", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeID     string `json:"cascadeId"`
+			CascadeConfig struct {
+				PlannerConfig struct {
+					PlanModel string `json:"planModel"`
+				} `json:"plannerConfig"`
+			} `json:"cascadeConfig"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		sendCounts[body.CascadeID]++
+		sentModels[body.CascadeID] = body.CascadeConfig.PlannerConfig.PlanModel
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	daemonDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":666,"httpPort":%s,"csrfToken":"csrf-666"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:                 daemonDir,
+		BrainDir:                  brainDir,
+		IsProcessAlive:            func(pid uint32) bool { return pid == 666 },
+		HistoryDirs:               []string{t.TempDir()},
+		VerifyTimeout:             2 * time.Second,
+		PollInterval:              15 * time.Millisecond,
+		SettleDelay:               15 * time.Millisecond,
+		HotSwapWatchWindow:        220 * time.Millisecond,
+		HotSwapWatchInterval:      25 * time.Millisecond,
+		HotSwapCancelRescueWindow: 120 * time.Millisecond,
+	})
+
+	// 1. Both roots are IDLE, but both host RUNNING subagents -> CapturePreHotSwap MUST capture the 2 roots!
+	snap := coord.CapturePreHotSwap(context.Background())
+	if len(snap) != 2 {
+		t.Fatalf("expected 2 IDLE root conversations hosting RUNNING subagents captured, got %d (%+v)", len(snap), snap)
+	}
+
+	// 2. Emergency hot-swap aborts sub-canceled-midturn while sub-completed-cleanly finishes normally
+	mu.Lock()
+	subagentDropped = true
+	mu.Unlock()
+
+	coord.HandleHotSwapTransition(context.Background(), "melosy.next@example.com")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sendCounts["sub-canceled-midturn"] != 0 {
+		t.Fatalf("must NEVER inject user resume prompt directly into child subagent trajectory, got %d", sendCounts["sub-canceled-midturn"])
+	}
+	if sendCounts["root-hosting-clean-sub"] != 0 {
+		t.Fatalf("root whose subagent completed cleanly must receive 0 prompts, got %d", sendCounts["root-hosting-clean-sub"])
+	}
+	if sendCounts["root-hosting-canceled-sub"] != 1 {
+		t.Fatalf("expected IDLE root hosting mid-turn canceled subagent woken once, got %d", sendCounts["root-hosting-canceled-sub"])
+	}
+	if sentModels["root-hosting-canceled-sub"] != "MODEL_PLACEHOLDER_M427" {
+		t.Fatalf("expected root woken on MODEL_PLACEHOLDER_M427, got %q", sentModels["root-hosting-canceled-sub"])
+	}
+}

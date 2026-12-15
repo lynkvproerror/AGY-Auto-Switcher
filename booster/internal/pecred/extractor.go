@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/pe"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,8 +22,49 @@ type ClientCredentials struct {
 var (
 	reClientID         = regexp.MustCompile(`\d{10,}-[a-z0-9]{20,45}\.apps\.googleusercontent\.com`)
 	reClientSecret     = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{28}`)
-	rePersonalAsarConf = regexp.MustCompile(`clientId:\s*['"](\d{10,}-[a-z0-9]{20,45}\.apps\.googleusercontent\.com)['"][^}]{0,320}https://www\.googleapis\.com/auth/aicode`)
+	rePersonalAsarConf = regexp.MustCompile(`clientId:\s*['"](\d{10,}-[a-z0-9]{20,45}\.apps\.googleusercontent\.com)['"][^}]{0,640}https://www\.googleapis\.com/auth/aicode`)
 )
+
+type cachedClientCreds struct {
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
+}
+
+// DiscoverCredentialsWithCache discovers OAuth client parameters dynamically via DiscoverCredentials and atomically
+// caches valid results at cachePath, falling back to cached credentials if a future Antigravity update shifts PE code
+// layout or adopts secretless PKCE so the daemon never hard-exits on startup.
+func DiscoverCredentialsWithCache(repoRoot string, cachePath string) (ClientCredentials, error) {
+	creds, err := DiscoverCredentials(repoRoot)
+	if err == nil && strings.TrimSpace(creds.ClientID) != "" && strings.TrimSpace(creds.ClientSecret) != "" {
+		if cp := strings.TrimSpace(cachePath); cp != "" {
+			if mkErr := os.MkdirAll(filepath.Dir(cp), 0o700); mkErr == nil {
+				if raw, jErr := json.Marshal(cachedClientCreds{
+					ClientID:     creds.ClientID,
+					ClientSecret: creds.ClientSecret,
+				}); jErr == nil {
+					tmp := cp + ".tmp"
+					if wErr := os.WriteFile(tmp, raw, 0o600); wErr == nil {
+						_ = os.Rename(tmp, cp)
+					}
+				}
+			}
+		}
+		return creds, nil
+	}
+	if cp := strings.TrimSpace(cachePath); cp != "" {
+		if raw, rErr := os.ReadFile(cp); rErr == nil {
+			var cached cachedClientCreds
+			if json.Unmarshal(raw, &cached) == nil {
+				cid := strings.TrimSpace(cached.ClientID)
+				sec := strings.TrimSpace(cached.ClientSecret)
+				if reClientID.MatchString(cid) && sec != "" {
+					return ClientCredentials{ClientID: cid, ClientSecret: sec}, nil
+				}
+			}
+		}
+	}
+	return ClientCredentials{}, err
+}
 
 // DiscoverCredentials locates OAuth client parameters dynamically from environment variables or
 // the installed Antigravity IDE (pairing app.asar's personal auth/aicode clientId with language_server.exe's PE .text references).
@@ -105,7 +147,7 @@ func discoverPersonalClientIDNearBinary(binaryPath string) string {
 			break
 		}
 		absPos := offset + idx
-		winStart := absPos - 400
+		winStart := absPos - 700
 		if winStart < 0 {
 			winStart = 0
 		}
@@ -275,7 +317,7 @@ func extractColocatedPairsFromPE(raw []byte, cidLocs [][]int, secLocs [][]int) [
 		bestDelta := int64(9999)
 		for _, sr := range secRefs {
 			delta := int64(sr.instrVA) - int64(cr.instrVA)
-			if delta > 0 && delta <= 160 && delta < bestDelta {
+			if delta > 0 && delta <= 512 && delta < bestDelta {
 				bestDelta = delta
 				bestSec = sr.val
 			}

@@ -3,6 +3,7 @@ package idlegate
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,6 +21,11 @@ const (
 	TurnSourceLanguageServerRPC = "language_server_rpc"
 	TurnSourceSQLiteFallback    = "sqlite_fallback"
 	TurnSourceTranscriptMidTurn = "transcript_mid_turn"
+
+	// LiveRPCTurnFreshWindow bounds how long an in-memory CASCADE_RUN_STATUS_RUNNING trajectory on a live
+	// language_server Connect-RPC hub stays counted as active without step boundary updates (protecting multi-minute
+	// deep-thinking steps well past the 90s SQLite fallback freshness cutoff while filtering >30m orphaned zombies).
+	LiveRPCTurnFreshWindow = 30 * time.Minute
 )
 
 // IsActiveRunningCascadeStatus returns true when a Cascade trajectory status indicates an active run.
@@ -26,25 +33,64 @@ func IsActiveRunningCascadeStatus(status string) bool {
 	return isActiveRunningCascadeStatus(status)
 }
 
+var loopbackRPCHTTPTransport = &http.Transport{
+	ForceAttemptHTTP2: true,
+	TLSClientConfig: &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			host := strings.ToLower(strings.TrimSpace(cs.ServerName))
+			if host == "" || host == "127.0.0.1" || host == "localhost" || host == "::1" {
+				return nil
+			}
+			return fmt.Errorf("từ chối self-signed TLS ngoài loopback (%q)", host)
+		},
+	},
+}
+
 var sharedRPCHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
+	Timeout:   10 * time.Second,
+	Transport: loopbackRPCHTTPTransport,
 }
 
 var sharedLongRPCHTTPClient = &http.Client{
-	Timeout: 15 * time.Second,
+	Timeout:   15 * time.Second,
+	Transport: loopbackRPCHTTPTransport,
 }
 
 // LanguageServerHub describes a live Antigravity language_server Connect-RPC endpoint discovered on disk.
 type LanguageServerHub struct {
 	PID       uint32
 	HTTPPort  int
+	HTTPSPort int
 	CSRFToken string
 	modTime   time.Time
+}
+
+// BaseURL returns the loopback Connect-RPC base URL, preferring plain HTTP when httpPort > 0 and falling back
+// transparently to self-signed loopback HTTPS when future Antigravity builds disable plain httpPort.
+func (h LanguageServerHub) BaseURL() string {
+	if h.HTTPPort > 0 {
+		return fmt.Sprintf("http://127.0.0.1:%d", h.HTTPPort)
+	}
+	if h.HTTPSPort > 0 {
+		return fmt.Sprintf("https://127.0.0.1:%d", h.HTTPSPort)
+	}
+	return ""
+}
+
+// EffectivePort returns HTTPPort when open, else HTTPSPort.
+func (h LanguageServerHub) EffectivePort() int {
+	if h.HTTPPort > 0 {
+		return h.HTTPPort
+	}
+	return h.HTTPSPort
 }
 
 type daemonHubJSON struct {
 	PID       uint32 `json:"pid"`
 	HTTPPort  int    `json:"httpPort"`
+	HTTPSPort int    `json:"httpsPort"`
 	CSRFToken string `json:"csrfToken"`
 }
 
@@ -76,7 +122,7 @@ func ParseLiveDaemonHubs(daemonDir string, isAlive func(uint32) bool) []Language
 		if json.Unmarshal(raw, &parsed) != nil {
 			continue
 		}
-		if parsed.PID == 0 || parsed.HTTPPort <= 0 || strings.TrimSpace(parsed.CSRFToken) == "" {
+		if parsed.PID == 0 || (parsed.HTTPPort <= 0 && parsed.HTTPSPort <= 0) || strings.TrimSpace(parsed.CSRFToken) == "" {
 			continue
 		}
 		if isAlive != nil && !isAlive(parsed.PID) {
@@ -89,6 +135,7 @@ func ParseLiveDaemonHubs(daemonDir string, isAlive func(uint32) bool) []Language
 		hubs = append(hubs, LanguageServerHub{
 			PID:       parsed.PID,
 			HTTPPort:  parsed.HTTPPort,
+			HTTPSPort: parsed.HTTPSPort,
 			CSRFToken: strings.TrimSpace(parsed.CSRFToken),
 			modTime:   mtime,
 		})
@@ -104,12 +151,16 @@ type cascadeTrajectorySummary struct {
 	Status           string `json:"status"`
 	StepCount        int    `json:"stepCount"`
 	LastModifiedTime string `json:"lastModifiedTime"`
+	Killed           bool   `json:"killed"`
+	NotFullyIdle     bool   `json:"notFullyIdle"`
 	Annotations      struct {
 		LastUserViewTime string `json:"lastUserViewTime"`
 	} `json:"annotations"`
 	TrajectoryMetadata struct {
-		RootConversationID string `json:"rootConversationId"`
-		ProjectID          string `json:"projectId"`
+		RootConversationID   string `json:"rootConversationId"`
+		ParentConversationID string `json:"parentConversationId"`
+		ProjectID            string `json:"projectId"`
+		NestingDepth         int    `json:"nestingDepth"`
 	} `json:"trajectoryMetadata"`
 }
 
@@ -119,24 +170,47 @@ type getAllTrajectoriesResponse struct {
 
 // TrajectoryInfo exposes per-conversation runtime status, step count, focus recency, and root/subagent lineage from GetAllCascadeTrajectories.
 type TrajectoryInfo struct {
-	Status             string `json:"status"`
-	StepCount          int    `json:"stepCount"`
-	LastModifiedTime   string `json:"lastModifiedTime"`
-	LastUserViewTime   string `json:"lastUserViewTime,omitempty"`
-	RootConversationID string `json:"rootConversationId,omitempty"`
-	ProjectID          string `json:"projectId,omitempty"`
+	Status               string `json:"status"`
+	StepCount            int    `json:"stepCount"`
+	LastModifiedTime     string `json:"lastModifiedTime"`
+	LastUserViewTime     string `json:"lastUserViewTime,omitempty"`
+	RootConversationID   string `json:"rootConversationId,omitempty"`
+	ParentConversationID string `json:"parentConversationId,omitempty"`
+	ProjectID            string `json:"projectId,omitempty"`
+	NestingDepth         int    `json:"nestingDepth,omitempty"`
+	Killed               bool   `json:"killed,omitempty"`
+	NotFullyIdle         bool   `json:"notFullyIdle,omitempty"`
 }
 
-// IsSubagentTrajectory returns true when traj belongs to a child subagent spawned by another root conversation.
+// NotFullyIdleSummaryRow captures an un-killed conversation_summaries.db row with not_fully_idle != 0.
+type NotFullyIdleSummaryRow struct {
+	ConversationID       string
+	ParentConversationID string
+	NestingDepth         int
+	Status               string
+	LastModifiedTime     string
+}
+
+// IsSubagentTrajectory returns true when traj belongs to a child subagent spawned by another conversation.
 func IsSubagentTrajectory(id string, traj TrajectoryInfo) bool {
-	root := strings.TrimSpace(traj.RootConversationID)
 	cur := strings.TrimSpace(id)
+	if traj.NestingDepth > 0 {
+		return true
+	}
+	if parent := strings.TrimSpace(traj.ParentConversationID); parent != "" && cur != "" && !strings.EqualFold(parent, cur) {
+		return true
+	}
+	root := strings.TrimSpace(traj.RootConversationID)
 	return root != "" && cur != "" && !strings.EqualFold(root, cur)
 }
 
 // ParseTrajectoryTimestamp parses RFC3339Nano / SQLite timestamps from trajectory metadata.
 func ParseTrajectoryTimestamp(raw string) (time.Time, bool) {
 	return parseSQLiteTime(raw)
+}
+
+func isZeroOrAncientYearOne(t time.Time) bool {
+	return t.IsZero() || t.Year() <= 1
 }
 
 func isActiveRunningCascadeStatus(status string) bool {
@@ -146,10 +220,12 @@ func isActiveRunningCascadeStatus(status string) bool {
 	}
 	if strings.Contains(up, "IDLE") || strings.Contains(up, "WAITING") ||
 		strings.Contains(up, "PAUSED") || strings.Contains(up, "COMPLETED") ||
-		strings.Contains(up, "CANCELLED") {
+		strings.Contains(up, "CANCELLED") || up == "CANCELED" || strings.HasSuffix(up, "_CANCELED") {
 		return false
 	}
-	return up == "CASCADE_RUN_STATUS_RUNNING" || strings.HasSuffix(up, "_RUNNING")
+	return up == "CASCADE_RUN_STATUS_RUNNING" || strings.HasSuffix(up, "_RUNNING") ||
+		up == "CASCADE_RUN_STATUS_BUSY" || strings.HasSuffix(up, "_BUSY") ||
+		up == "CASCADE_RUN_STATUS_CANCELING" || strings.HasSuffix(up, "_CANCELING")
 }
 
 func postConnectRPC(ctx context.Context, baseURL string, path string, csrfToken string, reqBody any, respOut any) error {
@@ -211,45 +287,322 @@ func QueryCascadeTrajectoriesDetailedRPC(ctx context.Context, baseURL string, cs
 	out := make(map[string]TrajectoryInfo, len(parsed.TrajectorySummaries))
 	for id, traj := range parsed.TrajectorySummaries {
 		out[id] = TrajectoryInfo{
-			Status:             traj.Status,
-			StepCount:          traj.StepCount,
-			LastModifiedTime:   traj.LastModifiedTime,
-			LastUserViewTime:   traj.Annotations.LastUserViewTime,
-			RootConversationID: traj.TrajectoryMetadata.RootConversationID,
-			ProjectID:          traj.TrajectoryMetadata.ProjectID,
+			Status:               traj.Status,
+			StepCount:            traj.StepCount,
+			LastModifiedTime:     traj.LastModifiedTime,
+			LastUserViewTime:     traj.Annotations.LastUserViewTime,
+			RootConversationID:   traj.TrajectoryMetadata.RootConversationID,
+			ParentConversationID: traj.TrajectoryMetadata.ParentConversationID,
+			ProjectID:            traj.TrajectoryMetadata.ProjectID,
+			NestingDepth:         traj.TrajectoryMetadata.NestingDepth,
+			Killed:               traj.Killed,
+			NotFullyIdle:         traj.NotFullyIdle,
 		}
 	}
 	return out, nil
 }
 
-// QueryActiveAgentCountsRPC queries live in-memory trajectory statuses from language_server.exe
-// and returns separate sorted slices of active RUNNING root conversation IDs and child subagent IDs modified >= freshSince.
-func QueryActiveAgentCountsRPC(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time) ([]string, []string, error) {
-	trajs, err := QueryCascadeTrajectoriesDetailedRPC(ctx, baseURL, csrfToken)
-	if err != nil {
-		return nil, nil, err
+// QueryBackgroundTaskConversationIDsRPC queries /ListBackgroundTasks on a live language_server and returns
+// the deduplicated sorted list of conversation IDs currently owning active background tasks/timers (which
+// CascadeManager.CancelAllActive() cancels on cross-account switches even when trajectory status is IDLE).
+func QueryBackgroundTaskConversationIDsRPC(ctx context.Context, baseURL string, csrfToken string) ([]string, error) {
+	var parsed struct {
+		Tasks []struct {
+			ConversationID    string `json:"conversationId"`
+			ConversationIDAlt string `json:"conversation_id"`
+		} `json:"tasks"`
 	}
+	if err := postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/ListBackgroundTasks", csrfToken, struct{}{}, &parsed); err != nil {
+		return nil, err
+	}
+	if len(parsed.Tasks) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(parsed.Tasks))
+	var out []string
+	for _, t := range parsed.Tasks {
+		cid := strings.TrimSpace(t.ConversationID)
+		if cid == "" {
+			cid = strings.TrimSpace(t.ConversationIDAlt)
+		}
+		if cid != "" && !seen[cid] {
+			seen[cid] = true
+			out = append(out, cid)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
 
-	var roots, subs []string
-	for id, traj := range trajs {
-		if !isActiveRunningCascadeStatus(traj.Status) {
+var (
+	recentBgTaskMu   sync.Mutex
+	recentBgTaskSeen = map[string]time.Time{}
+)
+
+func recordRecentBackgroundTaskSeen(ids []string, refNow time.Time) {
+	if len(ids) == 0 {
+		return
+	}
+	if refNow.IsZero() {
+		refNow = time.Now().UTC()
+	} else {
+		refNow = refNow.UTC()
+	}
+	pruneBefore := refNow.Add(-2 * LiveRPCTurnFreshWindow)
+	recentBgTaskMu.Lock()
+	for k, ts := range recentBgTaskSeen {
+		if ts.Before(pruneBefore) {
+			delete(recentBgTaskSeen, k)
+		}
+	}
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
 			continue
 		}
-		if !freshSince.IsZero() && strings.TrimSpace(traj.LastModifiedTime) != "" {
-			ts, ok := parseSQLiteTime(traj.LastModifiedTime)
-			if ok && ts.Before(freshSince) {
+		if prev, ok := recentBgTaskSeen[id]; !ok || refNow.After(prev) {
+			recentBgTaskSeen[id] = refNow
+		}
+	}
+	recentBgTaskMu.Unlock()
+}
+
+func snapshotRecentBackgroundTaskSeen(refNow time.Time) map[string]time.Time {
+	if refNow.IsZero() {
+		refNow = time.Now().UTC()
+	} else {
+		refNow = refNow.UTC()
+	}
+	minValid := refNow.Add(-LiveRPCTurnFreshWindow)
+	maxValid := refNow.Add(5 * time.Second)
+
+	recentBgTaskMu.Lock()
+	defer recentBgTaskMu.Unlock()
+	if len(recentBgTaskSeen) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(recentBgTaskSeen))
+	for id, ts := range recentBgTaskSeen {
+		if !ts.Before(minValid) && !ts.After(maxValid) {
+			out[id] = ts
+		}
+	}
+	return out
+}
+
+// computeSubtreeEffectiveTimestamps computes each conversation's effective activity timestamp by taking the maximum of
+// its own LastModifiedTime, any recent ListBackgroundTasks observation, and the timestamps of all non-killed child/descendant
+// subagents across ParentConversationID and RootConversationID chains (preventing long-waiting >30m parent/root conversations
+// from dropping to 0 active turns during subagent->parent send_message handoffs or post-wakeup first LLM thinking steps).
+func computeSubtreeEffectiveTimestamps(
+	trajs map[string]TrajectoryInfo,
+	nfiRows []NotFullyIdleSummaryRow,
+	recentBg map[string]time.Time,
+	refNow time.Time,
+) (map[string]time.Time, map[string]string, map[string]string) {
+	parentOf := make(map[string]string, len(trajs)+len(nfiRows))
+	rootOf := make(map[string]string, len(trajs))
+	directTS := make(map[string]time.Time, len(trajs)+len(nfiRows))
+	killedSet := make(map[string]bool)
+
+	setMaxTS := func(m map[string]time.Time, id string, ts time.Time) {
+		if id == "" || isZeroOrAncientYearOne(ts) {
+			return
+		}
+		if prev, ok := m[id]; !ok || ts.After(prev) {
+			m[id] = ts
+		}
+	}
+
+	for rawID, traj := range trajs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if traj.Killed {
+			killedSet[id] = true
+		}
+		if p := strings.TrimSpace(traj.ParentConversationID); p != "" && !strings.EqualFold(p, id) {
+			parentOf[id] = p
+		}
+		if r := strings.TrimSpace(traj.RootConversationID); r != "" && !strings.EqualFold(r, id) {
+			rootOf[id] = r
+		}
+		if ts, ok := parseSQLiteTime(traj.LastModifiedTime); ok && !isZeroOrAncientYearOne(ts) {
+			setMaxTS(directTS, id, ts)
+		} else if !traj.Killed && isActiveRunningCascadeStatus(traj.Status) && !refNow.IsZero() {
+			setMaxTS(directTS, id, refNow)
+		}
+	}
+
+	for _, row := range nfiRows {
+		id := strings.TrimSpace(row.ConversationID)
+		if id == "" {
+			continue
+		}
+		if parentOf[id] == "" {
+			if p := strings.TrimSpace(row.ParentConversationID); p != "" && !strings.EqualFold(p, id) {
+				parentOf[id] = p
+			}
+		}
+		if ts, ok := parseSQLiteTime(row.LastModifiedTime); ok && !isZeroOrAncientYearOne(ts) {
+			setMaxTS(directTS, id, ts)
+		} else if !killedSet[id] && isActiveRunningCascadeStatus(row.Status) && !refNow.IsZero() {
+			setMaxTS(directTS, id, refNow)
+		}
+	}
+
+	for id, ts := range recentBg {
+		if !killedSet[id] {
+			setMaxTS(directTS, id, ts)
+		}
+	}
+
+	effTS := make(map[string]time.Time, len(directTS))
+	for id, ts := range directTS {
+		effTS[id] = ts
+	}
+
+	for startID, ts := range directTS {
+		if killedSet[startID] {
+			continue
+		}
+		if r := rootOf[startID]; r != "" && !killedSet[r] {
+			setMaxTS(effTS, r, ts)
+		}
+		cur := startID
+		for hop := 0; hop < 12; hop++ {
+			next := parentOf[cur]
+			if next == "" || strings.EqualFold(next, cur) || strings.EqualFold(next, startID) {
+				break
+			}
+			if !killedSet[next] {
+				setMaxTS(effTS, next, ts)
+			}
+			if r := rootOf[next]; r != "" && !killedSet[r] {
+				setMaxTS(effTS, r, ts)
+			}
+			cur = next
+		}
+	}
+	return effTS, parentOf, rootOf
+}
+
+func markTransitiveAncestors(seedIDs map[string]bool, parentOf map[string]string, rootOf map[string]string, out map[string]bool) {
+	for startID := range seedIDs {
+		if r := rootOf[startID]; r != "" {
+			out[r] = true
+		}
+		cur := startID
+		for hop := 0; hop < 12; hop++ {
+			next := parentOf[cur]
+			if next == "" || strings.EqualFold(next, cur) || strings.EqualFold(next, startID) {
+				break
+			}
+			out[next] = true
+			if r := rootOf[next]; r != "" {
+				out[r] = true
+			}
+			cur = next
+		}
+	}
+}
+
+func queryActiveHubConversationsRPC(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time) ([]string, []string, map[string]TrajectoryInfo, error) {
+	return queryActiveHubConversationsRPCAt(ctx, baseURL, csrfToken, freshSince, time.Time{})
+}
+
+func queryActiveHubConversationsRPCAt(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time, refNow time.Time) ([]string, []string, map[string]TrajectoryInfo, error) {
+	trajs, err := QueryCascadeTrajectoriesDetailedRPC(ctx, baseURL, csrfToken)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if refNow.IsZero() {
+		if !freshSince.IsZero() {
+			refNow = freshSince.Add(LiveRPCTurnFreshWindow)
+		} else {
+			refNow = time.Now().UTC()
+		}
+	} else {
+		refNow = refNow.UTC()
+	}
+
+	bgCtx, cancelBG := context.WithTimeout(ctx, 900*time.Millisecond)
+	bgIDs, bgErr := QueryBackgroundTaskConversationIDsRPC(bgCtx, baseURL, csrfToken)
+	cancelBG()
+	if bgErr == nil && len(bgIDs) > 0 {
+		var liveBG []string
+		for _, bgID := range bgIDs {
+			if traj, has := trajs[bgID]; has && traj.Killed {
 				continue
+			}
+			liveBG = append(liveBG, bgID)
+		}
+		recordRecentBackgroundTaskSeen(liveBG, refNow)
+	}
+
+	effTS, _, _ := computeSubtreeEffectiveTimestamps(trajs, nil, snapshotRecentBackgroundTaskSeen(refNow), refNow)
+
+	rootSet := make(map[string]bool)
+	subSet := make(map[string]bool)
+	for id, traj := range trajs {
+		if traj.Killed {
+			continue
+		}
+		if !isActiveRunningCascadeStatus(traj.Status) && !traj.NotFullyIdle {
+			continue
+		}
+		if !freshSince.IsZero() {
+			if ts, ok := effTS[id]; ok && !isZeroOrAncientYearOne(ts) {
+				if ts.Before(freshSince) {
+					continue
+				}
+			} else if strings.TrimSpace(traj.LastModifiedTime) != "" {
+				if rawTS, rawOK := parseSQLiteTime(traj.LastModifiedTime); rawOK && !isZeroOrAncientYearOne(rawTS) && rawTS.Before(freshSince) {
+					continue
+				}
 			}
 		}
 		if IsSubagentTrajectory(id, traj) {
-			subs = append(subs, id)
+			subSet[id] = true
 		} else {
-			roots = append(roots, id)
+			rootSet[id] = true
 		}
+	}
+
+	if bgErr == nil {
+		for _, bgID := range bgIDs {
+			traj, has := trajs[bgID]
+			if has && traj.Killed {
+				continue
+			}
+			if has && IsSubagentTrajectory(bgID, traj) {
+				subSet[bgID] = true
+			} else {
+				rootSet[bgID] = true
+			}
+		}
+	}
+
+	roots := make([]string, 0, len(rootSet))
+	for id := range rootSet {
+		roots = append(roots, id)
+	}
+	subs := make([]string, 0, len(subSet))
+	for id := range subSet {
+		subs = append(subs, id)
 	}
 	sort.Strings(roots)
 	sort.Strings(subs)
-	return roots, subs, nil
+	return roots, subs, trajs, nil
+}
+
+// QueryActiveAgentCountsRPC queries live in-memory trajectory statuses and active background tasks from language_server.exe
+// and returns separate sorted slices of active root conversation IDs and child subagent IDs modified >= freshSince.
+func QueryActiveAgentCountsRPC(ctx context.Context, baseURL string, csrfToken string, freshSince time.Time) ([]string, []string, error) {
+	roots, subs, _, err := queryActiveHubConversationsRPC(ctx, baseURL, csrfToken, freshSince)
+	return roots, subs, err
 }
 
 // QueryCascadeTrajectoriesRPC queries live in-memory trajectory statuses from language_server.exe
@@ -259,29 +612,210 @@ func QueryCascadeTrajectoriesRPC(ctx context.Context, baseURL string, csrfToken 
 	return roots, err
 }
 
+// QueryDetailedLiveTurnsFromDir queries live Connect-RPC daemon hubs in daemonDir using LiveRPCTurnFreshWindow (30m)
+// so multi-minute deep-thinking steps are never dropped at 90s, falling back to sqliteFallback(sqliteFreshSince) only
+// when no live language_server hub responds.
+func QueryDetailedLiveTurnsFromDir(
+	daemonDir string,
+	isAlive func(uint32) bool,
+	now time.Time,
+	sqliteFreshSince time.Time,
+	sqliteFallback func(time.Time) (int, error),
+) (int, int, string, error) {
+	return QueryDetailedLiveTurnsFromDirWithSummaryDB(daemonDir, "", isAlive, now, sqliteFreshSince, sqliteFallback)
+}
+
+// QueryDetailedLiveTurnsFromDirWithSummaryDB queries live Connect-RPC daemon hubs (covering RUNNING/BUSY/CANCELING
+// trajectories and ListBackgroundTasks) and cross-references conversation_summaries.db not_fully_idle != 0 rows against
+// the live hub trajectory map so parent conversations awaiting subagents, subagent->parent queued message handoffs, and
+// waiting interactive steps never drop to 0 active turns before completion.
+func QueryDetailedLiveTurnsFromDirWithSummaryDB(
+	daemonDir string,
+	summaryDBPath string,
+	isAlive func(uint32) bool,
+	now time.Time,
+	sqliteFreshSince time.Time,
+	sqliteFallback func(time.Time) (int, error),
+) (int, int, string, error) {
+	roots, subs, _, src, err := QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB(daemonDir, summaryDBPath, isAlive, now, sqliteFreshSince, sqliteFallback)
+	return roots, subs, src, err
+}
+
+// QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB returns active root agent count, subagent count, summed live step count
+// across active trajectories, and telemetry source identifier.
+func QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB(
+	daemonDir string,
+	summaryDBPath string,
+	isAlive func(uint32) bool,
+	now time.Time,
+	sqliteFreshSince time.Time,
+	sqliteFallback func(time.Time) (int, error),
+) (int, int, int, string, error) {
+	hubs := ParseLiveDaemonHubs(daemonDir, isAlive)
+	if len(hubs) > 0 {
+		if now.IsZero() {
+			now = time.Now().UTC()
+		} else {
+			now = now.UTC()
+		}
+		rpcFreshSince := now.Add(-LiveRPCTurnFreshWindow)
+		if !sqliteFreshSince.IsZero() && sqliteFreshSince.Before(rpcFreshSince) {
+			rpcFreshSince = sqliteFreshSince
+		}
+		seenRoots := map[string]bool{}
+		seenSubs := map[string]bool{}
+		allLiveTrajs := map[string]TrajectoryInfo{}
+		anySucceeded := false
+		for _, hub := range hubs {
+			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			roots, subs, trajs, err := queryActiveHubConversationsRPCAt(ctx, hub.BaseURL(), hub.CSRFToken, rpcFreshSince, now)
+			cancel()
+			if err != nil {
+				continue
+			}
+			anySucceeded = true
+			for id, info := range trajs {
+				allLiveTrajs[id] = info
+			}
+			for _, id := range roots {
+				seenRoots[id] = true
+			}
+			for _, id := range subs {
+				seenSubs[id] = true
+			}
+		}
+		if anySucceeded {
+			var nfiRows []NotFullyIdleSummaryRow
+			if strings.TrimSpace(summaryDBPath) != "" {
+				nfiRows, _ = QueryNotFullyIdleSummaryRows(summaryDBPath)
+			}
+			effTS, parentOf, rootOf := computeSubtreeEffectiveTimestamps(allLiveTrajs, nfiRows, snapshotRecentBackgroundTaskSeen(now), now)
+
+			// Re-check any RUNNING/BUSY/CANCELING trajectories whose own LastModifiedTime was >30m stale before multi-hub
+			// / SQLite parent links propagated a fresh child subagent timestamp.
+			for id, traj := range allLiveTrajs {
+				if traj.Killed || (!isActiveRunningCascadeStatus(traj.Status) && !traj.NotFullyIdle) {
+					continue
+				}
+				if ts, ok := effTS[id]; ok && !ts.Before(rpcFreshSince) {
+					if IsSubagentTrajectory(id, traj) {
+						seenSubs[id] = true
+					} else {
+						seenRoots[id] = true
+					}
+				}
+			}
+
+			if len(nfiRows) > 0 {
+				activeAncestors := make(map[string]bool, (len(seenSubs)+len(seenRoots))*2)
+				markTransitiveAncestors(seenSubs, parentOf, rootOf, activeAncestors)
+				markTransitiveAncestors(seenRoots, parentOf, rootOf, activeAncestors)
+
+				for _, row := range nfiRows {
+					id := strings.TrimSpace(row.ConversationID)
+					if id == "" {
+						continue
+					}
+					traj, exists := allLiveTrajs[id]
+					if !exists || traj.Killed {
+						continue
+					}
+					ts, hasValidTS := effTS[id]
+					if hasValidTS {
+						if ts.Before(rpcFreshSince) && !activeAncestors[id] {
+							continue
+						}
+					} else if !isActiveRunningCascadeStatus(row.Status) && !isActiveRunningCascadeStatus(traj.Status) && !activeAncestors[id] {
+						continue
+					}
+					if IsSubagentTrajectory(id, traj) || strings.TrimSpace(row.ParentConversationID) != "" || row.NestingDepth > 0 {
+						seenSubs[id] = true
+					} else {
+						seenRoots[id] = true
+					}
+				}
+			}
+
+			stepSum := 0
+			for id := range seenRoots {
+				if t, ok := allLiveTrajs[id]; ok && t.StepCount > 0 {
+					stepSum += t.StepCount
+				}
+			}
+			for id := range seenSubs {
+				if t, ok := allLiveTrajs[id]; ok && t.StepCount > 0 {
+					stepSum += t.StepCount
+				}
+			}
+			return len(seenRoots), len(seenSubs), stepSum, TurnSourceLanguageServerRPC, nil
+		}
+	}
+	if sqliteFallback == nil {
+		return 0, 0, 0, TurnSourceSQLiteFallback, nil
+	}
+	turns, err := sqliteFallback(sqliteFreshSince)
+	return turns, 0, 0, TurnSourceSQLiteFallback, err
+}
+
+// ClassifyQuotaResetWindow classifies a GetUserStatus quotaInfo.resetTime timestamp relative to now into:
+// - "5h" when 0 < resetTime - now <= 5h15m (short-term 5-hour rolling window),
+// - "weekly" when resetTime - now > 5h15m (7-day weekly rolling window),
+// - "expired" when resetTime <= now (already elapsed reset window that must not clamp freshly reset buckets),
+// - "" when resetTime is empty or unparseable.
+func ClassifyQuotaResetWindow(resetTime string, now time.Time) string {
+	trimmed := strings.TrimSpace(resetTime)
+	if trimmed == "" {
+		return ""
+	}
+	ts, ok := ParseTrajectoryTimestamp(trimmed)
+	if !ok {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rem := ts.Sub(now)
+	if rem <= 0 {
+		return "expired"
+	}
+	if rem <= 5*time.Hour+15*time.Minute {
+		return "5h"
+	}
+	return "weekly"
+}
+
 // UserQuotaCreditsSummary captures live Google One AI credits, subscription tier, active IDE model, and pool-separated remaining quotas from GetUserStatus.
 type UserQuotaCreditsSummary struct {
-	Email                  string   `json:"email"`
-	UserTierID             string   `json:"user_tier_id,omitempty"`
-	UserTierName           string   `json:"user_tier_name,omitempty"`
-	AvailablePromptCredits int      `json:"available_prompt_credits"`
-	AvailableFlowCredits   int      `json:"available_flow_credits"`
-	AICreditsAmount        int      `json:"ai_credits_amount"`
-	AICreditsMinUse        int      `json:"ai_credits_min_use"`
-	HasAICreditsInfo       bool     `json:"has_ai_credits_info"`
-	ActiveModelID          string   `json:"active_model_id,omitempty"`
-	ActiveModelLabel       string   `json:"active_model_label,omitempty"`
-	ActiveModelPool        string   `json:"active_model_pool,omitempty"`
-	ActiveModelFraction    float64  `json:"active_model_fraction"`
-	HasActiveModelQuota    bool     `json:"has_active_model_quota"`
-	GeminiMinFraction      float64  `json:"gemini_min_fraction"`
-	HasGeminiQuota         bool     `json:"has_gemini_quota"`
-	ClaudeMinFraction      float64  `json:"claude_min_fraction"`
-	HasClaudeQuota         bool     `json:"has_claude_quota"`
-	MinModelFraction       float64  `json:"min_model_fraction"`
-	HasModelQuota          bool     `json:"has_model_quota"`
-	LowCreditsWarning      bool     `json:"low_credits_warning"`
-	SupportedModels        []string `json:"supported_models,omitempty"`
+	Email                     string   `json:"email"`
+	UserTierID                string   `json:"user_tier_id,omitempty"`
+	UserTierName              string   `json:"user_tier_name,omitempty"`
+	AvailablePromptCredits    int      `json:"available_prompt_credits"`
+	AvailableFlowCredits      int      `json:"available_flow_credits"`
+	AICreditsAmount           int      `json:"ai_credits_amount"`
+	AICreditsMinUse           int      `json:"ai_credits_min_use"`
+	HasAICreditsInfo          bool     `json:"has_ai_credits_info"`
+	ActiveModelID             string   `json:"active_model_id,omitempty"`
+	ActiveModelLabel          string   `json:"active_model_label,omitempty"`
+	ActiveModelPool           string   `json:"active_model_pool,omitempty"`
+	ActiveModelFraction       float64  `json:"active_model_fraction"`
+	ActiveModelResetTime      string   `json:"active_model_reset_time,omitempty"`
+	HasActiveModelQuota       bool     `json:"has_active_model_quota"`
+	GeminiMinFraction         float64  `json:"gemini_min_fraction"`
+	HasGeminiQuota            bool     `json:"has_gemini_quota"`
+	GeminiWeeklyMinFraction   float64  `json:"gemini_weekly_min_fraction,omitempty"`
+	HasGeminiWeeklyQuota      bool     `json:"has_gemini_weekly_quota,omitempty"`
+	GeminiFiveHourMinFraction float64  `json:"gemini_five_hour_min_fraction,omitempty"`
+	HasGeminiFiveHourQuota    bool     `json:"has_gemini_five_hour_quota,omitempty"`
+	ClaudeMinFraction         float64  `json:"claude_min_fraction"`
+	HasClaudeQuota            bool     `json:"has_claude_quota"`
+	ClaudeWeeklyMinFraction   float64  `json:"claude_weekly_min_fraction,omitempty"`
+	HasClaudeWeeklyQuota      bool     `json:"has_claude_weekly_quota,omitempty"`
+	ClaudeFiveHourMinFraction float64  `json:"claude_five_hour_min_fraction,omitempty"`
+	HasClaudeFiveHourQuota    bool     `json:"has_claude_five_hour_quota,omitempty"`
+	MinModelFraction          float64  `json:"min_model_fraction"`
+	HasModelQuota             bool     `json:"has_model_quota"`
+	LowCreditsWarning         bool     `json:"low_credits_warning"`
+	SupportedModels           []string `json:"supported_models,omitempty"`
 }
 
 // ClassifyModelPool classifies a model label/identifier into "claude" (3P Claude & GPT pool) or "gemini".
@@ -433,6 +967,7 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 		}
 	}
 
+	nowUTC := time.Now().UTC()
 	seenSupported := make(map[string]bool)
 	for _, cfg := range parsed.UserStatus.CascadeModelConfigData.ClientModelConfigs {
 		cfgID := strings.TrimSpace(cfg.ModelOrAlias.Model)
@@ -453,8 +988,10 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 		}
 
 		var frac float64
+		var resetRaw string
 		hasFrac := false
 		if cfg.QuotaInfo != nil {
+			resetRaw = strings.TrimSpace(cfg.QuotaInfo.ResetTime)
 			switch {
 			case cfg.QuotaInfo.RemainingFraction != nil:
 				frac = *cfg.QuotaInfo.RemainingFraction
@@ -464,18 +1001,21 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 					frac = 1
 				}
 				hasFrac = true
-			case cfg.QuotaInfo.IsExhausted || strings.TrimSpace(cfg.QuotaInfo.ResetTime) != "":
+			case cfg.QuotaInfo.IsExhausted || resetRaw != "":
 				// Proto3 JSON omits remainingFraction when exhausted (0.0) while resetTime is populated!
 				frac = 0.0
 				hasFrac = true
 			}
 		}
 
+		winKind := ClassifyQuotaResetWindow(resetRaw, nowUTC)
+
 		if sum.ActiveModelID != "" && cfgID == sum.ActiveModelID {
 			sum.ActiveModelLabel = strings.TrimSpace(cfg.Label)
 			sum.ActiveModelPool = pool
 			if hasFrac {
 				sum.ActiveModelFraction = frac
+				sum.ActiveModelResetTime = resetRaw
 				sum.HasActiveModelQuota = true
 			}
 		}
@@ -492,10 +1032,34 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 				sum.ClaudeMinFraction = frac
 				sum.HasClaudeQuota = true
 			}
+			switch winKind {
+			case "5h":
+				if !sum.HasClaudeFiveHourQuota || frac < sum.ClaudeFiveHourMinFraction {
+					sum.ClaudeFiveHourMinFraction = frac
+					sum.HasClaudeFiveHourQuota = true
+				}
+			case "weekly":
+				if !sum.HasClaudeWeeklyQuota || frac < sum.ClaudeWeeklyMinFraction {
+					sum.ClaudeWeeklyMinFraction = frac
+					sum.HasClaudeWeeklyQuota = true
+				}
+			}
 		} else {
 			if !sum.HasGeminiQuota || frac < sum.GeminiMinFraction {
 				sum.GeminiMinFraction = frac
 				sum.HasGeminiQuota = true
+			}
+			switch winKind {
+			case "5h":
+				if !sum.HasGeminiFiveHourQuota || frac < sum.GeminiFiveHourMinFraction {
+					sum.GeminiFiveHourMinFraction = frac
+					sum.HasGeminiFiveHourQuota = true
+				}
+			case "weekly":
+				if !sum.HasGeminiWeeklyQuota || frac < sum.GeminiWeeklyMinFraction {
+					sum.GeminiWeeklyMinFraction = frac
+					sum.HasGeminiWeeklyQuota = true
+				}
 			}
 		}
 	}
@@ -767,12 +1331,12 @@ func QueryActiveConversationModelsRPC(ctx context.Context, baseURL string, csrfT
 
 // QueryDefaultActiveConversationModels queries live daemon hubs for the generatorModel enums used by active root conversations.
 func QueryDefaultActiveConversationModels() []string {
-	hubs := ParseLiveDaemonHubs(DefaultDaemonDir(), IsProcessAlive)
+	hubs := ParseLiveDaemonHubs(DefaultDaemonDir(), IsLanguageServerProcessAlive)
 	seen := make(map[string]bool)
 	freshSince := time.Now().Add(-5 * time.Minute)
 	for _, hub := range hubs {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		models, err := QueryActiveConversationModelsRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken, freshSince)
+		models, err := QueryActiveConversationModelsRPC(ctx, hub.BaseURL(), hub.CSRFToken, freshSince)
 		cancel()
 		if err != nil {
 			continue
@@ -1090,7 +1654,7 @@ func WaitForAccountEmailAcrossHubsExcluding(
 				continue
 			}
 			callCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-			got, err := QueryUserStatusRPC(callCtx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken)
+			got, err := QueryUserStatusRPC(callCtx, hub.BaseURL(), hub.CSRFToken)
 			cancel()
 			if err != nil {
 				lastErr = err
@@ -1138,15 +1702,23 @@ func WaitForAccountEmailAcrossHubsExcluding(
 // (1) midTurnCount: conversations paused cleanly between tool completion and the next planner step,
 // (2) quotaStalled: whether any recent transcript ended with terminal AI credits or quota exhaustion.
 func InspectBrainTurnActivity(brainDir string, now time.Time, maxAge time.Duration) (midTurnCount int, quotaStalled bool) {
+	mid, stalled, _ := InspectBrainTurnActivityDetailed(brainDir, now, maxAge)
+	return mid, stalled
+}
+
+// InspectBrainTurnActivityDetailed inspects recent conversation transcripts and additionally reports latestStalledAt
+// (the newest file modification timestamp among transcripts ending on a terminal quota/credits exhaustion error) so
+// pre-switch quota errors from an earlier account never re-trigger bogus post-switch auto-switches.
+func InspectBrainTurnActivityDetailed(brainDir string, now time.Time, maxAge time.Duration) (midTurnCount int, quotaStalled bool, latestStalledAt time.Time) {
 	if strings.TrimSpace(brainDir) == "" {
-		return 0, false
+		return 0, false, time.Time{}
 	}
 	if maxAge <= 0 {
 		maxAge = 20 * time.Second
 	}
 	entries, err := os.ReadDir(brainDir)
 	if err != nil {
-		return 0, false
+		return 0, false, time.Time{}
 	}
 	cutoff := now.Add(-maxAge)
 	for _, ent := range entries {
@@ -1164,9 +1736,12 @@ func InspectBrainTurnActivity(brainDir string, now time.Time, maxAge time.Durati
 		}
 		if stalled {
 			quotaStalled = true
+			if latestStalledAt.IsZero() || info.ModTime().After(latestStalledAt) {
+				latestStalledAt = info.ModTime()
+			}
 		}
 	}
-	return midTurnCount, quotaStalled
+	return midTurnCount, quotaStalled, latestStalledAt
 }
 
 // InspectBrainMidTurnTurns checks recent conversation transcripts for an intermediate step gap
@@ -1278,7 +1853,32 @@ func ScanInterruptedBrainConversations(brainDir string, now time.Time, maxAge ti
 	return out
 }
 
+// InspectConversationInterruptReason checks a single conversation's transcript tail and returns
+// "quota_error" or "interrupted" if it stopped mid-turn, or "" if it completed cleanly or is awaiting user input.
+func InspectConversationInterruptReason(brainDir string, convID string) string {
+	return InspectHotSwapDropReason(brainDir, convID, false)
+}
+
+// InspectHotSwapDropReason checks a pre-hot-swap RUNNING conversation's transcript tail and returns a non-empty
+// interrupt reason when the turn dropped mid-execution ("quota_error", "interrupted", or "switch_canceled" when
+// allowCanceled is true during the initial post-switch settle/reload window), or "" for clean completions and
+// late manual user cancellations.
+func InspectHotSwapDropReason(brainDir string, convID string, allowCanceled bool) string {
+	if strings.TrimSpace(brainDir) == "" || strings.TrimSpace(convID) == "" {
+		return ""
+	}
+	tp := filepath.Join(brainDir, strings.TrimSpace(convID), ".system_generated", "logs", "transcript.jsonl")
+	if _, err := os.Stat(tp); err != nil {
+		return ""
+	}
+	return inspectTranscriptResumeReasonWithCancel(tp, allowCanceled)
+}
+
 func inspectTranscriptResumeReason(path string) string {
+	return inspectTranscriptResumeReasonWithCancel(path, false)
+}
+
+func inspectTranscriptResumeReasonWithCancel(path string, allowCanceled bool) string {
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
@@ -1317,13 +1917,20 @@ func inspectTranscriptResumeReason(path string) string {
 		if json.Unmarshal(line, &step) != nil {
 			continue
 		}
+		statusUp := strings.ToUpper(strings.TrimSpace(step.Status))
 		if step.Type == "ERROR_MESSAGE" || strings.TrimSpace(step.Error) != "" {
 			return "quota_error"
+		}
+		if step.Source == "MODEL" && statusUp == "ERROR" {
+			return "interrupted"
+		}
+		if allowCanceled && step.Source == "MODEL" && (statusUp == "CANCELED" || statusUp == "CANCELLED") {
+			return "switch_canceled"
 		}
 		if step.Type == "USER_INPUT" {
 			return ""
 		}
-		if step.Source == "MODEL" && step.Type == "GENERIC" && step.Status == "DONE" {
+		if step.Source == "MODEL" && step.Type == "GENERIC" && statusUp == "DONE" {
 			return "interrupted"
 		}
 		if step.Type == "PLANNER_RESPONSE" && len(step.ToolCalls) > 0 {

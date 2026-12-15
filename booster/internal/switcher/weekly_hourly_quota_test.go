@@ -731,3 +731,92 @@ func TestWindowSeparated_RescueCandidate_SmartSurvivalMargin_PreWarm5h_AndConfig
 		t.Fatalf("expected PrimeUntouchedTimers to pre-warm 5h on dying.12wk@example.com (Weekly=12%% >= 2%%+5%%), got rep=%+v err=%v calls=%d", rep, pErr, primedModels.Load())
 	}
 }
+
+func TestLiveSummaryWindowClassified5h_ClampsQuotaStoreAndTriggersAt10PctWithoutWeeklyOrLastMileMasking(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := switcher.DefaultConfig()
+	cfg.QuotaThreshold = 0.10       // User configured 10% 5h threshold
+	cfg.WeeklyQuotaThreshold = 0.01 // User configured 1% Weekly threshold
+	cfg.LastMileDrain = true
+
+	// 1. Exact reproduction of 18:35 / 19:22 bug:
+	// Account has Weekly=10.8% (near 10% 5h threshold) and stale cached FiveHour=14.0% (> 10%).
+	// Live GetUserStatus reports 5h window remainingFraction=8.5% (0.085 <= 0.10, YET > 0.108 - 0.03 = 0.078!).
+	qs := switcher.NewQuotaStore(t.TempDir(), "")
+	qs.Set(switcher.AccountQuota{
+		Email:                  "low5h.near10wk@example.com",
+		Tier:                   "PRO",
+		ProjectID:              "aicode-consumers",
+		WeeklyFraction:         0.108,
+		FiveHourFraction:       0.140,
+		ClaudeWeeklyFraction:   0.99,
+		ClaudeFiveHourFraction: 1.0,
+		HasClaudeQuota:         true,
+		WeeklyReset:            now.Add(104 * time.Hour).Format(time.RFC3339),
+		FiveHourReset:          now.Add(3 * time.Hour).Format(time.RFC3339),
+	})
+
+	liveSum := &idlegate.UserQuotaCreditsSummary{
+		Email:                     "low5h.near10wk@example.com",
+		ActiveModelPool:           "gemini",
+		ActiveModelFraction:       0.085,
+		ActiveModelResetTime:      now.Add(3 * time.Hour).Format(time.RFC3339),
+		HasActiveModelQuota:       true,
+		GeminiMinFraction:         0.085,
+		HasGeminiQuota:            true,
+		GeminiFiveHourMinFraction: 0.085,
+		HasGeminiFiveHourQuota:    true,
+		MinModelFraction:          0.085,
+		HasModelQuota:             true,
+	}
+
+	// Verify EvaluateAutoSwitchTriggerWithContext triggers BEFORE QuotaStore clamping (pure evaluation accuracy)
+	preQ, _ := qs.Get("low5h.near10wk@example.com")
+	if _, reason := switcher.EvaluateAutoSwitchTriggerWithContext(liveSum, preQ, true, cfg, false, 1, 0, 0); reason == "" || !strings.Contains(reason, "5h") {
+		t.Fatalf("expected 8.5%% live 5h fraction (with Weekly=10.8%%) to trigger 10%% 5h switch immediately, got %q", reason)
+	}
+
+	// Verify UpdateFromLiveSummaryWithFallbackTier clamps hydrated FiveHourFraction to 0.085 while preserving WeeklyFraction=0.108
+	qs.UpdateFromLiveSummaryWithFallbackTier(liveSum, "PRO")
+	afterQ, _ := qs.Get("low5h.near10wk@example.com")
+	if math.Abs(afterQ.FiveHourFraction-0.085) > 1e-6 {
+		t.Fatalf("expected QuotaStore FiveHourFraction clamped from 0.140 to 0.085, got %v", afterQ.FiveHourFraction)
+	}
+	if math.Abs(afterQ.WeeklyFraction-0.108) > 1e-6 {
+		t.Fatalf("expected QuotaStore WeeklyFraction untouched at 0.108, got %v", afterQ.WeeklyFraction)
+	}
+
+	// 2. When WeeklyQuotaThreshold > 0 (explicit decoupled 5h=10% & Weekly=1% sliders), LastMileDrain MUST NOT undercut
+	// the user's explicit 10% 5h threshold down to 6% — neither during <45m 5h reset NOR during <6h Weekly reset!
+	qLastMile5hDecoupled := switcher.AccountQuota{
+		Email:            "decoupled.lastmile5h@example.com",
+		Tier:             "PRO",
+		ProjectID:        "aicode-consumers",
+		WeeklyFraction:   0.65,
+		FiveHourFraction: 0.085, // 8.5% <= 10% setup!
+		WeeklyReset:      now.Add(96 * time.Hour).Format(time.RFC3339),
+		FiveHourReset:    now.Add(20 * time.Minute).Format(time.RFC3339),
+	}
+	if _, reason := switcher.EvaluateAutoSwitchTriggerWithContext(nil, qLastMile5hDecoupled, true, cfg, false, 1, 0, 0); reason == "" || !strings.Contains(reason, "5h") {
+		t.Fatalf("expected decoupled 10%% 5h threshold NOT to be overridden down to 6%% during <45m 5h reset, got %q", reason)
+	}
+
+	// Even in legacy unified mode (WeeklyQuotaThreshold == 0, QuotaThreshold = 0.10), a <6h WeeklyReset MUST NOT lower
+	// fiveHourThreshold to 6% when FiveHourReset is still 4 hours away!
+	cfgUnified10 := switcher.DefaultConfig()
+	cfgUnified10.QuotaThreshold = 0.10
+	cfgUnified10.WeeklyQuotaThreshold = 0
+	cfgUnified10.LastMileDrain = true
+	qShortWkLong5h := switcher.AccountQuota{
+		Email:            "shortwk.long5h@example.com",
+		Tier:             "PRO",
+		ProjectID:        "aicode-consumers",
+		WeeklyFraction:   0.25,
+		FiveHourFraction: 0.085, // 8.5% <= 10% 5h threshold, 5h resets in 4h (NOT in 45m last-mile!)
+		WeeklyReset:      now.Add(3 * time.Hour).Format(time.RFC3339),
+		FiveHourReset:    now.Add(4 * time.Hour).Format(time.RFC3339),
+	}
+	if _, reason := switcher.EvaluateAutoSwitchTriggerWithContext(nil, qShortWkLong5h, true, cfgUnified10, false, 1, 0, 0); reason == "" || !strings.Contains(reason, "5h") {
+		t.Fatalf("expected <6h WeeklyReset NOT to contaminate 5h threshold when 5h reset is 4h away, got %q", reason)
+	}
+}

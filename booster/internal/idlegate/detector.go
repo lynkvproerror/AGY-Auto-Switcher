@@ -24,8 +24,10 @@ type State struct {
 	ActiveAgentCount    int       `json:"active_agent_count"`
 	ActiveSubagentCount int       `json:"active_subagent_count"`
 	ActiveTurnCount     int       `json:"active_turn_count"`
+	ActiveStepCount     int       `json:"active_step_count,omitempty"`
 	TurnSource          string    `json:"turn_source,omitempty"`
 	QuotaStalled        bool      `json:"quota_stalled,omitempty"`
+	QuotaStalledAt      time.Time `json:"quota_stalled_at,omitempty"`
 	CheckedAt           time.Time `json:"checked_at"`
 }
 
@@ -41,26 +43,34 @@ type HybridTurnQuerier func(freshSince time.Time) (int, string, error)
 // DetailedTurnQuerier returns separate root agent count and child subagent count plus telemetry source identifier.
 type DetailedTurnQuerier func(freshSince time.Time) (rootCount int, subagentCount int, source string, err error)
 
+// DetailedTurnStepQuerier returns separate root agent count, child subagent count, summed live step count, and source identifier.
+type DetailedTurnStepQuerier func(freshSince time.Time) (rootCount int, subagentCount int, stepCount int, source string, err error)
+
 // MidTurnChecker reports conversations currently in a brief pause between tool completion and next planner step.
 type MidTurnChecker func(now time.Time) (int, error)
 
 // QuotaStalledChecker reports whether a live conversation halted cleanly due to AI credits/quota exhaustion.
 type QuotaStalledChecker func(now time.Time) (bool, error)
 
+// QuotaStalledDetailedChecker reports whether a live conversation halted on AI credits/quota exhaustion and the latest stall timestamp.
+type QuotaStalledDetailedChecker func(now time.Time) (bool, time.Time, error)
+
 // DetectorOption customizes Detector dependencies for production or testing.
 type DetectorOption func(*Detector)
 
 // Detector checks Antigravity child processes and live conversation state for active RAN/turns.
 type Detector struct {
-	scanProcs         ProcessScanner
-	queryDetailed     DetailedTurnQuerier
-	midTurnCheck      MidTurnChecker
-	quotaStalledCheck QuotaStalledChecker
-	customTurnQuerier bool
-	customMidTurn     bool
-	customQuotaStall  bool
-	clock             func() time.Time
-	turnFreshWindow   time.Duration
+	scanProcs            ProcessScanner
+	queryDetailed        DetailedTurnQuerier
+	queryDetailedSteps   DetailedTurnStepQuerier
+	midTurnCheck         MidTurnChecker
+	quotaStalledCheck    QuotaStalledChecker
+	quotaStalledDetailed QuotaStalledDetailedChecker
+	customTurnQuerier    bool
+	customMidTurn        bool
+	customQuotaStall     bool
+	clock                func() time.Time
+	turnFreshWindow      time.Duration
 }
 
 // WithProcessScanner injects a custom process scanner.
@@ -77,6 +87,7 @@ func WithTurnQuerier(fn TurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
+			d.queryDetailedSteps = nil
 			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
 				n, err := fn(cutoff)
 				return n, 0, TurnSourceSQLiteFallback, err
@@ -90,6 +101,7 @@ func WithHybridTurnQuerier(fn HybridTurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
+			d.queryDetailedSteps = nil
 			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
 				n, src, err := fn(cutoff)
 				return n, 0, src, err
@@ -103,7 +115,22 @@ func WithDetailedTurnQuerier(fn DetailedTurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
+			d.queryDetailedSteps = nil
 			d.queryDetailed = fn
+		}
+	}
+}
+
+// WithDetailedTurnStepQuerier injects a turn querier reporting root agent, subagent, and active step counts.
+func WithDetailedTurnStepQuerier(fn DetailedTurnStepQuerier) DetectorOption {
+	return func(d *Detector) {
+		if fn != nil {
+			d.customTurnQuerier = true
+			d.queryDetailedSteps = fn
+			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
+				r, s, _, src, err := fn(cutoff)
+				return r, s, src, err
+			}
 		}
 	}
 }
@@ -123,7 +150,22 @@ func WithQuotaStalledChecker(fn QuotaStalledChecker) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customQuotaStall = true
+			d.quotaStalledDetailed = nil
 			d.quotaStalledCheck = fn
+		}
+	}
+}
+
+// WithQuotaStalledDetailedChecker injects a terminal AI-credits/quota stall checker reporting the latest stall timestamp.
+func WithQuotaStalledDetailedChecker(fn QuotaStalledDetailedChecker) DetectorOption {
+	return func(d *Detector) {
+		if fn != nil {
+			d.customQuotaStall = true
+			d.quotaStalledDetailed = fn
+			d.quotaStalledCheck = func(now time.Time) (bool, error) {
+				stalled, _, err := fn(now)
+				return stalled, err
+			}
 		}
 	}
 }
@@ -140,12 +182,14 @@ func WithClock(fn func() time.Time) DetectorOption {
 // NewDetector creates a Detector wired to Windows process + live RPC (SQLite fallback) defaults unless overridden.
 func NewDetector(opts ...DetectorOption) *Detector {
 	d := &Detector{
-		scanProcs:         defaultScanProcesses,
-		queryDetailed:     defaultQueryDetailedLiveTurns,
-		midTurnCheck:      defaultQueryMidTurnTurns,
-		quotaStalledCheck: defaultQueryQuotaStalled,
-		clock:             time.Now,
-		turnFreshWindow:   90 * time.Second,
+		scanProcs:            defaultScanProcesses,
+		queryDetailed:        defaultQueryDetailedLiveTurns,
+		queryDetailedSteps:   defaultQueryDetailedLiveTurnsAndSteps,
+		midTurnCheck:         defaultQueryMidTurnTurns,
+		quotaStalledCheck:    defaultQueryQuotaStalled,
+		quotaStalledDetailed: defaultQueryQuotaStalledDetailed,
+		clock:                time.Now,
+		turnFreshWindow:      90 * time.Second,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -157,6 +201,7 @@ func NewDetector(opts ...DetectorOption) *Detector {
 	}
 	if d.customTurnQuerier && !d.customQuotaStall {
 		d.quotaStalledCheck = nil
+		d.quotaStalledDetailed = nil
 	}
 	return d
 }
@@ -175,7 +220,22 @@ func (d *Detector) Probe() State {
 		}
 	}
 
-	if d.queryDetailed != nil {
+	if d.queryDetailedSteps != nil {
+		cutoff := now.UTC().Add(-d.turnFreshWindow)
+		if roots, subs, steps, src, err := d.queryDetailedSteps(cutoff); err == nil {
+			state.TurnSource = src
+			if roots > 0 {
+				state.ActiveAgentCount = roots
+			}
+			if subs > 0 {
+				state.ActiveSubagentCount = subs
+			}
+			if steps > 0 {
+				state.ActiveStepCount = steps
+			}
+			state.ActiveTurnCount = state.ActiveAgentCount + state.ActiveSubagentCount
+		}
+	} else if d.queryDetailed != nil {
 		cutoff := now.UTC().Add(-d.turnFreshWindow)
 		if roots, subs, src, err := d.queryDetailed(cutoff); err == nil {
 			state.TurnSource = src
@@ -197,9 +257,16 @@ func (d *Detector) Probe() State {
 			}
 		}
 	}
-	if state.ActiveRanCount == 0 && state.ActiveTurnCount == 0 && d.quotaStalledCheck != nil {
-		if stalled, err := d.quotaStalledCheck(now); err == nil && stalled {
-			state.QuotaStalled = true
+	if state.ActiveRanCount == 0 && state.ActiveTurnCount == 0 {
+		if d.quotaStalledDetailed != nil {
+			if stalled, stalledAt, err := d.quotaStalledDetailed(now); err == nil && stalled {
+				state.QuotaStalled = true
+				state.QuotaStalledAt = stalledAt
+			}
+		} else if d.quotaStalledCheck != nil {
+			if stalled, err := d.quotaStalledCheck(now); err == nil && stalled {
+				state.QuotaStalled = true
+			}
 		}
 	}
 
@@ -230,6 +297,55 @@ func (d *Detector) Probe() State {
 	return state
 }
 
+// IsAntigravityDesktopProcess reports true when exeName is Antigravity.exe running as an Electron GUI/renderer/helper
+// process, and false when Antigravity.exe is invoked as a headless ELECTRON_RUN_AS_NODE sidecar worker (e.g. agy-node.cmd
+// --import=.../sidecar_sdk/register_loader.js) that never opens resources/app.asar. Fails closed (true) if cmdLine is empty.
+func IsAntigravityDesktopProcess(exeName string, cmdLine string) bool {
+	if !strings.EqualFold(strings.TrimSpace(filepath.Base(exeName)), "Antigravity.exe") {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(cmdLine))
+	if low == "" {
+		return true
+	}
+	if strings.Contains(low, "--type=") || strings.Contains(low, "--app-path=") {
+		return true
+	}
+	for _, marker := range []string{
+		"sidecar_sdk",
+		"register_loader.js",
+		"agy-node.cmd",
+	} {
+		if strings.Contains(low, marker) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsAntigravityUpdaterProcess reports true when exeName / cmdLine belongs to an active Antigravity NSIS installer
+// or electron-updater elevation helper (never matching normal user shells or Antigravity.exe itself).
+func IsAntigravityUpdaterProcess(exeName string, cmdLine string) bool {
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(exeName)))
+	if base == "" || base == "antigravity.exe" {
+		return false
+	}
+	if base == "antigravity-x64.exe" || base == "antigravity-arm64.exe" ||
+		strings.HasPrefix(base, "antigravitysetup") || strings.HasPrefix(base, "antigravity-setup") {
+		return true
+	}
+	if base == "elevate.exe" || base == "au_.exe" || strings.HasSuffix(base, ".tmp") {
+		low := strings.ToLower(strings.TrimSpace(cmdLine))
+		if strings.Contains(low, "antigravity-updater") ||
+			strings.Contains(low, "antigravity-x64.exe") ||
+			strings.Contains(low, "antigravitysetup") ||
+			strings.Contains(low, `programs\antigravity`) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLanguageServerName(exeName string) bool {
 	base := strings.ToLower(strings.TrimSpace(filepath.Base(exeName)))
 	return strings.HasPrefix(base, "language_server")
@@ -246,28 +362,35 @@ func isIgnoredHelperName(exeName string) bool {
 
 func isPermanentHelperExecutable(exeName string) bool {
 	base := strings.ToLower(strings.TrimSpace(filepath.Base(exeName)))
-	if base == "windows-mcp.exe" || strings.HasSuffix(base, "-mcp.exe") || strings.HasSuffix(base, "_mcp.exe") {
+	if base == "windows-mcp.exe" || base == "fastsh.exe" || base == "cua.exe" || base == "cua-driver.exe" || base == "cua-driver-serve.exe" ||
+		strings.HasSuffix(base, "-mcp.exe") || strings.HasSuffix(base, "_mcp.exe") {
 		return true
 	}
 	return false
 }
 
 func isPermanentSidecarCommand(cmdLine string) bool {
-	low := strings.ToLower(cmdLine)
+	low := strings.TrimSpace(strings.ToLower(cmdLine))
 	if low == "" {
 		return false
+	}
+	if strings.HasSuffix(low, " mcp") || strings.HasSuffix(low, "\tmcp") || strings.HasSuffix(low, " --mcp") {
+		return true
 	}
 	markers := []string{
 		"sidecar_sdk",
 		"register_loader.js",
 		"agy-node.cmd",
 		"mcp-server",
+		"mcp_server",
 		"modelcontextprotocol",
 		"chrome-devtools-mcp",
 		"language_server",
 		"fl_studio_mcp",
 		"fl-studio-mcp",
 		"windows-mcp",
+		"rea-agents",
+		"cua-driver",
 		"gitnexus",
 		"codegraph",
 		"serve --mcp",

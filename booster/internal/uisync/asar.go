@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,10 +32,15 @@ const asarBlockSize = 4 * 1024 * 1024
 
 // BridgeConfig configures paths and lifecycle callbacks for BridgeManager.
 type BridgeConfig struct {
-	AsarPath        string
-	BoosterURL      string
-	IsAppRunning    func() bool
-	RestartUIWindow func(ctx context.Context) error
+	AsarPath           string
+	BoosterURL         string
+	PendingUpdaterDir  string
+	IsAppRunning       func() bool
+	IsUpdaterRunning   func() bool
+	StopUIWindow       func(ctx context.Context) error
+	RunUpdateInstaller func(ctx context.Context, exePath string, args ...string) error
+	StartUIWindow      func(ctx context.Context) error
+	RestartUIWindow    func(ctx context.Context) error
 }
 
 // BridgeStatus summarizes on-disk archive state for API telemetry.
@@ -66,6 +74,106 @@ func DefaultAntigravityAsarPath() string {
 		return p
 	}
 	return p
+}
+
+// DefaultPendingUpdaterDir returns electron-updater's pending NSIS download folder on Windows.
+func DefaultPendingUpdaterDir() string {
+	localApp := os.Getenv("LOCALAPPDATA")
+	if strings.TrimSpace(localApp) == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			localApp = filepath.Join(home, "AppData", "Local")
+		}
+	}
+	if localApp == "" {
+		return ""
+	}
+	return filepath.Join(localApp, "antigravity-updater", "pending")
+}
+
+type pendingUpdateInfo struct {
+	FileName string `json:"fileName"`
+	Sha512   string `json:"sha512"`
+}
+
+// ResolvePendingUpdateInstaller inspects pendingDir/update-info.json and returns the verified NSIS installer path
+// (verifying full SHA-512 digest when present so partial or corrupted downloads are never executed).
+func ResolvePendingUpdateInstaller(pendingDir string) string {
+	dir := strings.TrimSpace(pendingDir)
+	if dir == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "update-info.json"))
+	if err != nil {
+		return ""
+	}
+	var info pendingUpdateInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return ""
+	}
+	fn := strings.TrimSpace(info.FileName)
+	if fn == "" || filepath.Base(fn) != fn || !strings.HasSuffix(strings.ToLower(fn), ".exe") {
+		return ""
+	}
+	full := filepath.Join(dir, fn)
+	st, err := os.Stat(full)
+	if err != nil || st.IsDir() || st.Size() <= 0 {
+		return ""
+	}
+	if expB64 := strings.TrimSpace(info.Sha512); expB64 != "" {
+		expBytes, decErr := base64.StdEncoding.DecodeString(expB64)
+		if decErr != nil {
+			expBytes, decErr = base64.RawStdEncoding.DecodeString(strings.TrimRight(expB64, "="))
+		}
+		if decErr != nil || len(expBytes) != sha512.Size {
+			return ""
+		}
+		f, openErr := os.Open(full)
+		if openErr != nil {
+			return ""
+		}
+		h := sha512.New()
+		_, cpErr := io.Copy(h, f)
+		_ = f.Close()
+		if cpErr != nil || !bytes.Equal(h.Sum(nil), expBytes) {
+			return ""
+		}
+	}
+	return full
+}
+
+func defaultRunPendingInstaller(ctx context.Context, exePath string, args ...string) error {
+	cmd := exec.CommandContext(ctx, exePath, args...)
+	cmd.Dir = filepath.Dir(exePath)
+	hideConsoleWindow(cmd)
+	return cmd.Run()
+}
+
+// ApplyPendingNSISUpdate silently executes a verified pending Antigravity NSIS update with [--updated /S]
+// (omitting --force-run so Antigravity.exe does NOT auto-launch before BridgeManager patches the new app.asar).
+func ApplyPendingNSISUpdate(
+	ctx context.Context,
+	pendingDir string,
+	runFn func(ctx context.Context, exePath string, args ...string) error,
+) (bool, error) {
+	installer := ResolvePendingUpdateInstaller(pendingDir)
+	if installer == "" {
+		return false, nil
+	}
+	if runFn == nil {
+		runFn = defaultRunPendingInstaller
+	}
+	installCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		installCtx, cancel = context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+	}
+	if err := runFn(installCtx, installer, "--updated", "/S"); err != nil {
+		return false, err
+	}
+	_ = os.Remove(filepath.Join(pendingDir, "update-info.json"))
+	_ = os.Remove(installer)
+	return true, nil
 }
 
 // isCurrentBridgeOnly reports true strictly when the V2 BridgeMarker is present with no legacy V1 block.
@@ -113,36 +221,86 @@ func NewBridgeManager(cfg BridgeConfig) *BridgeManager {
 	if strings.TrimSpace(cfg.BoosterURL) == "" {
 		cfg.BoosterURL = "http://127.0.0.1:18990"
 	}
+	if strings.TrimSpace(cfg.PendingUpdaterDir) == "" {
+		defAsar := DefaultAntigravityAsarPath()
+		if defAsar != "" && strings.EqualFold(filepath.Clean(cfg.AsarPath), filepath.Clean(defAsar)) {
+			cfg.PendingUpdaterDir = DefaultPendingUpdaterDir()
+		}
+	}
 	if cfg.IsAppRunning == nil {
 		cfg.IsAppRunning = func() bool {
-			alive, _ := idlegate.HasProcessRunning("Antigravity.exe")
+			alive, _ := idlegate.HasAntigravityDesktopRunning()
 			return alive
 		}
 	}
-	if cfg.RestartUIWindow == nil {
-		cfg.RestartUIWindow = defaultGracefulRestartAntigravity(cfg.AsarPath)
+	if cfg.IsUpdaterRunning == nil {
+		cfg.IsUpdaterRunning = func() bool {
+			alive, _ := idlegate.HasAntigravityUpdaterRunning()
+			return alive
+		}
+	}
+	if cfg.RunUpdateInstaller == nil {
+		cfg.RunUpdateInstaller = defaultRunPendingInstaller
 	}
 	return &BridgeManager{cfg: cfg}
 }
 
-func defaultGracefulRestartAntigravity(asarPath string) func(ctx context.Context) error {
+func defaultStopAntigravity(drainLanguageServer bool) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
-		exePath := filepath.Join(filepath.Dir(filepath.Dir(asarPath)), "Antigravity.exe")
-		staged := asarPath + ".agy-staged"
 		killCmd := exec.CommandContext(ctx, "taskkill", "/IM", "Antigravity.exe")
 		hideConsoleWindow(killCmd)
 		_ = killCmd.Run()
-		deadline := time.Now().Add(8 * time.Second)
+		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			alive, _ := idlegate.HasProcessRunning("Antigravity.exe")
+			alive, _ := idlegate.HasAntigravityDesktopRunning()
 			if !alive {
 				break
 			}
-			time.Sleep(200 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 		}
-		if _, err := os.Stat(staged); err == nil {
-			_ = os.Rename(staged, asarPath)
+		if alive, _ := idlegate.HasAntigravityDesktopRunning(); alive {
+			forceCmd := exec.CommandContext(ctx, "taskkill", "/F", "/IM", "Antigravity.exe")
+			hideConsoleWindow(forceCmd)
+			_ = forceCmd.Run()
+			forceDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(forceDeadline) {
+				if stillAlive, _ := idlegate.HasAntigravityDesktopRunning(); !stillAlive {
+					break
+				}
+				time.Sleep(120 * time.Millisecond)
+			}
 		}
+		if drainLanguageServer {
+			lsDeadline := time.Now().Add(2500 * time.Millisecond)
+			for time.Now().Before(lsDeadline) {
+				pids, _ := idlegate.FindLanguageServerPIDs()
+				if len(pids) == 0 {
+					break
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+			if pids, _ := idlegate.FindLanguageServerPIDs(); len(pids) > 0 {
+				for _, pid := range pids {
+					fc := exec.CommandContext(ctx, "taskkill", "/F", "/PID", strconv.FormatUint(uint64(pid), 10))
+					hideConsoleWindow(fc)
+					_ = fc.Run()
+				}
+				waitExit := time.Now().Add(2 * time.Second)
+				for time.Now().Before(waitExit) {
+					if rem, _ := idlegate.FindLanguageServerPIDs(); len(rem) == 0 {
+						break
+					}
+					time.Sleep(120 * time.Millisecond)
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func defaultStartAntigravity(asarPath string) func(ctx context.Context) error {
+	return func(_ context.Context) error {
+		exePath := filepath.Join(filepath.Dir(filepath.Dir(asarPath)), "Antigravity.exe")
 		if _, err := os.Stat(exePath); err == nil {
 			cmd := exec.Command(exePath)
 			cmd.Dir = filepath.Dir(exePath)
@@ -460,26 +618,79 @@ func (m *BridgeManager) EnsureBridge() (BridgeStatus, error) {
 	return st, nil
 }
 
-// ActivateNow gracefully restarts the UI window (caller must verify IdleGate is 100% idle first!),
-// applies the staged archive atomically while closed, and relaunches the window.
+// ActivateNow gracefully stops the UI window (caller must verify IdleGate is 100% idle first!),
+// applies any verified pending Antigravity NSIS update (--updated /S without --force-run),
+// patches the resulting app.asar atomically BEFORE launch, and relaunches the UI window.
 func (m *BridgeManager) ActivateNow(ctx context.Context) (BridgeStatus, error) {
 	if m == nil {
 		return BridgeStatus{}, nil
 	}
-	st, err := m.EnsureBridge()
-	if err != nil {
-		return st, err
-	}
 	m.mu.Lock()
 	restartFn := m.cfg.RestartUIWindow
+	stopFn := m.cfg.StopUIWindow
+	startFn := m.cfg.StartUIWindow
+	runInstallerFn := m.cfg.RunUpdateInstaller
+	pendingDir := m.cfg.PendingUpdaterDir
+	asarPath := m.cfg.AsarPath
 	m.mu.Unlock()
 
 	if restartFn != nil {
+		st, err := m.EnsureBridge()
+		if err != nil {
+			return st, err
+		}
 		if rErr := restartFn(ctx); rErr != nil {
 			return m.Status(), rErr
 		}
+		return m.EnsureBridge()
 	}
-	return m.EnsureBridge()
+
+	hasPendingUpdate := ResolvePendingUpdateInstaller(pendingDir) != ""
+	if !hasPendingUpdate {
+		if st, err := m.EnsureBridge(); err != nil {
+			return st, err
+		}
+	}
+
+	if stopFn == nil {
+		stopFn = defaultStopAntigravity(hasPendingUpdate)
+	}
+	if startFn == nil {
+		startFn = defaultStartAntigravity(asarPath)
+	}
+
+	if stopErr := stopFn(ctx); stopErr != nil {
+		return m.Status(), stopErr
+	}
+
+	var updateErr error
+	if ResolvePendingUpdateInstaller(pendingDir) != "" {
+		// Prevent any pre-update .agy-staged archive from overwriting the newly installed app.asar.
+		_ = os.Remove(m.stagedPath())
+		_, updateErr = ApplyPendingNSISUpdate(ctx, pendingDir, runInstallerFn)
+	}
+
+	// Patch app.asar in-place (with short retry on transient Windows AV/indexer file handles) BEFORE launching Antigravity.exe!
+	var patchErr error
+	patchDeadline := time.Now().Add(4 * time.Second)
+	for {
+		var st BridgeStatus
+		st, patchErr = m.EnsureBridge()
+		if (patchErr == nil && st.AsarPatched) || !time.Now().Before(patchDeadline) {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	startErr := startFn(ctx)
+	finalSt := m.Status()
+	if updateErr != nil {
+		return finalSt, updateErr
+	}
+	if patchErr != nil {
+		return finalSt, patchErr
+	}
+	return finalSt, startErr
 }
 
 // RestoreOriginal restores the unmodified original archive from backup when Antigravity is closed.
@@ -506,12 +717,20 @@ func (m *BridgeManager) RestoreOriginal() error {
 }
 
 // RunAutoApplyWatcher monitors the application lifecycle in the background so any staged bridge
-// or post-update archive is automatically applied the instant Antigravity closes or updates.
+// or post-update archive is automatically applied the instant Antigravity closes or updates,
+// pausing cleanly while any Antigravity NSIS installer is actively writing files.
 func (m *BridgeManager) RunAutoApplyWatcher(ctx context.Context) {
 	if m == nil || strings.TrimSpace(m.cfg.AsarPath) == "" {
 		return
 	}
-	_, _ = m.EnsureBridge()
+	updaterBusy := func() bool {
+		return m.cfg.IsUpdaterRunning != nil && m.cfg.IsUpdaterRunning()
+	}
+
+	sawUpdaterBusy := updaterBusy()
+	if !sawUpdaterBusy {
+		_, _ = m.EnsureBridge()
+	}
 
 	ticker := time.NewTicker(1200 * time.Millisecond)
 	defer ticker.Stop()
@@ -526,6 +745,13 @@ func (m *BridgeManager) RunAutoApplyWatcher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if updaterBusy() {
+				sawUpdaterBusy = true
+				continue
+			}
+			justFinishedUpdate := sawUpdaterBusy
+			sawUpdaterBusy = false
+
 			st := m.Status()
 			if !st.Available {
 				continue
@@ -535,8 +761,8 @@ func (m *BridgeManager) RunAutoApplyWatcher(ctx context.Context) {
 			if modChanged {
 				lastModTime = info.ModTime()
 			}
-			// Apply immediately when staged is waiting and Antigravity.exe just exited, OR re-stage if Antigravity self-updated!
-			if (st.StagedReady && (m.cfg.IsAppRunning == nil || !m.cfg.IsAppRunning())) || (modChanged && !st.AsarPatched) {
+			// Apply immediately when staged is waiting and Antigravity.exe just exited, OR re-stage/patch right after an update!
+			if (st.StagedReady && (m.cfg.IsAppRunning == nil || !m.cfg.IsAppRunning())) || ((modChanged || justFinishedUpdate) && !st.AsarPatched) {
 				_, _ = m.EnsureBridge()
 				if info2, err2 := os.Stat(m.cfg.AsarPath); err2 == nil {
 					lastModTime = info2.ModTime()

@@ -33,8 +33,10 @@ type GateStatus struct {
 	ActiveAgentCount    int               `json:"active_agent_count"`
 	ActiveSubagentCount int               `json:"active_subagent_count"`
 	ActiveTurnCount     int               `json:"active_turn_count"`
+	ActiveStepCount     int               `json:"active_step_count,omitempty"`
 	TurnSource          string            `json:"turn_source,omitempty"`
 	QuotaStalled        bool              `json:"quota_stalled,omitempty"`
+	QuotaStalledAt      time.Time         `json:"quota_stalled_at,omitempty"`
 	MutexName           string            `json:"mutex_name"`
 	MutexError          string            `json:"mutex_error,omitempty"`
 	DeferredEvents      []TransitionEvent `json:"deferred_events"`
@@ -46,14 +48,15 @@ type Gate struct {
 	cfg      GateConfig
 	holder   *MutexHolder
 
-	mu        sync.RWMutex
-	enabled   bool
-	lastState State
-	locked    bool
-	mutexErr  string
-	idleSince time.Time
-	events    []TransitionEvent
-	waiters   []chan struct{}
+	mu                    sync.RWMutex
+	enabled               bool
+	lastState             State
+	locked                bool
+	mutexErr              string
+	idleSince             time.Time
+	ignoreStallAtOrBefore time.Time
+	events                []TransitionEvent
+	waiters               []chan struct{}
 }
 
 // NewGate constructs an Idle Gate bound to detector and initializes the named mutex handle.
@@ -122,8 +125,10 @@ func (g *Gate) Status() GateStatus {
 		ActiveAgentCount:    g.lastState.ActiveAgentCount,
 		ActiveSubagentCount: g.lastState.ActiveSubagentCount,
 		ActiveTurnCount:     g.lastState.ActiveTurnCount,
+		ActiveStepCount:     g.lastState.ActiveStepCount,
 		TurnSource:          g.lastState.TurnSource,
 		QuotaStalled:        g.lastState.QuotaStalled,
+		QuotaStalledAt:      g.lastState.QuotaStalledAt,
 		MutexName:           g.cfg.MutexName,
 		MutexError:          g.mutexErr,
 		DeferredEvents:      eventsCopy,
@@ -148,11 +153,31 @@ func (g *Gate) Run(ctx context.Context) {
 	}
 }
 
+// MarkQuotaStallHandled records that any transcript quota/credits stall modified at or before handledAt has already been
+// resolved by a completed account switch, preventing stale pre-switch transcript errors from suppressing ReleaseDebounce
+// or re-reporting QuotaStalled on the newly switched account.
+func (g *Gate) MarkQuotaStallHandled(handledAt time.Time) {
+	if g == nil || handledAt.IsZero() {
+		return
+	}
+	g.mu.Lock()
+	if handledAt.After(g.ignoreStallAtOrBefore) {
+		g.ignoreStallAtOrBefore = handledAt
+	}
+	if g.lastState.QuotaStalled && !g.lastState.QuotaStalledAt.IsZero() && !g.lastState.QuotaStalledAt.After(g.ignoreStallAtOrBefore) {
+		g.lastState.QuotaStalled = false
+	}
+	g.mu.Unlock()
+}
+
 // EvaluateOnce probes Antigravity activity once and acquires/releases the caller-boundary mutex.
 func (g *Gate) EvaluateOnce() {
 	st := g.detector.Probe()
 
 	g.mu.Lock()
+	if st.QuotaStalled && !g.ignoreStallAtOrBefore.IsZero() && !st.QuotaStalledAt.IsZero() && !st.QuotaStalledAt.After(g.ignoreStallAtOrBefore) {
+		st.QuotaStalled = false
+	}
 	enabled := g.enabled
 	currentlyLocked := g.locked
 	idleSince := g.idleSince

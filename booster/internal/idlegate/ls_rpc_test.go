@@ -42,6 +42,35 @@ func TestParseLiveDaemonHubs_FiltersDeadPIDsAndOrdersNewestFirst(t *testing.T) {
 	}
 }
 
+func TestParseLiveDaemonHubs_HTTPSOnlySelfSignedLoopbackFallback(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-codeium-csrf-token") != "tls-csrf-777" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{"email": "tls.future@example.com"},
+		})
+	}))
+	defer tlsSrv.Close()
+
+	u, _ := url.Parse(tlsSrv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	dir := t.TempDir()
+	// Future Antigravity hub_*.json with httpPort=0 and only httpsPort populated!
+	if err := os.WriteFile(filepath.Join(dir, "hub_tls.json"), []byte(fmt.Sprintf(`{"pid":7777,"httpPort":0,"httpsPort":%s,"csrfToken":"tls-csrf-777"}`, portStr)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hubs := ParseLiveDaemonHubs(dir, func(pid uint32) bool { return pid == 7777 })
+	if len(hubs) != 1 || hubs[0].BaseURL() == "" {
+		t.Fatalf("expected httpsPort-only hub discovered with non-empty BaseURL, got %+v", hubs)
+	}
+	em, err := QueryUserStatusRPC(context.Background(), hubs[0].BaseURL(), hubs[0].CSRFToken)
+	if err != nil || em != "tls.future@example.com" {
+		t.Fatalf("expected self-signed loopback HTTPS Connect-RPC to succeed, got email=%q err=%v", em, err)
+	}
+}
+
 func TestQueryCascadeTrajectoriesRPC_CountsOnlyFreshRunningAndIgnoresWaitingIdle(t *testing.T) {
 	now := time.Now().UTC()
 	tsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -763,5 +792,168 @@ func TestQueryUserStatusSummaryRPC_ExtractsUserTierIgnoresDisabledModelsAndHonor
 	}
 	if sum.MinModelFraction < 0.779 || sum.MinModelFraction > 0.781 || sum.LowCreditsWarning {
 		t.Fatalf("expected MinModelFraction=0.78 without LowCreditsWarning, got %+v", sum)
+	}
+}
+
+func TestClassifyQuotaResetWindow_AndQueryUserStatusSummaryRPC_Separates5hWeeklyAndExpired(t *testing.T) {
+	now := time.Now().UTC()
+	if got := ClassifyQuotaResetWindow("", now); got != "" {
+		t.Fatalf("expected empty resetTime -> \"\", got %q", got)
+	}
+	if got := ClassifyQuotaResetWindow("not-a-timestamp", now); got != "" {
+		t.Fatalf("expected malformed resetTime -> \"\", got %q", got)
+	}
+	if got := ClassifyQuotaResetWindow(now.Add(-5*time.Second).Format(time.RFC3339), now); got != "expired" {
+		t.Fatalf("expected past resetTime -> \"expired\", got %q", got)
+	}
+	if got := ClassifyQuotaResetWindow(now.Format(time.RFC3339), now); got != "expired" {
+		t.Fatalf("expected exact-now resetTime -> \"expired\", got %q", got)
+	}
+	if got := ClassifyQuotaResetWindow(now.Add(4*time.Hour+50*time.Minute).Format(time.RFC3339), now); got != "5h" {
+		t.Fatalf("expected +4h50m resetTime -> \"5h\", got %q", got)
+	}
+	if got := ClassifyQuotaResetWindow(now.Add(5*time.Hour+15*time.Minute).Format(time.RFC3339), now); got != "5h" {
+		t.Fatalf("expected +5h15m boundary resetTime -> \"5h\", got %q", got)
+	}
+	if got := ClassifyQuotaResetWindow(now.Add(5*time.Hour+16*time.Minute).Format(time.RFC3339), now); got != "weekly" {
+		t.Fatalf("expected +5h16m resetTime -> \"weekly\", got %q", got)
+	}
+	if got := ClassifyQuotaResetWindow(now.Add(6*24*time.Hour).Format(time.RFC3339), now); got != "weekly" {
+		t.Fatalf("expected +6d resetTime -> \"weekly\", got %q", got)
+	}
+
+	gem5hReset := now.Add(4*time.Hour + 20*time.Minute).Format(time.RFC3339)
+	gemExpiredReset := now.Add(-30 * time.Second).Format(time.RFC3339)
+	claudeWkReset := now.Add(120 * time.Hour).Format(time.RFC3339)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "windowed.test@example.com",
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{
+						"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+					},
+					"clientModelConfigs": []any{
+						map[string]any{
+							"label":        "Gemini 4 Carbon (High)",
+							"modelId":      "gemini-4-carbon-high",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+							"quotaInfo": map[string]any{
+								"remainingFraction": 0.084,
+								"resetTime":         gem5hReset,
+							},
+						},
+						map[string]any{
+							"label":        "Gemini 4 Neon (Low)",
+							"modelId":      "gemini-4-neon-low",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M534"},
+							"quotaInfo": map[string]any{
+								"isExhausted": true,
+								"resetTime":   gemExpiredReset,
+							},
+						},
+						map[string]any{
+							"label":        "Claude Sonnet 5.5 (High)",
+							"modelId":      "claude-sonnet-5-5-high",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M405"},
+							"quotaInfo": map[string]any{
+								"remainingFraction": 0.065,
+								"resetTime":         claudeWkReset,
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	sum, err := QueryUserStatusSummaryRPC(context.Background(), srv.URL, "csrf")
+	if err != nil {
+		t.Fatalf("QueryUserStatusSummaryRPC failed: %v", err)
+	}
+	if !sum.HasGeminiFiveHourQuota || sum.GeminiFiveHourMinFraction < 0.0839 || sum.GeminiFiveHourMinFraction > 0.0841 {
+		t.Fatalf("expected Gemini 5h fraction=0.084 (ignoring expired 0%% model), got has=%v val=%v", sum.HasGeminiFiveHourQuota, sum.GeminiFiveHourMinFraction)
+	}
+	if sum.HasGeminiWeeklyQuota {
+		t.Fatalf("expected HasGeminiWeeklyQuota=false when no future weekly reset model exists, got val=%v", sum.GeminiWeeklyMinFraction)
+	}
+	if !sum.HasClaudeWeeklyQuota || sum.ClaudeWeeklyMinFraction < 0.0649 || sum.ClaudeWeeklyMinFraction > 0.0651 {
+		t.Fatalf("expected Claude weekly fraction=0.065, got has=%v val=%v", sum.HasClaudeWeeklyQuota, sum.ClaudeWeeklyMinFraction)
+	}
+	if sum.HasClaudeFiveHourQuota {
+		t.Fatalf("expected HasClaudeFiveHourQuota=false when Claude resetTime is +120h, got val=%v", sum.ClaudeFiveHourMinFraction)
+	}
+	if sum.ActiveModelResetTime != gem5hReset {
+		t.Fatalf("expected ActiveModelResetTime=%q, got %q", gem5hReset, sum.ActiveModelResetTime)
+	}
+}
+
+func TestQueryActiveAgentCountsRPC_CoversBusyCancelingBackgroundTasksAndZeroTimestamps(t *testing.T) {
+	nowUTC := time.Now().UTC()
+	nowStr := nowUTC.Format(time.RFC3339Nano)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					"root-busy": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_BUSY",
+						"lastModifiedTime":   nowStr,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "root-busy"},
+					},
+					"root-bg-task-idle": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_IDLE",
+						"lastModifiedTime":   nowStr,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "root-bg-task-idle"},
+					},
+					"sub-canceling": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_CANCELING",
+						"lastModifiedTime":   nowStr,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "root-busy"},
+					},
+					"sub-zero-ts": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_RUNNING",
+						"lastModifiedTime":   "0001-01-01T00:00:00Z",
+						"trajectoryMetadata": map[string]any{"rootConversationId": "root-busy"},
+					},
+					"sub-bg-task-idle": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_IDLE",
+						"lastModifiedTime":   nowStr,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "root-bg-task-idle"},
+					},
+					"killed-running": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_RUNNING",
+						"killed":             true,
+						"lastModifiedTime":   nowStr,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "killed-running"},
+					},
+				},
+			})
+		case "/exa.language_server_pb.LanguageServerService/ListBackgroundTasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tasks": []any{
+					map[string]any{"conversationId": "root-bg-task-idle"},
+					map[string]any{"conversationId": "sub-bg-task-idle"},
+					map[string]any{"conversationId": "killed-running"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	roots, subs, err := QueryActiveAgentCountsRPC(context.Background(), srv.URL, "csrf", nowUTC.Add(-5*time.Minute))
+	if err != nil {
+		t.Fatalf("QueryActiveAgentCountsRPC failed: %v", err)
+	}
+	if len(roots) != 2 || roots[0] != "root-bg-task-idle" || roots[1] != "root-busy" {
+		t.Fatalf("expected roots [root-bg-task-idle root-busy], got %v", roots)
+	}
+	if len(subs) != 3 || subs[0] != "sub-bg-task-idle" || subs[1] != "sub-canceling" || subs[2] != "sub-zero-ts" {
+		t.Fatalf("expected subs [sub-bg-task-idle sub-canceling sub-zero-ts], got %v", subs)
 	}
 }

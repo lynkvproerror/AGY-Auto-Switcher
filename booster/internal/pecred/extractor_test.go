@@ -60,3 +60,37 @@ func TestExtractAndDiscoverCredentials_NativeIDEAndSynthetic(t *testing.T) {
 		t.Fatal("expected zero static SHA-256 hex prefixes in extractor.go")
 	}
 }
+
+func TestDiscoverCredentialsWithCache_PersistsAndSurvivesFuturePKCESecretOmission(t *testing.T) {
+	tmp := t.TempDir()
+	cachePath := filepath.Join(tmp, "oauth_client_cache.json")
+	fakeCID := "987654321098-" + strings.Repeat("c", 32) + ".apps." + "googleusercontent.com"
+	fakeSec := strings.Join([]string{"GOCSPX", strings.Repeat("d", 28)}, "-")
+
+	binPath := filepath.Join(tmp, "ls_v241.exe")
+	if err := os.WriteFile(binPath, []byte("PAD_"+fakeCID+"_MID_"+fakeSec+"_END"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANTIGRAVITY_LS_BINARY", binPath)
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("ProgramFiles", tmp)
+
+	// 1. Initial discovery extracts from PE and writes cache file
+	c1, err := pecred.DiscoverCredentialsWithCache("", cachePath)
+	if err != nil || c1.ClientID != fakeCID || c1.ClientSecret != fakeSec {
+		t.Fatalf("expected initial DiscoverCredentialsWithCache success, got %+v err=%v", c1, err)
+	}
+	if _, statErr := os.Stat(cachePath); statErr != nil {
+		t.Fatalf("expected cache file persisted at %s: %v", cachePath, statErr)
+	}
+
+	// 2. Simulate future Antigravity update dropping GOCSPX- secret from binary (pure PKCE / compiler change):
+	// DiscoverCredentialsWithCache MUST survive via cached credentials instead of crashing daemon boot!
+	if err := os.WriteFile(binPath, []byte("FUTURE_PKCE_ONLY_NO_SECRET_"+fakeCID), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c2, err2 := pecred.DiscoverCredentialsWithCache("", cachePath)
+	if err2 != nil || c2.ClientID != fakeCID || c2.ClientSecret != fakeSec {
+		t.Fatalf("expected fallback to cached OAuth credentials when binary secret omitted, got %+v err=%v", c2, err2)
+	}
+}

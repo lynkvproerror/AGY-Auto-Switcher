@@ -1125,22 +1125,116 @@ func TestServer_UISyncLongPollAndIdleProtectedActivate(t *testing.T) {
 		t.Fatalf("expected 409 Conflict when IdleGate is busy, got %d", actBusy.StatusCode)
 	}
 
-	// 3. Once IdleGate is completely idle, POST /api/ui-sync/activate succeeds (200 OK)
+	// 2b. POST /api/ui-sync/activate with {"when_idle":true} returns 202 Accepted immediately while busy and fires automatically once IdleGate unlocks!
+	actDeferred, err := http.Post(ts.URL+"/api/ui-sync/activate", "application/json", strings.NewReader(`{"when_idle":true,"quiet_ms":50}`))
+	if err != nil {
+		t.Fatalf("POST /api/ui-sync/activate when_idle failed: %v", err)
+	}
+	var defBody struct {
+		Scheduled bool `json:"scheduled"`
+	}
+	_ = json.NewDecoder(actDeferred.Body).Decode(&defBody)
+	_ = actDeferred.Body.Close()
+	if actDeferred.StatusCode != http.StatusAccepted || !defBody.Scheduled {
+		t.Fatalf("expected 202 Accepted scheduled=true when busy with when_idle=true, got status=%d body=%+v", actDeferred.StatusCode, defBody)
+	}
 	mu.Lock()
+	if restartedUI {
+		mu.Unlock()
+		t.Fatal("must NOT restart UI while IdleGate is still busy")
+	}
 	busyRan = false
 	mu.Unlock()
 	gate.EvaluateOnce()
 
-	actIdle, err := http.Post(ts.URL+"/api/ui-sync/activate", "application/json", strings.NewReader(`{}`))
-	if err != nil || actIdle.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK when IdleGate is idle, got %v %v", actIdle, err)
+	defDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(defDeadline) {
+		mu.Lock()
+		done := restartedUI
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	_ = actIdle.Body.Close()
 	mu.Lock()
 	didRestart := restartedUI
 	mu.Unlock()
 	if !didRestart {
-		t.Fatal("expected RestartUIWindow callback to fire when idle")
+		t.Fatal("expected deferred when_idle activation to fire RestartUIWindow automatically once IdleGate became idle")
+	}
+
+	// 3. When TurnSource is authoritative language_server_rpc with 0 running turns, persistent background child processes
+	// in ActiveRanPIDs MUST NOT block when_idle activation forever!
+	liveTurns := 1
+	restartedRPC := false
+	detRPC := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) {
+			return []idlegate.ProcessInfo{
+				{PID: 40396, PPID: 1, ExeName: "language_server.exe"},
+				{PID: 31644, PPID: 40396, ExeName: "python.exe", CommandLine: "python.exe custom_persistent_helper.py"},
+			}, nil
+		}),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			mu.Lock()
+			n := liveTurns
+			mu.Unlock()
+			return n, 0, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gateRPC, gErr := idlegate.NewGate(detRPC, idlegate.GateConfig{
+		MutexName: fmt.Sprintf(`Local\ASUISyncRPCTest_%d`, time.Now().UnixNano()),
+		Enabled:   true,
+	})
+	if gErr != nil {
+		t.Fatalf("NewGate RPC: %v", gErr)
+	}
+	defer gateRPC.Close()
+	gateRPC.EvaluateOnce()
+
+	bridgeRPC := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:   filepath.Join(tmp, "nonexistent_rpc", "app.asar"),
+		BoosterURL: "http://127.0.0.1:18990",
+		RestartUIWindow: func(_ context.Context) error {
+			mu.Lock()
+			restartedRPC = true
+			mu.Unlock()
+			return nil
+		},
+	})
+	appSrvRPC := server.New(vStore, flowMgr, nil)
+	appSrvRPC.SetIdleGate(gateRPC)
+	appSrvRPC.SetUISync(uiHub, bridgeRPC)
+	tsRPC := httptest.NewServer(appSrvRPC.Handler())
+	defer tsRPC.Close()
+
+	resRPC, err := http.Post(tsRPC.URL+"/api/ui-sync/activate", "application/json", strings.NewReader(`{"when_idle":true,"quiet_ms":40}`))
+	if err != nil || resRPC.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted while liveTurns=1, got %v %v", resRPC, err)
+	}
+	_ = resRPC.Body.Close()
+
+	// Active turn finishes (liveTurns=0), while python.exe & node.exe MCP servers remain alive:
+	mu.Lock()
+	liveTurns = 0
+	mu.Unlock()
+	gateRPC.EvaluateOnce()
+
+	rpcDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(rpcDeadline) {
+		mu.Lock()
+		done := restartedRPC
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	mu.Lock()
+	gotRPC := restartedRPC
+	mu.Unlock()
+	if !gotRPC {
+		t.Fatal("expected when_idle activation to fire as soon as language_server_rpc active turns drop to 0 despite persistent python/node MCP children")
 	}
 }
 
@@ -2555,8 +2649,22 @@ func TestServer_UISyncStatusAndSystrayStatusEndpoints_AndOutOfSyncWaitResync(t *
 	var ev uisync.SyncEvent
 	_ = json.NewDecoder(wResp.Body).Decode(&ev)
 	_ = wResp.Body.Close()
-	if time.Since(t0) > 120*time.Millisecond || ev.Email != "seeded@example.com" || ev.Seq != uiSt.Seq {
-		t.Fatalf("expected instant (<120ms) seeded wait response, took %v ev=%+v", time.Since(t0), ev)
+	if time.Since(t0) > 120*time.Millisecond || ev.Email != "seeded@example.com" || ev.Seq != uiSt.Seq || ev.ObserverVersion != uisync.ObserverVersion {
+		t.Fatalf("expected instant (<120ms) seeded wait response with observer_ver=%d, took %v ev=%+v", uisync.ObserverVersion, time.Since(t0), ev)
+	}
+
+	// 4. GET /api/ui-sync/observer.js serves live version-idempotent main-world observer script with no-store headers
+	obsResp, err := http.Get(ts.URL + "/api/ui-sync/observer.js")
+	if err != nil || obsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ui-sync/observer.js failed: %v %v", obsResp, err)
+	}
+	obsBytes, _ := io.ReadAll(obsResp.Body)
+	_ = obsResp.Body.Close()
+	if !strings.Contains(obsResp.Header.Get("Content-Type"), "javascript") || obsResp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected /api/ui-sync/observer.js headers: %v", obsResp.Header)
+	}
+	if string(obsBytes) != uisync.RenderMainWorldObserverJS() {
+		t.Fatalf("expected /api/ui-sync/observer.js body to match RenderMainWorldObserverJS")
 	}
 }
 
@@ -3092,3 +3200,264 @@ func TestServer_HeadlessChromiumDOM_PerTierTogglesRapidClickScanAndViewport430(t
 		t.Fatalf("expected zero horizontal chip clipping inside #tierAllowBar at 430px viewport")
 	}
 }
+
+func TestServer_ManualSwitchSurvivesCallerHTTPClientDisconnectWithoutRollback(t *testing.T) {
+	var mu sync.Mutex
+	activeEmail := "alpha@example.com"
+	writtenEmail := activeEmail
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"alpha@example.com", "beta@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + em, RefreshToken: "rt-" + em,
+			Expiry: time.Now().Add(time.Hour), Tier: "PRO", Status: "on",
+		})
+	}
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	hotSwapEntered := make(chan struct{})
+	doneCh := make(chan string, 1)
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:  vStore,
+		Config: cfgStore,
+		Quotas: qs,
+		WriteCredentials: func(c vault.StoredCredential) error {
+			mu.Lock()
+			writtenEmail = c.Email
+			mu.Unlock()
+			return nil
+		},
+		HotSwapLS: func(ctx context.Context, target string) (string, bool, error) {
+			select {
+			case <-hotSwapEntered:
+			default:
+				close(hotSwapEntered)
+			}
+			// Simulate 120ms RAM verification after caller HTTP client disconnects mid-request
+			select {
+			case <-ctx.Done():
+				return "", false, ctx.Err()
+			case <-time.After(120 * time.Millisecond):
+				mu.Lock()
+				activeEmail = target
+				mu.Unlock()
+				return target, true, nil
+			}
+		},
+		RecycleLSWithReassert: func(ctx context.Context, target string, _ func() error) (string, error) {
+			return "", ctx.Err()
+		},
+		OnHotSwitched: func(target string) {
+			select {
+			case doneCh <- target:
+			default:
+			}
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	reqCtx, cancelCaller := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+"/api/switcher/switch", strings.NewReader(`{"email":"beta@example.com"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	go func() {
+		_, _ = http.DefaultClient.Do(req)
+	}()
+
+	<-hotSwapEntered
+	// Simulate browser reload or canceled tool subprocess closing HTTP socket mid-HotSwap!
+	cancelCaller()
+
+	select {
+	case switchedTo := <-doneCh:
+		if switchedTo != "beta@example.com" {
+			t.Fatalf("expected HotSwap committed to beta@example.com, got %q", switchedTo)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		mu.Lock()
+		gotWritten := writtenEmail
+		gotActive := activeEmail
+		mu.Unlock()
+		t.Fatalf("expected manual switch to complete despite HTTP client disconnect; got active=%q written=%q", gotActive, gotWritten)
+	}
+}
+
+func TestServer_ManualSwitchWaitsOnLiveRPCTurnUnlessForced(t *testing.T) {
+	var mu sync.Mutex
+	activeEmail := "cur@example.com"
+	liveAgents := 1
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"cur@example.com", "next@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + em, RefreshToken: "rt-" + em,
+			Expiry: time.Now().Add(time.Hour), Tier: "PRO", Status: "on",
+		})
+	}
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			mu.Lock()
+			n := liveAgents
+			mu.Unlock()
+			return n, 0, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASServerManualForce_%d`, time.Now().UnixNano()),
+		Enabled:         true,
+		ReleaseDebounce: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		IdleGate:         gate,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			activeEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetIdleGate(gate)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// POST /api/switcher/switch with {"email":"next@example.com","force":true} executes immediately while liveAgents=1!
+	resp, err := http.Post(ts.URL+"/api/switcher/switch", "application/json", strings.NewReader(`{"email":"next@example.com","force":true}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/switch force=true failed: %v %v", resp, err)
+	}
+	_ = resp.Body.Close()
+	mu.Lock()
+	got := activeEmail
+	mu.Unlock()
+	if got != "next@example.com" {
+		t.Fatalf("expected force=true switch to commit immediately, got active=%q", got)
+	}
+}
+
+func TestServer_UISyncActivateHonorsReleaseDebounceUnderLanguageServerRPC(t *testing.T) {
+	var mu sync.Mutex
+	liveTurns := 1
+	restarted := false
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) {
+			return []idlegate.ProcessInfo{{PID: 900, PPID: 1, ExeName: "language_server.exe"}}, nil
+		}),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			mu.Lock()
+			n := liveTurns
+			mu.Unlock()
+			return n, 0, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASUISyncDebounceTest_%d`, time.Now().UnixNano()),
+		ReleaseDebounce: 300 * time.Millisecond,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewGate: %v", err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce() // locks gate while liveTurns == 1
+
+	// Turn drops 1 -> 0, entering the 300ms ReleaseDebounce window (Busy=false, GateLocked=true):
+	mu.Lock()
+	liveTurns = 0
+	mu.Unlock()
+	gate.EvaluateOnce()
+	if st := gate.Status(); st.Busy || !st.GateLocked {
+		t.Fatalf("expected Busy=false GateLocked=true during ReleaseDebounce, got %+v", st)
+	}
+
+	uiHub := uisync.NewHub()
+	bridgeMgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:   filepath.Join(tmp, "nonexistent", "app.asar"),
+		BoosterURL: "http://127.0.0.1:18990",
+		RestartUIWindow: func(_ context.Context) error {
+			mu.Lock()
+			restarted = true
+			mu.Unlock()
+			return nil
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetIdleGate(gate)
+	appSrv.SetUISync(uiHub, bridgeMgr)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// Must reject synchronous UI restart while GateLocked holds ReleaseDebounce (protecting subagent handoff gaps)!
+	resDebounce, err := http.Post(ts.URL+"/api/ui-sync/activate", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resDebounce.Body.Close()
+	if resDebounce.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict during ReleaseDebounce window, got %d", resDebounce.StatusCode)
+	}
+
+	// Once ReleaseDebounce expires, activation succeeds cleanly!
+	time.Sleep(340 * time.Millisecond)
+	gate.EvaluateOnce()
+	resOK, err := http.Post(ts.URL+"/api/ui-sync/activate", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resOK.Body.Close()
+	if resOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK after ReleaseDebounce expired, got %d", resOK.StatusCode)
+	}
+	mu.Lock()
+	gotRestart := restarted
+	mu.Unlock()
+	if !gotRestart {
+		t.Fatal("expected RestartUIWindow to run once ReleaseDebounce unlocked")
+	}
+}
+

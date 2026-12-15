@@ -21,6 +21,13 @@ type Config struct {
 	ExePath      string
 	WorkDir      string
 	Args         []string
+	// OptOutPath (optional) records an explicit user disable so EnsureEnabled never re-registers against the user's wish.
+	OptOutPath string
+	// SyncScheduledTasks additionally registers/removes Windows Task Scheduler logon + 1-minute watchdog tasks.
+	SyncScheduledTasks bool
+	TaskStampPath      string
+	Port               int
+	TaskRunner         func(args []string) error
 }
 
 // Status reports the current state of the Windows Startup launcher.
@@ -39,8 +46,13 @@ type Manager struct {
 	startupDir   string
 	launcherName string
 	exePath      string
-	workDir      string
-	args         []string
+	workDir       string
+	args          []string
+	optOutPath    string
+	syncTasks     bool
+	taskStampPath string
+	port          int
+	taskRunner    func(args []string) error
 }
 
 // DefaultWindowsStartupDir resolves %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup.
@@ -81,12 +93,25 @@ func NewManager(cfg Config) *Manager {
 	if len(args) == 0 {
 		args = []string{"--production", "--no-browser"}
 	}
+	runner := cfg.TaskRunner
+	if runner == nil && cfg.SyncScheduledTasks {
+		runner = defaultSystemTaskRunner
+	}
+	port := cfg.Port
+	if port <= 0 {
+		port = 18990
+	}
 	return &Manager{
-		startupDir:   startupDir,
-		launcherName: name,
-		exePath:      exePath,
-		workDir:      workDir,
-		args:         append([]string(nil), args...),
+		startupDir:    startupDir,
+		launcherName:  name,
+		exePath:       exePath,
+		workDir:       workDir,
+		args:          append([]string(nil), args...),
+		optOutPath:    strings.TrimSpace(cfg.OptOutPath),
+		syncTasks:     cfg.SyncScheduledTasks,
+		taskStampPath: strings.TrimSpace(cfg.TaskStampPath),
+		port:          port,
+		taskRunner:    runner,
 	}
 }
 
@@ -192,7 +217,15 @@ func (m *Manager) SetEnabled(enabled bool) (Status, error) {
 		if err := os.Remove(lPath); err != nil && !os.IsNotExist(err) {
 			return m.statusLocked(), err
 		}
+		m.removeScheduledTasksLocked()
+		if m.optOutPath != "" {
+			_ = os.MkdirAll(filepath.Dir(m.optOutPath), 0o755)
+			_ = os.WriteFile(m.optOutPath, []byte("user disabled autostart\r\n"), 0o644)
+		}
 		return m.statusLocked(), nil
+	}
+	if m.optOutPath != "" {
+		_ = os.Remove(m.optOutPath)
 	}
 
 	if err := os.MkdirAll(m.startupDir, 0o755); err != nil {
@@ -207,7 +240,41 @@ func (m *Manager) SetEnabled(enabled bool) (Status, error) {
 		_ = os.Remove(tmpPath)
 		return m.statusLocked(), err
 	}
+	_ = m.registerScheduledTasksLocked()
 	return m.statusLocked(), nil
+}
+
+// EnsureEnabled registers (or repairs) the Startup launcher and Windows Scheduled Tasks unless the user explicitly disabled autostart.
+// It reports whether the launcher file or scheduled tasks were (re)written.
+func (m *Manager) EnsureEnabled() (bool, error) {
+	m.mu.Lock()
+	st := m.statusLocked()
+	optOut := m.optOutPath
+	tasksOK := m.scheduledTasksHealthyLocked()
+	m.mu.Unlock()
+	if !st.Supported {
+		return false, nil
+	}
+	if optOut != "" {
+		if _, err := os.Stat(optOut); err == nil {
+			return false, nil
+		}
+	}
+	if st.Enabled && tasksOK {
+		return false, nil
+	}
+	if !st.Enabled {
+		if _, err := m.SetEnabled(true); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.registerScheduledTasksLocked(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RepairIfOutdated refreshes an existing Startup VBS file if the application directory moved.

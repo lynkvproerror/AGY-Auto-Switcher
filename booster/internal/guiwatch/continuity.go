@@ -43,9 +43,10 @@ type ContinuityConfig struct {
 	SettleDelay          time.Duration
 	SnapshotMaxAge       time.Duration
 	WakeupVerifyWindow   time.Duration
-	HotSwapWatchWindow   time.Duration
-	HotSwapWatchInterval time.Duration
-	OnModelIncompatible  func(email string, modelID string)
+	HotSwapWatchWindow        time.Duration
+	HotSwapWatchInterval      time.Duration
+	HotSwapCancelRescueWindow time.Duration
+	OnModelIncompatible       func(email string, modelID string)
 	ResumePrompt         string
 }
 
@@ -59,6 +60,7 @@ type ActiveThreadRecord struct {
 	ModelLabel   string    `json:"model_label,omitempty"`
 	Reason       string    `json:"reason,omitempty"`
 	PreStepCount int       `json:"pre_step_count,omitempty"`
+	SubagentIDs  []string  `json:"subagent_ids,omitempty"`
 	CapturedAt   time.Time `json:"captured_at,omitempty"`
 }
 
@@ -76,6 +78,7 @@ type ContinuityCoordinator struct {
 	hotSwapGen        uint64
 	rescuedSteps      map[string]time.Time
 	pendingThreads    []ActiveThreadRecord
+	pendingHotThreads []ActiveThreadRecord
 	lastTargetEmail   string
 	lastVerifiedEmail string
 	lastSwitchAt      time.Time
@@ -92,7 +95,7 @@ func NewContinuityCoordinator(cfg ContinuityConfig) *ContinuityCoordinator {
 		cfg.BrainDir = idlegate.DefaultBrainDir()
 	}
 	if cfg.IsProcessAlive == nil {
-		cfg.IsProcessAlive = idlegate.IsProcessAlive
+		cfg.IsProcessAlive = idlegate.IsLanguageServerProcessAlive
 	}
 	if cfg.VerifyTimeout <= 0 {
 		cfg.VerifyTimeout = 20 * time.Second
@@ -114,6 +117,9 @@ func NewContinuityCoordinator(cfg ContinuityConfig) *ContinuityCoordinator {
 	}
 	if cfg.HotSwapWatchInterval <= 0 {
 		cfg.HotSwapWatchInterval = 3 * time.Second
+	}
+	if cfg.HotSwapCancelRescueWindow <= 0 {
+		cfg.HotSwapCancelRescueWindow = 15 * time.Second
 	}
 	if strings.TrimSpace(cfg.ResumePrompt) == "" {
 		cfg.ResumePrompt = "Tài khoản đã được chuyển tự động thành công. Vui lòng tiếp tục công việc đang thực hiện."
@@ -163,7 +169,7 @@ func (c *ContinuityCoordinator) CapturePreSwitchSnapshot(ctx context.Context) []
 
 	hubs := idlegate.ParseLiveDaemonHubs(c.cfg.DaemonDir, c.cfg.IsProcessAlive)
 	for _, hub := range hubs {
-		baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+		baseURL := hub.BaseURL()
 		if catalog.DefaultModel == "" && len(catalog.SupportedModels) == 0 {
 			mCtx, cancelM := context.WithTimeout(ctx, 1200*time.Millisecond)
 			if cat, err := idlegate.QueryModelCatalogRPC(mCtx, baseURL, hub.CSRFToken); err == nil {
@@ -283,6 +289,154 @@ func (c *ContinuityCoordinator) CapturePreSwitchSnapshot(ctx context.Context) []
 	return out
 }
 
+func resolveRootConversationID(startID string, trajs map[string]idlegate.TrajectoryInfo) string {
+	cur := strings.TrimSpace(startID)
+	for hop := 0; hop < 8 && cur != ""; hop++ {
+		info, ok := trajs[cur]
+		if !ok || !idlegate.IsSubagentTrajectory(cur, info) {
+			return cur
+		}
+		next := strings.TrimSpace(info.RootConversationID)
+		if next == "" || strings.EqualFold(next, cur) {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+func appendUniqueSubagentID(ids []string, cand string) []string {
+	cand = strings.TrimSpace(cand)
+	if cand == "" {
+		return ids
+	}
+	for _, existing := range ids {
+		if strings.EqualFold(existing, cand) {
+			return ids
+		}
+	}
+	return append(ids, cand)
+}
+
+// CapturePreHotSwap records currently RUNNING root trajectories (plus IDLE root trajectories hosting RUNNING child
+// subagents) purely in memory (zero disk snapshot files) immediately before HotSwapLS so HandleHotSwapTransition can
+// wake any root stream or subagent-delegated root dropped by mid-turn emergency switches or UI reloads.
+func (c *ContinuityCoordinator) CapturePreHotSwap(ctx context.Context) []ActiveThreadRecord {
+	if c == nil {
+		return nil
+	}
+	now := time.Now()
+	byID := map[string]ActiveThreadRecord{}
+	viewTimeByID := map[string]time.Time{}
+	var catalog idlegate.ModelCatalog
+
+	hubs := idlegate.ParseLiveDaemonHubs(c.cfg.DaemonDir, c.cfg.IsProcessAlive)
+	for _, hub := range hubs {
+		baseURL := hub.BaseURL()
+		if catalog.DefaultModel == "" && len(catalog.SupportedModels) == 0 {
+			mCtx, cancelM := context.WithTimeout(ctx, 1000*time.Millisecond)
+			if cat, err := idlegate.QueryModelCatalogRPC(mCtx, baseURL, hub.CSRFToken); err == nil {
+				catalog = cat
+			}
+			cancelM()
+		}
+		tCtx, cancelT := context.WithTimeout(ctx, 1200*time.Millisecond)
+		trajs, err := idlegate.QueryCascadeTrajectoriesDetailedRPC(tCtx, baseURL, hub.CSRFToken)
+		cancelT()
+		if err != nil {
+			continue
+		}
+		cutoff := now.Add(-30 * time.Minute)
+		for id, traj := range trajs {
+			if idlegate.IsSubagentTrajectory(id, traj) || !idlegate.IsActiveRunningCascadeStatus(traj.Status) {
+				continue
+			}
+			if strings.TrimSpace(traj.LastModifiedTime) != "" {
+				if ts, ok := idlegate.ParseTrajectoryTimestamp(traj.LastModifiedTime); ok && ts.Before(cutoff) {
+					continue
+				}
+			}
+			if vt, ok := idlegate.ParseTrajectoryTimestamp(traj.LastUserViewTime); ok {
+				viewTimeByID[id] = vt
+			}
+			slug := idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, id)
+			modelEnum := resolveSnapshotModel(slug, catalog)
+			byID[id] = ActiveThreadRecord{
+				ThreadID:     id,
+				Project:      traj.ProjectID,
+				Model:        modelEnum,
+				ModelSlug:    slug,
+				ModelLabel:   catalog.ModelToLabel[modelEnum],
+				Reason:       "running",
+				PreStepCount: traj.StepCount,
+				CapturedAt:   now.UTC(),
+			}
+		}
+		for id, traj := range trajs {
+			if !idlegate.IsSubagentTrajectory(id, traj) || !idlegate.IsActiveRunningCascadeStatus(traj.Status) {
+				continue
+			}
+			if strings.TrimSpace(traj.LastModifiedTime) != "" {
+				if ts, ok := idlegate.ParseTrajectoryTimestamp(traj.LastModifiedTime); ok && ts.Before(cutoff) {
+					continue
+				}
+			}
+			rootID := resolveRootConversationID(id, trajs)
+			if rootID == "" || strings.EqualFold(rootID, id) {
+				continue
+			}
+			rec, exists := byID[rootID]
+			if !exists {
+				rootTraj, hasRoot := trajs[rootID]
+				if hasRoot {
+					if vt, ok := idlegate.ParseTrajectoryTimestamp(rootTraj.LastUserViewTime); ok {
+						viewTimeByID[rootID] = vt
+					}
+				}
+				slug := idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, rootID)
+				if slug == "" {
+					slug = idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, id)
+				}
+				modelEnum := resolveSnapshotModel(slug, catalog)
+				rec = ActiveThreadRecord{
+					ThreadID:     rootID,
+					Project:      rootTraj.ProjectID,
+					Model:        modelEnum,
+					ModelSlug:    slug,
+					ModelLabel:   catalog.ModelToLabel[modelEnum],
+					Reason:       "running",
+					PreStepCount: rootTraj.StepCount,
+					CapturedAt:   now.UTC(),
+				}
+			}
+			rec.SubagentIDs = appendUniqueSubagentID(rec.SubagentIDs, id)
+			byID[rootID] = rec
+		}
+	}
+	var mainID string
+	var newestView time.Time
+	for id := range byID {
+		if vt, ok := viewTimeByID[id]; ok && (mainID == "" || vt.After(newestView)) {
+			mainID = id
+			newestView = vt
+		}
+	}
+	out := make([]ActiveThreadRecord, 0, len(byID))
+	for id, rec := range byID {
+		if mainID != "" && id == mainID {
+			rec.IsMainPane = true
+		}
+		out = append(out, rec)
+	}
+	if len(out) == 1 && mainID == "" {
+		out[0].IsMainPane = true
+	}
+	c.mu.Lock()
+	c.pendingHotThreads = append([]ActiveThreadRecord(nil), out...)
+	c.mu.Unlock()
+	return out
+}
+
 func pruneSnapshotDir(dir string, keep int) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -328,6 +482,21 @@ func (c *ContinuityCoordinator) HandleHotSwapTransition(ctx context.Context, tar
 	}
 	myGen := c.nextHotSwapGen()
 	now := time.Now()
+	c.mu.Lock()
+	var preRunning []ActiveThreadRecord
+	sourceThreads := c.pendingHotThreads
+	if len(sourceThreads) == 0 {
+		sourceThreads = c.pendingThreads
+	}
+	for _, th := range sourceThreads {
+		if strings.EqualFold(strings.TrimSpace(th.Reason), "running") {
+			preRunning = append(preRunning, th)
+		}
+	}
+	c.pendingHotThreads = nil
+	c.pendingThreads = nil
+	c.mu.Unlock()
+
 	verifyCtx, cancelVerify := context.WithTimeout(ctx, c.cfg.VerifyTimeout)
 	hub, verifiedEmail, verifyErr := idlegate.WaitForAccountEmailAcrossHubs(
 		verifyCtx,
@@ -350,7 +519,8 @@ func (c *ContinuityCoordinator) HandleHotSwapTransition(ctx context.Context, tar
 	case <-timer.C:
 	}
 
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+	baseURL := hub.BaseURL()
+	handledDropped := make(map[string]bool, len(preRunning))
 	scanPass := func(checkEmail bool) (int, bool) {
 		if c.currentHotSwapGen() != myGen || ctx.Err() != nil {
 			return 0, false
@@ -370,7 +540,65 @@ func (c *ContinuityCoordinator) HandleHotSwapTransition(ctx context.Context, tar
 		if trajErr != nil {
 			return 0, true
 		}
-		n := c.rescueRecentPostSwitchErrors(ctx, baseURL, hub.CSRFToken, targetEmail, trajs, catalog, nil, now)
+		allowCanceled := !checkEmail || time.Since(now) <= c.cfg.HotSwapCancelRescueWindow
+		n := c.rescueRecentPostSwitchErrors(ctx, baseURL, hub.CSRFToken, targetEmail, trajs, catalog, handledDropped, now)
+		for _, th := range preRunning {
+			if handledDropped[th.ThreadID] {
+				continue
+			}
+			info, hasInfo := trajs[th.ThreadID]
+			if hasInfo && idlegate.IsSubagentTrajectory(th.ThreadID, info) {
+				handledDropped[th.ThreadID] = true
+				continue
+			}
+			if hasInfo && idlegate.IsActiveRunningCascadeStatus(info.Status) {
+				continue
+			}
+			hasRunningChild := false
+			for subID, subInfo := range trajs {
+				if !idlegate.IsSubagentTrajectory(subID, subInfo) || !idlegate.IsActiveRunningCascadeStatus(subInfo.Status) {
+					continue
+				}
+				if strings.EqualFold(resolveRootConversationID(subID, trajs), th.ThreadID) {
+					hasRunningChild = true
+					break
+				}
+			}
+			if hasRunningChild {
+				continue
+			}
+			// Thread (or its delegated child subagent) was RUNNING right before hot-swap and is now non-running:
+			// verify transcript shows a genuine mid-turn drop (including switch-induced CANCELED/ERROR aborts inside
+			// HotSwapCancelRescueWindow) rather than normal completion or a late manual user cancel.
+			intrReason := idlegate.InspectHotSwapDropReason(c.cfg.BrainDir, th.ThreadID, allowCanceled)
+			if intrReason == "" && len(th.SubagentIDs) > 0 {
+				for _, subID := range th.SubagentIDs {
+					if subReason := idlegate.InspectHotSwapDropReason(c.cfg.BrainDir, subID, allowCanceled); subReason != "" {
+						intrReason = "subagent_" + subReason
+						break
+					}
+				}
+			}
+			if intrReason == "" {
+				handledDropped[th.ThreadID] = true
+				continue
+			}
+			if strings.TrimSpace(th.ModelSlug) == "" {
+				th.ModelSlug = idlegate.ExtractRecentTranscriptModelSlug(c.cfg.BrainDir, th.ThreadID)
+			}
+			th.Model = resolveThreadModelOnNewAccount(th, catalog)
+			preSteps := th.PreStepCount
+			if hasInfo && info.StepCount > preSteps {
+				preSteps = info.StepCount
+			}
+			if err := resumeAndVerifyThreadWakeup(ctx, baseURL, hub.CSRFToken, th, preSteps, c.cfg.ResumePrompt, c.cfg.WakeupVerifyWindow, c.cfg.PollInterval); err != nil {
+				c.recordEvent("HOT_SWAP_DROP_RESUME_FAILED", targetEmail, fmt.Sprintf("Thread %s lỗi đánh thức sau hot-swap: %v", th.ThreadID, err))
+				continue
+			}
+			handledDropped[th.ThreadID] = true
+			n++
+			c.recordEvent("HOT_SWAP_DROP_RESUMED", targetEmail, fmt.Sprintf("Đã tự động tiếp tục thread %s bị ngắt giữa lượt sau hot-swap (model=%s)", th.ThreadID, th.Model))
+		}
 		return n, true
 	}
 
@@ -461,7 +689,7 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 	}
 	c.mu.Lock()
 	c.lastVerifiedEmail = verifiedEmail
-	c.appendEventLocked("RAM_VERIFIED", targetEmail, fmt.Sprintf("Đã xác thực %s đang chạy trên Language Server PID %d (port %d)", verifiedEmail, hub.PID, hub.HTTPPort))
+	c.appendEventLocked("RAM_VERIFIED", targetEmail, fmt.Sprintf("Đã xác thực %s đang chạy trên Language Server PID %d (port %d)", verifiedEmail, hub.PID, hub.EffectivePort()))
 	c.mu.Unlock()
 
 	// Allow Antigravity Hub's native restart recovery to settle before checking trajectory statuses.
@@ -475,7 +703,7 @@ func (c *ContinuityCoordinator) HandleSwitchTransitionWithThreads(ctx context.Co
 
 	threads := mergeThreadLists(explicitThreads, loadLatestActiveThreads(c.cfg.HistoryDirs, time.Now().Add(-c.cfg.SnapshotMaxAge)))
 
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+	baseURL := hub.BaseURL()
 	rpcCtx, cancelRPC := context.WithTimeout(ctx, 5*time.Second)
 	trajs, trajErr := idlegate.QueryCascadeTrajectoriesDetailedRPC(rpcCtx, baseURL, hub.CSRFToken)
 	catalog, _ := idlegate.QueryModelCatalogRPC(rpcCtx, baseURL, hub.CSRFToken)

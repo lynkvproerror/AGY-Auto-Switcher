@@ -3,7 +3,6 @@ package idlegate
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -37,12 +36,12 @@ func QueryDefaultMaxActiveContextTokens() int {
 	}
 	ctxTokensMu.Unlock()
 
-	hubs := ParseLiveDaemonHubs(DefaultDaemonDir(), IsProcessAlive)
+	hubs := ParseLiveDaemonHubs(DefaultDaemonDir(), IsLanguageServerProcessAlive)
 	var mergedTrajs map[string]TrajectoryInfo
 	respondedHubs := 0
 	for _, hub := range hubs {
 		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-		trajs, err := QueryCascadeTrajectoriesDetailedRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken)
+		trajs, err := QueryCascadeTrajectoriesDetailedRPC(ctx, hub.BaseURL(), hub.CSRFToken)
 		cancel()
 		if err != nil {
 			continue

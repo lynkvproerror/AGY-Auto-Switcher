@@ -15,7 +15,37 @@ var (
 	procCreateMutexW        = kernel32.NewProc("CreateMutexW")
 	procWaitForSingleObject = kernel32.NewProc("WaitForSingleObject")
 	procReleaseMutex        = kernel32.NewProc("ReleaseMutex")
+	procOpenMutexW          = kernel32.NewProc("OpenMutexW")
 )
+
+// DefaultWatchdogMutexName returns the named mutex guarding the single crash-recovery watchdog process.
+func DefaultWatchdogMutexName() string {
+	user := os.Getenv("USERNAME")
+	if strings.TrimSpace(user) == "" {
+		user = os.Getenv("USER")
+	}
+	return `Local\AGY_OAuth_Booster_Watchdog_` + SanitizeMutexUser(user)
+}
+
+// SingletonMutexExists probes whether a live process holds the named mutex WITHOUT creating it
+// (OpenMutexW), so probing can never race a starting daemon into a false "already running" exit.
+// ERROR_ACCESS_DENIED (e.g. Medium-IL prober vs High-IL owner) counts as existing.
+func SingletonMutexExists(name string) bool {
+	if strings.TrimSpace(name) == "" {
+		return false
+	}
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return false
+	}
+	const synchronize = 0x00100000
+	h, _, callErr := procOpenMutexW.Call(synchronize, 0, uintptr(unsafe.Pointer(namePtr)))
+	if h != 0 {
+		_, _, _ = procCloseHandle.Call(h)
+		return true
+	}
+	return callErr == syscall.ERROR_ACCESS_DENIED
+}
 
 const (
 	waitObject0   = 0x00000000

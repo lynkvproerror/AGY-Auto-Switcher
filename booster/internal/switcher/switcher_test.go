@@ -1158,12 +1158,12 @@ func TestEngine_AntiTokenDriftHealsRAMWithoutRedundantSwitch(t *testing.T) {
 		},
 	})
 
-	// 1. Switch pins pinned@example.com in WinCred & RAM (and flushes old postAuthInit via PreSwapLogoutLS)
+	// 1. Switch pins pinned@example.com in WinCred & RAM via zero-logout atomic HotSwap (no up-front AuthLogoutRPC blackout)
 	if _, err := eng.SwitchManual(context.Background(), "pinned@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	if preLogoutCalls != 1 {
-		t.Fatalf("expected PreSwapLogoutLS called before HotSwap to terminate stale postAuthInit goroutines, got %d", preLogoutCalls)
+	if preLogoutCalls != 0 {
+		t.Fatalf("expected zero-logout atomic HotSwap to skip PreSwapLogoutLS when direct sync succeeds, got %d", preLogoutCalls)
 	}
 
 	// 2. Simulate background RefreshQuotas rotating pinned@example.com's access_token in Store (reproducing 18:43:43 -> 18:44:54!)
@@ -1190,8 +1190,8 @@ func TestEngine_AntiTokenDriftHealsRAMWithoutRedundantSwitch(t *testing.T) {
 	gotRescues := hotSwitchRescueCalls
 	gotLogouts := preLogoutCalls
 	mu.Unlock()
-	if gotRAM != "pinned@example.com" || gotCalls != 2 || gotRescues != 2 || gotLogouts != 2 {
-		t.Fatalf("expected RAM healed back to pinned@example.com with PreSwapLogout+HotSwap+OnHotSwitched rescue, got ram=%q calls=%d rescues=%d logouts=%d",
+	if gotRAM != "pinned@example.com" || gotCalls != 2 || gotRescues != 2 || gotLogouts != 1 {
+		t.Fatalf("expected RAM healed back to pinned@example.com with drift-only PreSwapLogout+HotSwap+OnHotSwitched rescue, got ram=%q calls=%d rescues=%d logouts=%d",
 			gotRAM, gotCalls, gotRescues, gotLogouts)
 	}
 }

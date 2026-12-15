@@ -6,7 +6,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,6 +21,7 @@ import (
 	"as-oauth-booster/internal/browserscan"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
+	"as-oauth-booster/internal/lifecycle"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/pecred"
 	"as-oauth-booster/internal/server"
@@ -169,6 +169,8 @@ func main() {
 		elevatedRelaunch = flag.Bool("elevated-relaunch", false, "Cờ nội bộ đánh dấu tiến trình đã tự nâng quyền UIPI")
 		importFile       = flag.String("import-file", "", "Đường dẫn tệp chứa refresh_token / JSON cần nạp hàng loạt")
 		proxyURL         = flag.String("proxy", "", "Proxy HTTP/HTTPS tùy chọn (VD: http://127.0.0.1:7890)")
+		watchdogMode     = flag.Bool("watchdog", false, "Chế độ nội bộ: tiến trình giám sát tự hồi sinh daemon khi crash")
+		watchdogEnsure   = flag.Bool("watchdog-ensure", false, "Chế độ nội bộ: kiểm tra nhanh <5ms từ Task Scheduler hồi sinh daemon/watchdog")
 	)
 	flag.Parse()
 
@@ -178,10 +180,23 @@ func main() {
 	}
 
 	selfExe, _ := os.Executable()
+	if *watchdogEnsure {
+		runWatchdogEnsureOnce(selfExe, *repoRoot, *port)
+		return
+	}
+	if *watchdogMode {
+		runWatchdogMode(selfExe, *repoRoot, *port)
+		return
+	}
+	logsDir := lifecycleLogsDir(*repoRoot)
 	autostartMgr := autostart.NewManager(autostart.Config{
-		ExePath: selfExe,
-		WorkDir: *repoRoot,
-		Args:    []string{"--production", "--no-browser"},
+		ExePath:            selfExe,
+		WorkDir:            *repoRoot,
+		Args:               []string{"--production", "--no-browser"},
+		OptOutPath:         filepath.Join(logsDir, "autostart_optout.flag"),
+		SyncScheduledTasks: true,
+		TaskStampPath:      filepath.Join(logsDir, "autostart_tasks.sha256"),
+		Port:               *port,
 	})
 	if *enableAutostart {
 		st, err := autostartMgr.SetEnabled(true)
@@ -199,9 +214,6 @@ func main() {
 		}
 		fmt.Println("[OK] Đã gỡ bỏ tự khởi động cùng Windows.")
 		return
-	}
-	if *production {
-		_, _ = autostartMgr.RepairIfOutdated()
 	}
 
 	stores := vault.DiscoverDefaultStores(*repoRoot)
@@ -259,6 +271,11 @@ func main() {
 		} else if alreadyRunning {
 			uiURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
 			fmt.Printf("[INFO] AGY Auto Switcher Pure-Go đã đang chạy tại %s -> mở cửa sổ điều khiển.\n", uiURL)
+			if *production || *port == 18990 {
+				// A manual launch while the daemon runs means the user wants it alive: re-arm supervision.
+				_ = lifecycle.ClearUserQuit(logsDir)
+				ensureWatchdogRunning(selfExe, *repoRoot, *port, lifecycle.New(logsDir, "launcher"))
+			}
 			if !*noBrowser {
 				if *appWindow {
 					if !requestExistingDaemonShowWindow(uiURL) {
@@ -280,7 +297,10 @@ func main() {
 		if switcher.ShouldRelaunchForUIPI(selfRID, targetRID, silentAdmin, *elevatedRelaunch) {
 			releaseSingleton()
 			if rErr := switcher.RelaunchSelfElevated(selfExe, switcher.BuildElevatedRelaunchArgs(os.Args[1:]), *repoRoot); rErr == nil {
+				lifecycle.New(logsDir, "daemon").Logf("startup UIPI self-elevation handed off (selfRID=0x%x targetRID=0x%x)", selfRID, targetRID)
 				return
+			} else {
+				lifecycle.New(logsDir, "daemon").Logf("startup UIPI self-elevation failed: %v -> continuing at current IL", rErr)
 			}
 			if *importFile == "" && *port != 0 {
 				reLock, reAlready, reErr := idlegate.AcquireSingletonMutex(idlegate.DefaultBoosterSingletonMutexName())
@@ -294,10 +314,44 @@ func main() {
 		}
 	}
 
-	creds, err := pecred.DiscoverCredentials(*repoRoot)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[LỖI] Không thể nạp cấu hình OAuth từ cài đặt Antigravity: %v\n", err)
+	// ---- SDD 050: lifecycle journal, crash capture, autostart self-heal, watchdog supervision ----
+	var lifeLog *lifecycle.Logger
+	isDaemon := shouldDaemonCheckUIPI(*port, *importFile, shortLivedCLI)
+	isSupervisedDaemon := isDaemon && (*production || *port == 18990)
+	if isDaemon {
+		lifeLog = lifecycle.New(logsDir, "daemon")
+		if crashF, cErr := lifeLog.InstallCrashOutput(); cErr == nil {
+			defer crashF.Close()
+		}
+		lifeLog.Logf("daemon start v%s integrityRID=0x%x elevatedRelaunch=%v production=%v args=%q",
+			boosterVersion, switcher.CurrentProcessIntegrityRID(), *elevatedRelaunch, *production, os.Args[1:])
+		defer func() {
+			if r := recover(); r != nil {
+				lifeLog.Logf("daemon PANIC on main goroutine: %v", r)
+				panic(r)
+			}
+			lifeLog.Logf("daemon main returned")
+		}()
+		if isSupervisedDaemon {
+			_ = lifecycle.ClearUserQuit(logsDir)
+			if changed, aErr := autostartMgr.EnsureEnabled(); aErr != nil {
+				lifeLog.Logf("autostart ensure failed: %v", aErr)
+			} else if changed {
+				lifeLog.Logf("autostart launcher + scheduled tasks (re)registered")
+			}
+		}
+	}
+	fatalExit := func(format string, a ...any) {
+		msg := fmt.Sprintf(format, a...)
+		fmt.Fprintln(os.Stderr, msg)
+		lifeLog.Logf("daemon FATAL exit(1): %s", msg)
 		os.Exit(1)
+	}
+
+	oauthCachePath := filepath.Join(*repoRoot, "accounts_store", "oauth_client_cache.json")
+	creds, err := pecred.DiscoverCredentialsWithCache(*repoRoot, oauthCachePath)
+	if err != nil {
+		fatalExit("[LỖI] Không thể nạp cấu hình OAuth từ cài đặt Antigravity: %v", err)
 	}
 
 	var (
@@ -351,6 +405,9 @@ func main() {
 
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	defer cancelWatch()
+	if isSupervisedDaemon {
+		go superviseWatchdog(watchCtx, selfExe, *repoRoot, *port, lifeLog, 15*time.Second)
+	}
 
 	// Sweep any orphaned legacy onboarding PowerShell watchers immediately on daemon startup (~3.9 GB RAM leak guard).
 	_, _ = switcher.CleanupOrphanOnboardingWatchers()
@@ -400,6 +457,9 @@ func main() {
 		CapturePreSwitch: func(ctx context.Context) int {
 			return len(continuityCoord.CapturePreSwitchSnapshot(ctx))
 		},
+		CapturePreHotSwap: func(ctx context.Context) {
+			continuityCoord.CapturePreHotSwap(ctx)
+		},
 		OnSwitched: func(targetEmail string) {
 			go continuityCoord.HandleSwitchTransition(watchCtx, targetEmail)
 		},
@@ -416,14 +476,9 @@ func main() {
 	uiSyncHub.SeedEmail(swEngine.InitialActiveEmail())
 	go swEngine.Run(watchCtx)
 
-	addr := fmt.Sprintf("127.0.0.1:%d", *port)
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenDaemonTCP(*port, 5*time.Second)
 	if err != nil {
-		ln, err = net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[LỖI] Không thể mở cổng cục bộ: %v\n", err)
-			os.Exit(1)
-		}
+		fatalExit("[LỖI] Không thể mở cổng cục bộ 127.0.0.1:%d: %v", *port, err)
 	}
 
 	browserScanner := browserscan.NewScanner(browserscan.ScannerConfig{
@@ -460,7 +515,7 @@ func main() {
 	appSrv.SetAutostartManager(autostartMgr)
 	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 
-	quitCh := make(chan struct{}, 1)
+	quitCh := make(chan string, 1)
 	if !*noTray {
 		buildMenuState := func() systray.MenuState {
 			var activeEmail string
@@ -529,9 +584,9 @@ func main() {
 					swEngine.TriggerAutoPrimeAsync()
 				}()
 			},
-			OnQuit: func() {
+			OnQuitReason: func(reason string) {
 				select {
-				case quitCh <- struct{}{}:
+				case quitCh <- reason:
 				default:
 				}
 			},
@@ -606,10 +661,18 @@ func main() {
 	go func() {
 		relaunchElevated := false
 		select {
-		case <-sigCh:
-		case <-quitCh:
+		case s := <-sigCh:
+			lifeLog.Logf("daemon stopping: signal %v (unexpected -> watchdog will recover)", s)
+		case reason := <-quitCh:
+			if shouldMarkUserQuit(reason) {
+				_ = lifecycle.MarkUserQuit(logsDir, reason)
+				lifeLog.Logf("daemon stopping: user quit (%s) -> watchdog stands down", reason)
+			} else {
+				lifeLog.Logf("daemon stopping: external quit (%s) -> watchdog will recover", reason)
+			}
 		case <-uipiHandoffCh:
 			relaunchElevated = true
+			lifeLog.Logf("daemon stopping: UIPI handoff -> relaunch elevated")
 		}
 		fmt.Println("[INFO] AGY Auto Switcher Pure-Go đang dừng...")
 		cancelWatch()
@@ -625,6 +688,7 @@ func main() {
 			}
 			relaunchArgs := switcher.BuildElevatedRelaunchArgs(os.Args[1:])
 			if rErr := switcher.RelaunchSelfElevated(selfExe, relaunchArgs, *repoRoot); rErr != nil {
+				lifeLog.Logf("UIPI elevated relaunch failed: %v -> fallback plain relaunch", rErr)
 				fallbackCmd := exec.Command(selfExe, relaunchArgs...)
 				if strings.TrimSpace(*repoRoot) != "" {
 					fallbackCmd.Dir = *repoRoot
@@ -635,7 +699,16 @@ func main() {
 	}()
 
 	if serveErr := httpSrv.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {
-		fmt.Fprintf(os.Stderr, "[LỖI] Máy chủ HTTP dừng bất ngờ: %v\n", serveErr)
-		os.Exit(1)
+		fatalExit("[LỖI] Máy chủ HTTP dừng bất ngờ: %v", serveErr)
 	}
+}
+
+// shouldMarkUserQuit reports whether a tray quit reason represents a deliberate user exit that the watchdog
+// must respect. External WM_CLOSE (unknown sender) is treated as unexpected and auto-recovered.
+func shouldMarkUserQuit(reason string) bool {
+	switch reason {
+	case systray.QuitReasonTrayMenu, systray.QuitReasonEndSession:
+		return true
+	}
+	return false
 }

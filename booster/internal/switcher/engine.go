@@ -7,6 +7,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,6 +89,7 @@ type EngineDeps struct {
 	QueryActiveModels     func() []string
 	QueryMaxContextTokens func() int
 	CapturePreSwitch      func(ctx context.Context) int
+	CapturePreHotSwap     func(ctx context.Context)
 	OnSwitched            func(targetEmail string)
 	OnHotSwitched         func(targetEmail string)
 	OnUISync              func(targetEmail string)
@@ -134,6 +137,11 @@ type Engine struct {
 	freeConfirmInFlight   map[string]uint64
 	freeConfirmedReady    map[string]bool
 	observedPaidInSession map[string]bool
+	manualWaitMu          sync.Mutex
+	manualWaitCancel      context.CancelFunc
+	manualWaitSeq         uint64
+	deferredStatusActive  bool
+	deferredWaitMsg       string
 }
 
 // NewEngine constructs a Pure-Go Switcher Engine with production defaults for any omitted OS callbacks.
@@ -309,31 +317,277 @@ func (e *Engine) Status() EngineStatus {
 	return st
 }
 
+// ManualSwitchOptions customizes manual account switch execution.
+type ManualSwitchOptions struct {
+	Force bool `json:"force,omitempty"`
+}
+
+func isLiveRPCTurnBusy(gst idlegate.GateStatus) bool {
+	if !gst.Enabled || gst.QuotaStalled {
+		return false
+	}
+	if gst.TurnSource != idlegate.TurnSourceLanguageServerRPC && gst.TurnSource != idlegate.TurnSourceTranscriptMidTurn {
+		return false
+	}
+	return gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
+}
+
+// isEffectiveQuotaStalled ignores pre-switch transcript quota errors whose file ModTime predates the most recent
+// completed account switch (preventing stale 60s transcript errors from firing repeated 12s auto-switches or bypassing
+// live turn protection on a newly switched healthy account when auto_resume_stalled is disabled).
+func (e *Engine) isEffectiveQuotaStalled(gst idlegate.GateStatus) bool {
+	if !gst.QuotaStalled {
+		return false
+	}
+	if e == nil {
+		return true
+	}
+	e.stateMu.RLock()
+	lastSw := e.lastSwitchedAt
+	e.stateMu.RUnlock()
+	if !lastSw.IsZero() && !gst.QuotaStalledAt.IsZero() && !gst.QuotaStalledAt.After(lastSw) {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) isEffectiveLiveRPCTurnBusy(gst idlegate.GateStatus) bool {
+	if !gst.Enabled || e.isEffectiveQuotaStalled(gst) {
+		return false
+	}
+	if gst.TurnSource != idlegate.TurnSourceLanguageServerRPC && gst.TurnSource != idlegate.TurnSourceTranscriptMidTurn {
+		return false
+	}
+	return gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
+}
+
+func (e *Engine) currentSwitchSeq() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.stateMu.RLock()
+	seq := e.switchSeq
+	e.stateMu.RUnlock()
+	return seq
+}
+
+func (e *Engine) cancelPendingManualWait() {
+	if e == nil {
+		return
+	}
+	e.manualWaitMu.Lock()
+	if e.manualWaitCancel != nil {
+		e.manualWaitCancel()
+		e.manualWaitCancel = nil
+	}
+	e.manualWaitMu.Unlock()
+}
+
+func (e *Engine) waitLiveRPCTurnBoundary(ctx context.Context, reason string, supersedeManual bool) error {
+	if e == nil || e.deps.IdleGate == nil {
+		if supersedeManual {
+			e.cancelPendingManualWait()
+		}
+		return nil
+	}
+	e.deps.IdleGate.EvaluateOnce()
+	gst := e.deps.IdleGate.Status()
+	if !e.isEffectiveLiveRPCTurnBusy(gst) {
+		if supersedeManual {
+			e.cancelPendingManualWait()
+		}
+		return nil
+	}
+
+	var waitCtx context.Context
+	var cancelSelf context.CancelFunc
+	var mySeq uint64
+	if supersedeManual {
+		e.manualWaitMu.Lock()
+		if e.manualWaitCancel != nil {
+			e.manualWaitCancel()
+		}
+		e.manualWaitSeq++
+		mySeq = e.manualWaitSeq
+		waitCtx, cancelSelf = context.WithCancel(ctx)
+		e.manualWaitCancel = cancelSelf
+		e.manualWaitMu.Unlock()
+	} else {
+		waitCtx, cancelSelf = context.WithTimeout(ctx, MaxBusyActiveTurnHardCap)
+	}
+	defer func() {
+		cancelSelf()
+		if supersedeManual {
+			e.manualWaitMu.Lock()
+			if e.manualWaitSeq == mySeq {
+				e.manualWaitCancel = nil
+			}
+			e.manualWaitMu.Unlock()
+		}
+	}()
+
+	isStillOwner := func() bool {
+		if !supersedeManual {
+			return true
+		}
+		e.manualWaitMu.Lock()
+		ok := e.manualWaitSeq == mySeq
+		e.manualWaitMu.Unlock()
+		return ok
+	}
+
+	e.setState(
+		StateWaitingIdle,
+		fmt.Sprintf("⏳ Đang chờ lượt Agent hoàn tất (%d Agent, %d Subagent · %s) để chuyển không ngắt chat...", gst.ActiveAgentCount, gst.ActiveSubagentCount, reason),
+		"",
+	)
+
+	lastSteps := gst.ActiveStepCount
+	lastAgents := gst.ActiveAgentCount
+	lastSubs := gst.ActiveSubagentCount
+	stallDeadline := time.Now().Add(MaxBusyLiveRPCStallDeferral)
+
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			if isStillOwner() {
+				e.stateMu.Lock()
+				if e.state == StateWaitingIdle {
+					e.state = StateIdle
+					e.statusMsg = "Đã hủy chờ lượt Agent kết thúc"
+				}
+				e.stateMu.Unlock()
+			}
+			if supersedeManual && ctx.Err() == nil {
+				return errors.New("đã thay thế bởi yêu cầu chuyển tài khoản mới hơn")
+			}
+			return waitCtx.Err()
+		case <-ticker.C:
+			e.deps.IdleGate.EvaluateOnce()
+			cur := e.deps.IdleGate.Status()
+			if e.isEffectiveLiveRPCTurnBusy(cur) {
+				if !supersedeManual {
+					now := time.Now()
+					if cur.ActiveStepCount != lastSteps || cur.ActiveAgentCount != lastAgents || cur.ActiveSubagentCount != lastSubs {
+						lastSteps = cur.ActiveStepCount
+						lastAgents = cur.ActiveAgentCount
+						lastSubs = cur.ActiveSubagentCount
+						stallDeadline = now.Add(MaxBusyLiveRPCStallDeferral)
+					} else if !now.Before(stallDeadline) {
+						if isStillOwner() {
+							e.stateMu.Lock()
+							if e.state == StateWaitingIdle {
+								e.state = StateIdle
+							}
+							e.stateMu.Unlock()
+						}
+						return nil
+					}
+				}
+				continue
+			}
+			if cur.Enabled && cur.GateLocked && !e.isEffectiveQuotaStalled(cur) {
+				settleDeadline := time.Now().Add(1200 * time.Millisecond)
+				for time.Now().Before(settleDeadline) {
+					e.deps.IdleGate.EvaluateOnce()
+					st2 := e.deps.IdleGate.Status()
+					if !st2.GateLocked || e.isEffectiveQuotaStalled(st2) || e.isEffectiveLiveRPCTurnBusy(st2) {
+						break
+					}
+					select {
+					case <-waitCtx.Done():
+						break
+					case <-time.After(35 * time.Millisecond):
+					}
+				}
+				if waitCtx.Err() != nil {
+					continue
+				}
+				if e.isEffectiveLiveRPCTurnBusy(e.deps.IdleGate.Status()) {
+					continue
+				}
+			}
+			if isStillOwner() {
+				e.stateMu.Lock()
+				if e.state == StateWaitingIdle {
+					e.state = StateIdle
+				}
+				e.stateMu.Unlock()
+			}
+			return nil
+		}
+	}
+}
+
+func (e *Engine) validateManualTargetAccount(target string) error {
+	if target == "" || e.deps.Store == nil {
+		return nil
+	}
+	existingCred, gErr := e.deps.Store.GetAccountCredential(target)
+	if gErr != nil {
+		return nil
+	}
+	if strings.EqualFold(existingCred.Status, "off") {
+		err := fmt.Errorf("tài khoản %s đang ở trạng thái TẮT (hãy bấm Bật trước khi chuyển)", target)
+		e.setState(StateIdle, err.Error(), err.Error())
+		return err
+	}
+	resolvedTier := e.resolveAccountTier(target)
+	if e.deps.Config != nil && !e.deps.Config.Get().IsTierEnabled(resolvedTier) {
+		grp := CanonicalTierGroup(resolvedTier)
+		err := fmt.Errorf("loại gói %s của %s đang TẮT trong cấu hình (hãy bật lại gói %s trước khi chuyển)", grp, target, grp)
+		e.setState(StateIdle, err.Error(), err.Error())
+		return err
+	}
+	return nil
+}
+
 // SwitchManual immediately switches to targetEmail (or smart-picks the #1 Weekly+5h candidate with automatic failover
-// across backup candidates if a candidate's token is revoked), snapshotting and resuming active agent conversations.
+// across backup candidates if a candidate's token is revoked), waiting safely for live RPC active turns unless forced.
 func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchResult, error) {
+	return e.SwitchManualWithOptions(ctx, targetEmail, ManualSwitchOptions{})
+}
+
+// SwitchManualWithOptions switches manually to targetEmail, waiting for live RPC active turns unless opts.Force is true.
+func (e *Engine) SwitchManualWithOptions(ctx context.Context, targetEmail string, opts ManualSwitchOptions) (SwitchResult, error) {
+	target := strings.ToLower(strings.TrimSpace(targetEmail))
+	if err := e.validateManualTargetAccount(target); err != nil {
+		return SwitchResult{}, err
+	}
+	preActive, _ := e.currentActiveContext()
+	if target != "" && preActive != "" && strings.EqualFold(target, preActive) {
+		e.cancelPendingManualWait()
+		msg := fmt.Sprintf("✅ Tài khoản %s hiện đang hoạt động", target)
+		e.setState(StateIdle, msg, "")
+		return SwitchResult{
+			FromEmail:  preActive,
+			ToEmail:    target,
+			Mode:       "manual",
+			Reason:     "already_active",
+			SwitchedAt: time.Now(),
+		}, nil
+	}
+
+	if opts.Force {
+		e.cancelPendingManualWait()
+	} else {
+		waitLabel := "chuyển tay"
+		if target != "" {
+			waitLabel = "chuyển sang " + target
+		}
+		if err := e.waitLiveRPCTurnBoundary(ctx, waitLabel, true); err != nil {
+			return SwitchResult{}, err
+		}
+	}
+
 	e.switchMu.Lock()
 	defer e.switchMu.Unlock()
 
 	activeEmail, activePool := e.currentActiveContext()
-	target := strings.ToLower(strings.TrimSpace(targetEmail))
-
-	// Guard against manually switching onto a disabled ("off") account or a disabled subscription tier!
-	if target != "" && e.deps.Store != nil {
-		if existingCred, gErr := e.deps.Store.GetAccountCredential(target); gErr == nil {
-			if strings.EqualFold(existingCred.Status, "off") {
-				err := fmt.Errorf("tài khoản %s đang ở trạng thái TẮT (hãy bấm Bật trước khi chuyển)", target)
-				e.setState(StateIdle, err.Error(), err.Error())
-				return SwitchResult{}, err
-			}
-			resolvedTier := e.resolveAccountTier(target)
-			if e.deps.Config != nil && !e.deps.Config.Get().IsTierEnabled(resolvedTier) {
-				grp := CanonicalTierGroup(resolvedTier)
-				err := fmt.Errorf("loại gói %s của %s đang TẮT trong cấu hình (hãy bật lại gói %s trước khi chuyển)", grp, target, grp)
-				e.setState(StateIdle, err.Error(), err.Error())
-				return SwitchResult{}, err
-			}
-		}
+	if err := e.validateManualTargetAccount(target); err != nil {
+		return SwitchResult{}, err
 	}
 
 	// Safe fast no-op if clicking "Chuyển" on the account already running in RAM
@@ -355,7 +609,7 @@ func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchRe
 			e.setState(StateIdle, "Không tìm thấy tài khoản dự phòng hợp lệ", err.Error())
 			return SwitchResult{}, err
 		}
-		return e.executePreparedSwitchLocked(ctx, activeEmail, cred, "manual", "manual_smart_pick")
+		return e.executePreparedSwitchLockedWithOptions(ctx, activeEmail, cred, "manual", "manual_smart_pick", opts.Force)
 	}
 
 	cred, err := e.prepareCredential(ctx, target)
@@ -363,7 +617,7 @@ func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchRe
 		e.failSwitch(time.Now(), activeEmail, target, "manual", err)
 		return SwitchResult{}, err
 	}
-	return e.executePreparedSwitchLocked(ctx, activeEmail, cred, "manual", "manual_click")
+	return e.executePreparedSwitchLockedWithOptions(ctx, activeEmail, cred, "manual", "manual_click", opts.Force)
 }
 
 // IsActiveEmail reports whether email matches the currently running Antigravity IDE account.
@@ -479,6 +733,8 @@ func (e *Engine) EvacuateIfActiveTierDisabled(ctx context.Context) (bool, string
 		if err := e.waitAutoIdleIfBusy(ctx, "tier_disabled_evacuation"); err != nil {
 			return false, "", err
 		}
+	} else if err := e.waitLiveRPCTurnBoundary(ctx, "tier_disabled_evacuation", false); err != nil {
+		return false, "", err
 	}
 
 	e.switchMu.Lock()
@@ -536,6 +792,8 @@ func (e *Engine) EvacuateIfActiveDisabled(ctx context.Context, disabledEmail str
 			_, _ = e.deps.IdleGate.WaitUntilIdle(waitCtx)
 			cancel()
 		}
+	} else if err := e.waitLiveRPCTurnBoundary(ctx, "disabled_evacuation", false); err != nil {
+		return false, "", err
 	}
 
 	e.switchMu.Lock()
@@ -622,6 +880,8 @@ func (e *Engine) EvacuateIfActiveDowngraded(ctx context.Context, downgradedEmail
 		if err := e.waitAutoIdleIfBusy(ctx, "downgraded_free_evacuation"); err != nil {
 			return false, "", err
 		}
+	} else if err := e.waitLiveRPCTurnBoundary(ctx, "downgraded_free_evacuation", false); err != nil {
+		return false, "", err
 	}
 
 	e.switchMu.Lock()
@@ -736,7 +996,7 @@ func (e *Engine) waitAutoIdleIfBusy(ctx context.Context, reason string) error {
 		return nil
 	}
 	gst := e.deps.IdleGate.Status()
-	if !gst.Enabled || (!gst.Busy && !gst.GateLocked) || gst.QuotaStalled {
+	if !gst.Enabled || (!gst.Busy && !gst.GateLocked) || e.isEffectiveQuotaStalled(gst) {
 		return nil
 	}
 	curFrac := e.realActivePoolFraction()
@@ -769,17 +1029,26 @@ func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchRe
 	}
 	defer e.autoMu.Unlock()
 
-	// Only block up-front on IdleGate when HotSwapLS is unavailable (legacy RecycleLS-only mode);
-	// when HotSwapLS is available, executePreparedSwitchLocked attempts RAM Hot-Swap immediately and
-	// waits on IdleGate ONLY if HotSwapLS fails and must recycle language_server.exe.
+	startSeq := e.currentSwitchSeq()
+
+	// When HotSwapLS is unavailable (legacy RecycleLS-only mode), wait on full IdleGate (including RAN processes);
+	// when HotSwapLS is available, wait safely for any live Language Server / mid-turn agent or subagent run to finish
+	// (without blocking on unrelated background child processes like FL64.exe) so CancelAllActive() never fires mid-turn.
 	if e.deps.HotSwapLS == nil {
 		if err := e.waitAutoIdleIfBusy(ctx, reason); err != nil {
 			return SwitchResult{}, err
 		}
+	} else if err := e.waitLiveRPCTurnBoundary(ctx, reason, false); err != nil {
+		return SwitchResult{}, err
 	}
 
 	e.switchMu.Lock()
 	defer e.switchMu.Unlock()
+
+	// If another switch (e.g. user manual switch) already completed while waiting for turn boundary / switchMu, bow out cleanly.
+	if e.currentSwitchSeq() != startSeq {
+		return SwitchResult{}, nil
+	}
 
 	activeEmail, activePool := e.currentActiveContext()
 	cred, err := e.selectAndPrepareCandidate(ctx, activeEmail, activePool)
@@ -935,7 +1204,7 @@ func (e *Engine) waitOptimalSwitchBoundary(ctx context.Context, mode string) {
 		return
 	}
 	gst := e.deps.IdleGate.Status()
-	if gst.QuotaStalled || (gst.ActiveRanCount <= 0 && gst.ActiveSubagentCount <= 0) {
+	if e.isEffectiveQuotaStalled(gst) || (gst.ActiveRanCount <= 0 && gst.ActiveSubagentCount <= 0) {
 		return
 	}
 
@@ -959,7 +1228,7 @@ func (e *Engine) waitOptimalSwitchBoundary(ctx context.Context, mode string) {
 
 	for {
 		cur := e.deps.IdleGate.Status()
-		if cur.QuotaStalled {
+		if e.isEffectiveQuotaStalled(cur) {
 			return
 		}
 		now := time.Now()
@@ -977,7 +1246,36 @@ func (e *Engine) waitOptimalSwitchBoundary(ctx context.Context, mode string) {
 }
 
 func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail string, cred vault.StoredCredential, mode string, reason string) (SwitchResult, error) {
+	return e.executePreparedSwitchLockedWithOptions(ctx, fromEmail, cred, mode, reason, false)
+}
+
+func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fromEmail string, cred vault.StoredCredential, mode string, reason string, force bool) (SwitchResult, error) {
 	targetEmail := strings.ToLower(strings.TrimSpace(cred.Email))
+	// Final zero-TOCTOU turn boundary check immediately after OAuth token refresh (prepareCredential / selectAndPrepareCandidate)
+	// and right before mutating AppStorage / WinCred / HotSwapLS so a turn that started during remote token refresh is never canceled.
+	if !force && e.deps.HotSwapLS != nil && e.deps.IdleGate != nil {
+		waitLabel := reason
+		if mode == "manual" && targetEmail != "" {
+			waitLabel = "chuyển sang " + targetEmail
+		}
+		if err := e.waitLiveRPCTurnBoundary(ctx, waitLabel, mode == "manual"); err != nil {
+			return SwitchResult{}, err
+		}
+		if curAct, _ := e.currentActiveContext(); curAct != "" {
+			fromEmail = curAct
+			if strings.EqualFold(curAct, targetEmail) {
+				msg := fmt.Sprintf("✅ Tài khoản %s hiện đang hoạt động", targetEmail)
+				e.setState(StateIdle, msg, "")
+				return SwitchResult{
+					FromEmail:  curAct,
+					ToEmail:    targetEmail,
+					Mode:       mode,
+					Reason:     "already_active",
+					SwitchedAt: time.Now(),
+				}, nil
+			}
+		}
+	}
 	fromNorm := strings.ToLower(strings.TrimSpace(fromEmail))
 	start := time.Now()
 	e.setState(StateSwitching, fmt.Sprintf("⚡ Đang chuyển sang %s...", targetEmail), "")
@@ -1011,17 +1309,21 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		}
 	}
 
-	// 0. If attempting RAM Hot-Swap, invoke AuthLogoutRPC BEFORE writing WinCred so language_server cancels
-	// previous postAuthInit / RefreshingTokenSource goroutines (eliminating 55-minute onTokenRefreshed RAM hijacks).
-	if e.deps.HotSwapLS != nil && e.deps.PreSwapLogoutLS != nil {
-		e.deps.PreSwapLogoutLS(ctx)
+	// 0. Capture active RUNNING conversations in RAM when AutoResumeStalled is enabled so HandleHotSwapTransition
+	// can automatically rescue any mid-turn stream dropped by UI reloads without writing disk snapshots.
+	if e.deps.HotSwapLS != nil && e.deps.Config != nil && e.deps.Config.Get().AutoResumeStalled && e.deps.CapturePreHotSwap != nil {
+		e.deps.CapturePreHotSwap(ctx)
 	}
 
 	// 1. Pre-sync Antigravity's app_storage.json onboarding email BEFORE swapping credentials / recycling LS
 	// so window reloads never trigger the "One last thing before getting started…" modal.
 	e.syncOnboardingState(targetEmail, false)
 
-	// 1b. Write target credential to WinCred + standalone/CLI fallbacks BEFORE attempting in-RAM hot-swap
+	// 1b. Write target credential to WinCred + standalone/CLI fallbacks BEFORE attempting zero-logout atomic RAM hot-swap.
+	// Skipping up-front AuthLogoutRPC allows language_server v2.40+ syncWithStoredToken -> applyStoredTokenWithNotify
+	// -> hydrateStoredToken to swap credentials atomically in RAM with 0ms nil-token blackout (so active streaming turns
+	// are never killed by a transient logged-out state). PreSwapLogoutLS is invoked strictly as a fallback below if
+	// direct WinCred synchronization declines to adopt targetEmail.
 	if err := e.deps.WriteCredentials(cred); err != nil {
 		rollbackAbortedPinAndCred()
 		e.failSwitch(start, fromEmail, targetEmail, mode, err)
@@ -1049,7 +1351,26 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 	snapCount := 0
 	var verifiedEmail string
 	if e.deps.HotSwapLS != nil {
-		if em, ok, _ := e.deps.HotSwapLS(ctx, targetEmail); ok && strings.TrimSpace(em) != "" {
+		em, ok, _ := e.deps.HotSwapLS(ctx, targetEmail)
+		if (!ok || strings.TrimSpace(em) == "") && e.deps.PreSwapLogoutLS != nil {
+			if !force && e.deps.IdleGate != nil {
+				waitLabel := reason
+				if mode == "manual" && targetEmail != "" {
+					waitLabel = "chuyển sang " + targetEmail
+				}
+				if wErr := e.waitLiveRPCTurnBoundary(ctx, waitLabel, mode == "manual"); wErr != nil {
+					rollbackAbortedPinAndCred()
+					e.failSwitch(start, fromEmail, targetEmail, mode, wErr)
+					return SwitchResult{}, wErr
+				}
+				e.setState(StateSwitching, fmt.Sprintf("⚡ Đang chuyển sang %s...", targetEmail), "")
+			}
+			e.deps.PreSwapLogoutLS(ctx)
+			if wErr := e.deps.WriteCredentials(cred); wErr == nil {
+				em, ok, _ = e.deps.HotSwapLS(ctx, targetEmail)
+			}
+		}
+		if ok && strings.TrimSpace(em) != "" {
 			hotSwapped = true
 			verifiedEmail = em
 			e.logTimeline(start, time.Since(start), "HOT_SWAP_RAM", fmt.Sprintf("Đổi nóng trực tiếp trên RAM không tắt Language Server: %s", verifiedEmail))
@@ -1068,6 +1389,18 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 
 	// 3. Fallback to clean Language Server recycle ONLY if RAM session refused live external sync
 	if !hotSwapped {
+		if !force && e.deps.HotSwapLS != nil && e.deps.IdleGate != nil && (mode != "auto" || e.deps.MaxAutoWaitIdle <= 0) {
+			waitLabel := reason
+			if mode == "manual" && targetEmail != "" {
+				waitLabel = "chuyển sang " + targetEmail
+			}
+			if wErr := e.waitLiveRPCTurnBoundary(ctx, waitLabel, mode == "manual"); wErr != nil {
+				rollbackAbortedPinAndCred()
+				e.failSwitch(start, fromEmail, targetEmail, mode, wErr)
+				return SwitchResult{}, wErr
+			}
+			e.setState(StateSwitching, fmt.Sprintf("⚡ Đang chuyển sang %s...", targetEmail), "")
+		}
 		if mode == "auto" && e.deps.HotSwapLS != nil {
 			if wErr := e.waitAutoIdleIfBusy(ctx, reason); wErr != nil {
 				rollbackAbortedPinAndCred()
@@ -1118,8 +1451,9 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 	}
 	// Record lastSwitchedAt BEFORE returning state to StateIdle so no concurrent 1.5s Engine.Run tick observes
 	// StateIdle with a stale pre-switch lastSwitchedAt timestamp (eliminating 19ms TOCTOU double-switches)!
+	switchedNow := time.Now()
 	e.appendEvent(SwitchEvent{
-		Timestamp:  time.Now(),
+		Timestamp:  switchedNow,
 		Mode:       mode,
 		FromEmail:  fromEmail,
 		ToEmail:    targetEmail,
@@ -1127,6 +1461,9 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 		Message:    msg,
 		DurationMs: dur.Milliseconds(),
 	})
+	if e.deps.IdleGate != nil {
+		e.deps.IdleGate.MarkQuotaStallHandled(switchedNow)
+	}
 	e.setState(StateIdle, msg, "")
 
 	if e.deps.Config.Get().AutoResumeStalled {
@@ -1361,7 +1698,11 @@ func (e *Engine) executeParallelRefreshBatch(
 		e.refreshTotal = 0
 		if e.state == StateRefreshingQuota {
 			e.state = StateIdle
-			e.statusMsg = prevMsg
+			if e.deferredStatusActive && e.deferredWaitMsg != "" {
+				e.statusMsg = e.deferredWaitMsg
+			} else {
+				e.statusMsg = prevMsg
+			}
 		}
 		e.stateMu.Unlock()
 	}()
@@ -1614,6 +1955,29 @@ func isPoolInWeeklyLastMileAt(quota AccountQuota, effectivePool string, cfg Conf
 	}
 }
 
+func isPoolInFiveHourLastMileAt(quota AccountQuota, effectivePool string, cfg Config, now time.Time) bool {
+	if !cfg.LastMileDrain {
+		return false
+	}
+	wkBase := cfg.EffectiveWeeklyThreshold()
+	checkFh := func(wk float64, fhReset string) bool {
+		if tFh, ok := ParseResetTimestamp(fhReset); ok {
+			remFh := tFh.Sub(now)
+			return remFh > 0 && remFh <= 45*time.Minute && wk >= math.Max(wkBase+0.15, 0.35)
+		}
+		return false
+	}
+	switch effectivePool {
+	case PoolModeClaude:
+		return checkFh(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourReset)
+	case PoolModeBoth:
+		return checkFh(quota.WeeklyFraction, quota.FiveHourReset) &&
+			checkFh(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourReset)
+	default:
+		return checkFh(quota.WeeklyFraction, quota.FiveHourReset)
+	}
+}
+
 // ComputePoolWindowThresholds computes separated auto-switch exit thresholds for the 7-day Weekly bucket vs the
 // short-term 5-hour bucket uniformly across all accounts. Single-turn prompt context headroom (+5%..+10%) and multi-agent
 // burst headroom apply ONLY to the 5-hour window (and are scaled down proportionally on massive ULTRA 5h pools), whereas
@@ -1661,8 +2025,11 @@ func ComputePoolWindowThresholds(
 		ultraConc := math.Min(0.02, concurrencyHeadroom*0.25)
 		ultraCtx := math.Min(0.02, ctxExtra*0.20)
 		fiveHourThreshold = math.Min(0.95, fhBase+ultraConc+ultraCtx)
-		if hasQuota && IsLastMileDrainWindowAt(quota, effectivePool, cfg, now) {
+		if hasQuota && isPoolInFiveHourLastMileAt(quota, effectivePool, cfg, now) {
 			drainFloor := math.Min(fiveHourThreshold, math.Min(fhBase, 0.06)+ultraConc)
+			if cfg.WeeklyQuotaThreshold > 0 && drainFloor < fhBase {
+				drainFloor = fhBase
+			}
 			if drainFloor < fiveHourThreshold {
 				fiveHourThreshold = drainFloor
 			}
@@ -1674,9 +2041,13 @@ func ComputePoolWindowThresholds(
 	if ctxExtra > 0 {
 		fiveHourThreshold = math.Min(0.95, math.Max(fiveHourThreshold+ctxExtra, ctxMinThr))
 	}
-	if hasQuota && IsLastMileDrainWindowAt(quota, effectivePool, cfg, now) {
-		// Preserve 100% of multi-agent/subagent headroom AND mega-context single-turn safety floor on 5h pools
+	if hasQuota && isPoolInFiveHourLastMileAt(quota, effectivePool, cfg, now) {
+		// Preserve 100% of multi-agent/subagent headroom, mega-context single-turn safety floor, AND explicit decoupled
+		// 5-hour slider (cfg.WeeklyQuotaThreshold > 0 must never undercut the user's configured 5h threshold below fhBase).
 		drainFloor := math.Min(0.22, math.Max(ctxMinDrain, 0.06)+concurrencyHeadroom)
+		if cfg.WeeklyQuotaThreshold > 0 && drainFloor < fhBase {
+			drainFloor = fhBase
+		}
 		if drainFloor < fiveHourThreshold {
 			fiveHourThreshold = drainFloor
 		}
@@ -1762,11 +2133,67 @@ func EvaluateAutoSwitchTriggerWithContext(
 		return v, has
 	}
 
-	evalWindowed := func(wkFrac, fhFrac float64, hasBucket bool, weeklyOnly bool, sumFrac float64, hasSum bool) (bool, string, float64, float64) {
+	extractLiveGeminiWindows := func() (wk float64, hasWk bool, fh float64, hasFh bool) {
+		if !sumUsable {
+			return 0, false, 0, false
+		}
+		if sum.HasGeminiWeeklyQuota {
+			wk, hasWk = sum.GeminiWeeklyMinFraction, true
+		}
+		if sum.HasGeminiFiveHourQuota {
+			fh, hasFh = sum.GeminiFiveHourMinFraction, true
+		}
+		if strings.EqualFold(sum.ActiveModelPool, PoolModeGemini) && sum.HasActiveModelQuota {
+			switch idlegate.ClassifyQuotaResetWindow(sum.ActiveModelResetTime, nowUTC) {
+			case "5h":
+				if !hasFh || sum.ActiveModelFraction < fh {
+					fh, hasFh = sum.ActiveModelFraction, true
+				}
+			case "weekly":
+				if !hasWk || sum.ActiveModelFraction < wk {
+					wk, hasWk = sum.ActiveModelFraction, true
+				}
+			}
+		}
+		return wk, hasWk, fh, hasFh
+	}
+
+	extractLiveClaudeWindows := func() (wk float64, hasWk bool, fh float64, hasFh bool) {
+		if !sumUsable {
+			return 0, false, 0, false
+		}
+		if sum.HasClaudeWeeklyQuota {
+			wk, hasWk = sum.ClaudeWeeklyMinFraction, true
+		}
+		if sum.HasClaudeFiveHourQuota {
+			fh, hasFh = sum.ClaudeFiveHourMinFraction, true
+		}
+		if strings.EqualFold(sum.ActiveModelPool, PoolModeClaude) && sum.HasActiveModelQuota {
+			switch idlegate.ClassifyQuotaResetWindow(sum.ActiveModelResetTime, nowUTC) {
+			case "5h":
+				if !hasFh || sum.ActiveModelFraction < fh {
+					fh, hasFh = sum.ActiveModelFraction, true
+				}
+			case "weekly":
+				if !hasWk || sum.ActiveModelFraction < wk {
+					wk, hasWk = sum.ActiveModelFraction, true
+				}
+			}
+		}
+		return wk, hasWk, fh, hasFh
+	}
+
+	evalWindowed := func(wkFrac, fhFrac float64, hasBucket bool, weeklyOnly bool, sumFrac float64, hasSum bool, liveWk float64, hasLiveWk bool, liveFh float64, hasLiveFh bool) (bool, string, float64, float64) {
 		if hasBucket {
 			effWk, effFh := wkFrac, fhFrac
 			if weeklyOnly {
-				if hasSum && sumFrac < effWk {
+				if hasLiveWk && liveWk < effWk {
+					effWk = liveWk
+				}
+				if hasLiveFh && liveFh < effWk {
+					effWk = liveFh
+				}
+				if !hasLiveWk && !hasLiveFh && hasSum && sumFrac < effWk {
 					effWk = sumFrac
 				}
 				if effWk <= wkThr {
@@ -1774,11 +2201,15 @@ func EvaluateAutoSwitchTriggerWithContext(
 				}
 				return false, "", 0, 0
 			}
-			if hasSum {
-				// GetUserStatus reports a single min(weekly, 5h) per model. Because the 5h bucket capacity is ~3x-5x smaller
-				// than the 7-day Weekly bucket, 5h burns ~4x faster per token than Weekly and can overtake Weekly as min(wk, 5h)
-				// intra-poll ONLY when sumFrac plunges below effWk - (effFh - effWk)/3.0 (and >3% below effWk); otherwise
-				// sumFrac reflects Weekly burn and must be compared against wkThr (never inflated fhThr)!
+			if hasLiveWk || hasLiveFh {
+				if hasLiveWk && liveWk < effWk {
+					effWk = liveWk
+				}
+				if hasLiveFh && liveFh < effFh {
+					effFh = liveFh
+				}
+			} else if hasSum {
+				// Fallback heuristic for synthetic summaries without quotaInfo.resetTime:
 				overtake5hFloor := effWk - (effFh-effWk)/3.0
 				if effFh < effWk || (sumFrac < effWk-0.03 && sumFrac <= overtake5hFloor) {
 					if sumFrac < effFh {
@@ -1793,6 +2224,28 @@ func EvaluateAutoSwitchTriggerWithContext(
 			}
 			if effFh <= fhThr {
 				return true, "5h", effFh, fhThr
+			}
+			return false, "", 0, 0
+		}
+		if hasLiveWk || hasLiveFh {
+			if weeklyOnly {
+				best := 1.0
+				if hasLiveWk && liveWk < best {
+					best = liveWk
+				}
+				if hasLiveFh && liveFh < best {
+					best = liveFh
+				}
+				if best <= wkThr {
+					return true, "Tuần", best, wkThr
+				}
+				return false, "", 0, 0
+			}
+			if hasLiveWk && liveWk <= wkThr {
+				return true, "Tuần", liveWk, wkThr
+			}
+			if hasLiveFh && liveFh <= fhThr {
+				return true, "5h", liveFh, fhThr
 			}
 			return false, "", 0, 0
 		}
@@ -1828,8 +2281,9 @@ func EvaluateAutoSwitchTriggerWithContext(
 	switch effectivePool {
 	case PoolModeClaude:
 		sFrac, hasS := extractSumClaude()
+		lWk, hasLWk, lFh, hasLFh := extractLiveClaudeWindows()
 		hasCldBucket := (hasCloudBuckets && quota.HasClaudeQuota) || (!hasS && hasQuota && !quota.FromLiveSummaryOnly)
-		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, false, sFrac, hasS); trig {
+		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, false, sFrac, hasS, lWk, hasLWk, lFh, hasLFh); trig {
 			return effectivePool, fmt.Sprintf("quota Claude·GPT %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	case PoolModeBoth:
@@ -1837,26 +2291,190 @@ func EvaluateAutoSwitchTriggerWithContext(
 		if sumUsable && sum.HasGeminiQuota {
 			sGem, hasSGem = sum.GeminiMinFraction, true
 		}
+		gWk, hasGWk, gFh, hasGFh := extractLiveGeminiWindows()
 		hasGemBucket := hasCloudBuckets || (!hasSGem && hasQuota && !quota.FromLiveSummaryOnly)
-		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, gemWeeklyOnly, sGem, hasSGem); trig {
+		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, gemWeeklyOnly, sGem, hasSGem, gWk, hasGWk, gFh, hasGFh); trig {
 			return effectivePool, fmt.Sprintf("quota Gemini/Claude %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 		sCld, hasSCld := falseFraction(0, false)
 		if sumUsable && sum.HasClaudeQuota {
 			sCld, hasSCld = sum.ClaudeMinFraction, true
 		}
+		cWk, hasCWk, cFh, hasCFh := extractLiveClaudeWindows()
 		hasCldBucket := (hasCloudBuckets && quota.HasClaudeQuota) || (!hasSCld && hasQuota && !quota.FromLiveSummaryOnly && sum == nil)
-		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, false, sCld, hasSCld); trig {
+		if trig, win, f, thr := evalWindowed(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction, hasCldBucket, false, sCld, hasSCld, cWk, hasCWk, cFh, hasCFh); trig {
 			return effectivePool, fmt.Sprintf("quota Gemini/Claude %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	default: // PoolModeGemini
 		sGem, hasSGem := extractSumGemini()
+		gWk, hasGWk, gFh, hasGFh := extractLiveGeminiWindows()
 		hasGemBucket := hasCloudBuckets || (!hasSGem && hasQuota && !quota.FromLiveSummaryOnly)
-		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, gemWeeklyOnly, sGem, hasSGem); trig {
+		if trig, win, f, thr := evalWindowed(quota.WeeklyFraction, quota.FiveHourFraction, hasGemBucket, gemWeeklyOnly, sGem, hasSGem, gWk, hasGWk, gFh, hasGFh); trig {
 			return effectivePool, fmt.Sprintf("quota Gemini %s %.1f%% <= %.1f%%", win, f*100, thr*100)
 		}
 	}
 	return effectivePool, ""
+}
+
+// MaxBusyProactiveDeferral bounds how long non-emergency proactive threshold switches wait without observable
+// step/tool/token progress when turn telemetry comes from non-RPC heuristics (sqlite_fallback / transcript_mid_turn).
+const MaxBusyProactiveDeferral = 45 * time.Second
+
+// BusyNearZeroEmergencyFloor is the true near-exhaustion hard floor (0.5%) below which an active turn must emergency
+// hot-swap before hitting 429; above this floor (!quotaStalled), Antigravity v2.40+ turns always finish naturally
+// first so credential changes happen between turns with zero stream cancelation and zero injected continuation prompts.
+const BusyNearZeroEmergencyFloor = 0.005
+
+// MaxBusyLiveRPCStallDeferral bounds how long a live language_server_rpc-confirmed RUNNING agent or subagent may stay
+// in a single deep LLM thinking/streaming step without child-PID or token updates before releasing proactive deferral.
+const MaxBusyLiveRPCStallDeferral = 20 * time.Minute
+
+// MaxBusyActiveTurnHardCap caps total proactive deferral wall-clock time across multi-stage coding/subagent runs
+// while remaining quota stays strictly above the context-aware single-turn emergency floor.
+const MaxBusyActiveTurnHardCap = 2 * time.Hour
+
+// BusyDeferralState tracks real execution progress of an active turn during proactive auto-switch deferral.
+type BusyDeferralState struct {
+	Email          string
+	StartedAt      time.Time
+	LastProgressAt time.Time
+	LastSignature  string
+}
+
+// ComputeBusyActivitySignature builds a deterministic, PID-order-invariant progress fingerprint from live agent/subagent
+// counts, active tool child PIDs, prompt token footprint, and live active-pool quota fraction.
+func ComputeBusyActivitySignature(
+	activeAgents int,
+	activeSubagents int,
+	activeRanPIDs []uint32,
+	maxPromptTokens int,
+	livePoolFraction float64,
+) string {
+	var b strings.Builder
+	b.Grow(64)
+	b.WriteString(strconv.Itoa(activeAgents))
+	b.WriteByte(':')
+	b.WriteString(strconv.Itoa(activeSubagents))
+	b.WriteByte(':')
+	if len(activeRanPIDs) > 0 {
+		pids := make([]uint32, len(activeRanPIDs))
+		copy(pids, activeRanPIDs)
+		sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+		for i, pid := range pids {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.FormatUint(uint64(pid), 10))
+		}
+	}
+	b.WriteByte(':')
+	b.WriteString(strconv.Itoa(maxPromptTokens))
+	b.WriteByte(':')
+	b.WriteString(strconv.FormatFloat(livePoolFraction, 'f', 4, 64))
+	return b.String()
+}
+
+// AdvanceBusyDeferralWindow updates st for activeEmail at now and returns the effective stall duration to compare
+// against MaxBusyProactiveDeferral: resets to 0 whenever activitySig advances (new tool PID, step/context growth, or
+// quota burn) until total wall-clock time reaches MaxBusyActiveTurnHardCap, at which point total elapsed time is returned.
+func AdvanceBusyDeferralWindow(now time.Time, activeEmail string, activitySig string, st *BusyDeferralState) time.Duration {
+	if st == nil {
+		return 0
+	}
+	norm := strings.ToLower(strings.TrimSpace(activeEmail))
+	if st.StartedAt.IsZero() || !strings.EqualFold(st.Email, norm) {
+		st.Email = norm
+		st.StartedAt = now
+		st.LastProgressAt = now
+		st.LastSignature = activitySig
+		return 0
+	}
+	totalElapsed := now.Sub(st.StartedAt)
+	if totalElapsed >= MaxBusyActiveTurnHardCap {
+		return totalElapsed
+	}
+	if activitySig != st.LastSignature {
+		st.LastSignature = activitySig
+		if now.After(st.LastProgressAt) {
+			st.LastProgressAt = now
+		}
+		return 0
+	}
+	stallElapsed := now.Sub(st.LastProgressAt)
+	if stallElapsed < 0 {
+		return 0
+	}
+	return stallElapsed
+}
+
+// EffectiveBusyStallElapsed normalizes raw no-progress stall duration using authoritative live Language Server RPC
+// run status: while language_server_rpc actively reports RUNNING root agents or subagents, single LLM thinking steps
+// routinely run for 1–5+ minutes without spawning child tools or flushing SQLite token counts, so stall is clamped to
+// 0 up to MaxBusyLiveRPCStallDeferral (emergency floor checks still run every tick with 0s delay).
+func EffectiveBusyStallElapsed(stallElapsed time.Duration, turnSource string, activeAgents int, activeSubagents int) time.Duration {
+	if stallElapsed <= 0 {
+		return 0
+	}
+	if (turnSource == idlegate.TurnSourceLanguageServerRPC || turnSource == idlegate.TurnSourceTranscriptMidTurn) &&
+		(activeAgents > 0 || activeSubagents > 0) && stallElapsed < MaxBusyLiveRPCStallDeferral {
+		return 0
+	}
+	return stallElapsed
+}
+
+func activeBusySignatureFraction(sum *idlegate.UserQuotaCreditsSummary, quota AccountQuota, hasQuota bool, cfg Config) float64 {
+	best := 1.0
+	has := false
+	if sum != nil {
+		if sum.HasActiveModelQuota {
+			best, has = sum.ActiveModelFraction, true
+		} else if sum.HasModelQuota {
+			best, has = sum.MinModelFraction, true
+		}
+	}
+	if hasQuota {
+		var activePool string
+		if sum != nil {
+			activePool = sum.ActiveModelPool
+		}
+		effPool := ResolveEffectivePool(cfg.QuotaPoolMode, activePool)
+		var qFrac float64
+		switch effPool {
+		case PoolModeClaude:
+			qFrac = math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction)
+		case PoolModeBoth:
+			qFrac = math.Min(math.Min(quota.WeeklyFraction, quota.FiveHourFraction), math.Min(quota.ClaudeWeeklyFraction, quota.ClaudeFiveHourFraction))
+		default:
+			qFrac = math.Min(quota.WeeklyFraction, quota.FiveHourFraction)
+		}
+		if !has || qFrac < best {
+			best = qFrac
+		}
+	}
+	return best
+}
+
+// ShouldDeferProactiveAutoSwitchWhileBusy reports true whenever an agent turn or inter-step tool/handoff window is
+// actively running (!quotaStalled) and busyDeferElapsed remains within MaxBusyProactiveDeferral. Because Antigravity
+// v2.40.1 invokes onAuthSessionReplaced -> CascadeManager.CancelAllActive() on every cross-account credential swap,
+// proactive switches must defer at ALL quota percentages until active turns finish naturally (or stall on quota).
+func ShouldDeferProactiveAutoSwitchWhileBusy(
+	sum *idlegate.UserQuotaCreditsSummary,
+	quota AccountQuota,
+	hasQuota bool,
+	cfg Config,
+	quotaStalled bool,
+	agentBusy bool,
+	activeAgents int,
+	activeSubagents int,
+	maxPromptTokens int,
+	busyDeferElapsed time.Duration,
+) bool {
+	_, _, _, _, _ = quota, cfg, activeAgents, activeSubagents, maxPromptTokens
+	if !agentBusy || quotaStalled || busyDeferElapsed >= MaxBusyProactiveDeferral || (!hasQuota && sum == nil) {
+		return false
+	}
+	return true
 }
 
 func falseFraction(v float64, ok bool) (float64, bool) {
@@ -2143,6 +2761,8 @@ func (e *Engine) PromoteToUltraIfPreferred(ctx context.Context) (bool, string, e
 		if err := e.waitAutoIdleIfBusy(ctx, "prefer_ultra_upgrade"); err != nil {
 			return false, "", err
 		}
+	} else if err := e.waitLiveRPCTurnBoundary(ctx, "prefer_ultra_upgrade", false); err != nil {
+		return false, "", err
 	}
 
 	e.switchMu.Lock()
@@ -2259,6 +2879,35 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 		}
 	}
 
+	// Serialize against any concurrent SwitchManual / TriggerAutoSwitch / Evacuate holding switchMu (especially while
+	// prepareCredential is refreshing OAuth tokens before e.state enters StateSwitching).
+	if !e.switchMu.TryLock() {
+		return false
+	}
+	defer e.switchMu.Unlock()
+
+	e.stateMu.RLock()
+	curPinned := e.pinnedEmail
+	curStateNow := e.state
+	e.stateMu.RUnlock()
+	if curStateNow == StateSwitching || curStateNow == StateWaitingIdle || !strings.EqualFold(curPinned, pinned) {
+		return false
+	}
+
+	// Never heal RAM drift mid-turn while a live agent or subagent run is active on language_server (otherwise
+	// HotSwapLS / PreSwapLogoutLS triggers onAuthSessionReplaced -> CancelAllActive() and kills active chats).
+	if e.deps.IdleGate != nil {
+		if e.isEffectiveLiveRPCTurnBusy(e.deps.IdleGate.Status()) {
+			return false
+		}
+		e.deps.IdleGate.EvaluateOnce()
+		if e.isEffectiveLiveRPCTurnBusy(e.deps.IdleGate.Status()) {
+			return false
+		}
+	}
+
+	// ReconcilePinnedAccount only runs once idle after a rogue stale goroutine hijacked live RAM away from pinnedEmail;
+	// invoke PreSwapLogoutLS here to terminate that rogue goroutine before re-pinning WinCred and RAM.
 	if e.deps.PreSwapLogoutLS != nil {
 		e.deps.PreSwapLogoutLS(ctx)
 	}
@@ -2266,7 +2915,7 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	if e.deps.WriteCredentials != nil {
 		_ = e.deps.WriteCredentials(cred)
 	}
-	hCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	hCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	em, ok, _ := e.deps.HotSwapLS(hCtx, pinned)
 	cancel()
 	if ok && strings.EqualFold(strings.TrimSpace(em), pinned) {
@@ -2330,6 +2979,20 @@ func (e *Engine) Run(ctx context.Context) {
 	var lastExpiredBucketCheck time.Time
 	var lastPreemptCheck time.Time
 	var lastUltraCheck time.Time
+	var busyDefer BusyDeferralState
+	var wasGateBusy bool
+
+	clearDeferredStatusIfIdle := func() {
+		e.stateMu.Lock()
+		e.deferredWaitMsg = ""
+		if e.deferredStatusActive {
+			e.deferredStatusActive = false
+			if e.state == StateIdle {
+				e.statusMsg = "Sẵn sàng tự động luân chuyển"
+			}
+		}
+		e.stateMu.Unlock()
+	}
 
 	if initSum := e.deps.QueryActiveSummary(); initSum != nil && strings.TrimSpace(initSum.Email) != "" {
 		e.syncOnboardingState(initSum.Email, true)
@@ -2377,7 +3040,7 @@ func (e *Engine) Run(ctx context.Context) {
 					if actCred, cErr := e.deps.Store.GetAccountCredential(sum.Email); cErr == nil && strings.EqualFold(actCred.Status, "off") {
 						offCopy := sum.Email
 						go func(em string) {
-							evCtx, cancelEv := context.WithTimeout(ctx, 90*time.Second)
+							evCtx, cancelEv := context.WithTimeout(ctx, 25*time.Minute)
 							defer cancelEv()
 							_, _, _ = e.EvacuateIfActiveDisabled(evCtx, em)
 						}(offCopy)
@@ -2424,7 +3087,7 @@ func (e *Engine) Run(ctx context.Context) {
 						if confirmed {
 							freeCopy := sum.Email
 							go func(em string) {
-								evCtx, cancelEv := context.WithTimeout(ctx, 90*time.Second)
+								evCtx, cancelEv := context.WithTimeout(ctx, 25*time.Minute)
 								defer cancelEv()
 								_, _, _ = e.EvacuateIfActiveDowngraded(evCtx, em)
 							}(freeCopy)
@@ -2465,7 +3128,7 @@ func (e *Engine) Run(ctx context.Context) {
 						}
 						if !manualGrace && CanonicalTierGroup(activeTier) != TierGroupFree && !curCfg.IsTierEnabled(activeTier) {
 							go func() {
-								evCtx, cancelEv := context.WithTimeout(ctx, 90*time.Second)
+								evCtx, cancelEv := context.WithTimeout(ctx, 25*time.Minute)
 								defer cancelEv()
 								_, _, _ = e.EvacuateIfActiveTierDisabled(evCtx)
 							}()
@@ -2483,13 +3146,35 @@ func (e *Engine) Run(ctx context.Context) {
 			quotaStalled := false
 			activeAgents := 1
 			activeSubs := 0
+			activeStepCount := 0
+			var activeRanPIDs []uint32
+			turnSource := ""
 			agentBusy := false
+			gateBusy := false
 			if e.deps.IdleGate != nil {
 				gst := e.deps.IdleGate.Status()
-				quotaStalled = gst.QuotaStalled
+				quotaStalled = e.isEffectiveQuotaStalled(gst)
 				activeAgents = gst.ActiveAgentCount
 				activeSubs = gst.ActiveSubagentCount
+				activeStepCount = gst.ActiveStepCount
+				activeRanPIDs = gst.ActiveRanPIDs
+				turnSource = gst.TurnSource
 				agentBusy = gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
+				gateBusy = agentBusy || len(activeRanPIDs) > 0 || (gst.Enabled && (gst.Busy || gst.GateLocked) && !quotaStalled)
+			}
+			justFinishedTurn := wasGateBusy && !gateBusy
+			wasGateBusy = gateBusy
+
+			didSyncQuotaRefresh := false
+			// Immediately refresh active account's Cloud Code 5h + Weekly buckets on the very first tick after an active
+			// turn finishes so <10% post-turn quota triggers an auto-switch in <1.5s instead of waiting 25s.
+			if justFinishedTurn && !quotaStalled && time.Since(lastActiveQuotaPoll) >= 1200*time.Millisecond {
+				lastActivePollEmail = sum.Email
+				lastActiveQuotaPoll = time.Now()
+				qCtx, cancelQ := context.WithTimeout(ctx, 4*time.Second)
+				_, _ = e.RefreshQuotas(qCtx, sum.Email)
+				cancelQ()
+				didSyncQuotaRefresh = true
 			}
 
 			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 8s when an agent turn is actively
@@ -2511,6 +3196,7 @@ func (e *Engine) Run(ctx context.Context) {
 					qCtx, cancelQ := context.WithTimeout(ctx, 5*time.Second)
 					_, _ = e.RefreshQuotas(qCtx, activeEmailCopy)
 					cancelQ()
+					didSyncQuotaRefresh = true
 				} else {
 					go func() {
 						qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
@@ -2520,7 +3206,24 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 			}
 
+			// Re-sample IdleGate if a synchronous RefreshQuotas network round-trip ran above so a new turn started
+			// during those 1-5s is immediately protected instead of reading a pre-RefreshQuotas gateBusy=false snapshot.
+			if didSyncQuotaRefresh && e.deps.IdleGate != nil {
+				e.deps.IdleGate.EvaluateOnce()
+				gst := e.deps.IdleGate.Status()
+				quotaStalled = e.isEffectiveQuotaStalled(gst)
+				activeAgents = gst.ActiveAgentCount
+				activeSubs = gst.ActiveSubagentCount
+				activeStepCount = gst.ActiveStepCount
+				activeRanPIDs = gst.ActiveRanPIDs
+				turnSource = gst.TurnSource
+				agentBusy = gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
+				gateBusy = agentBusy || len(activeRanPIDs) > 0 || (gst.Enabled && (gst.Busy || gst.GateLocked) && !quotaStalled)
+				wasGateBusy = gateBusy
+			}
+
 			if !cfg.AutoSwitchEnabled {
+				clearDeferredStatusIfIdle()
 				continue
 			}
 
@@ -2528,7 +3231,7 @@ func (e *Engine) Run(ctx context.Context) {
 			lastSw := e.lastSwitchedAt
 			e.stateMu.RUnlock()
 			switchCooldown := 30 * time.Second
-			if agentBusy || quotaStalled {
+			if gateBusy || quotaStalled {
 				switchCooldown = 12 * time.Second
 			}
 			if !lastSw.IsZero() && time.Since(lastSw) < switchCooldown {
@@ -2542,19 +3245,43 @@ func (e *Engine) Run(ctx context.Context) {
 			accQuota, hasQuota := e.deps.Quotas.Get(sum.Email)
 			_, reason := EvaluateAutoSwitchTriggerWithContext(sum, accQuota, hasQuota, cfg, quotaStalled, activeAgents, activeSubs, maxCtxTokens)
 			if reason != "" {
+				if gateBusy && !quotaStalled {
+					liveFrac := activeBusySignatureFraction(sum, accQuota, hasQuota, cfg)
+					sig := ComputeBusyActivitySignature(activeAgents, activeSubs, activeRanPIDs, maxCtxTokens, liveFrac)
+					if activeStepCount > 0 {
+						sig = fmt.Sprintf("%s:%d", sig, activeStepCount)
+					}
+					rawStall := AdvanceBusyDeferralWindow(time.Now(), sum.Email, sig, &busyDefer)
+					stallElapsed := EffectiveBusyStallElapsed(rawStall, turnSource, activeAgents, activeSubs)
+					if ShouldDeferProactiveAutoSwitchWhileBusy(sum, accQuota, hasQuota, cfg, quotaStalled, gateBusy, activeAgents, activeSubs, maxCtxTokens, stallElapsed) {
+						waitMsg := fmt.Sprintf("⏳ Đã chạm ngưỡng (%s) — đang chờ lượt Agent hoàn tất để chuyển không ngắt chat...", reason)
+						e.stateMu.Lock()
+						e.deferredWaitMsg = waitMsg
+						e.deferredStatusActive = true
+						if e.state == StateIdle {
+							e.statusMsg = waitMsg
+						}
+						e.stateMu.Unlock()
+						continue
+					}
+				}
+				clearDeferredStatusIfIdle()
+				busyDefer = BusyDeferralState{}
 				go func(r string) {
-					swCtx, cancelSw := context.WithTimeout(ctx, 90*time.Second)
+					swCtx, cancelSw := context.WithTimeout(ctx, 25*time.Minute)
 					defer cancelSw()
 					_, _ = e.TriggerAutoSwitch(swCtx, r)
 				}(reason)
 				continue
 			}
+			clearDeferredStatusIfIdle()
+			busyDefer = BusyDeferralState{}
 
-			if cfg.PreferUltra && time.Since(lastUltraCheck) >= 12*time.Second {
+			if !gateBusy && cfg.PreferUltra && time.Since(lastUltraCheck) >= 12*time.Second {
 				lastUltraCheck = time.Now()
 				if _, okUltra := e.FindProactiveUltraCandidate(sum.Email, sum.ActiveModelPool, accQuota, activeAgents, activeSubs, maxCtxTokens); okUltra {
 					go func() {
-						uCtx, cancelU := context.WithTimeout(ctx, 90*time.Second)
+						uCtx, cancelU := context.WithTimeout(ctx, 25*time.Minute)
 						defer cancelU()
 						_, _, _ = e.PromoteToUltraIfPreferred(uCtx)
 					}()
@@ -2562,12 +3289,12 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 			}
 
-			if !agentBusy && (lastSw.IsZero() || time.Since(lastSw) >= 5*time.Minute) && time.Since(lastPreemptCheck) >= 3*time.Minute {
+			if !gateBusy && (lastSw.IsZero() || time.Since(lastSw) >= 5*time.Minute) && time.Since(lastPreemptCheck) >= 3*time.Minute {
 				lastPreemptCheck = time.Now()
 				if rescueCand, ok := e.FindProactiveLastMileRescueCandidate(sum.Email, sum.ActiveModelPool, accQuota, time.Now().UTC()); ok {
 					rescueReason := fmt.Sprintf("cứu hộ quota sắp reset tuần (<6h) trên %s", rescueCand.Email)
 					go func(r string) {
-						swCtx, cancelSw := context.WithTimeout(ctx, 90*time.Second)
+						swCtx, cancelSw := context.WithTimeout(ctx, 25*time.Minute)
 						defer cancelSw()
 						_, _ = e.TriggerAutoSwitch(swCtx, r)
 					}(rescueReason)

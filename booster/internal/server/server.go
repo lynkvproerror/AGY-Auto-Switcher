@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"as-oauth-booster/internal/autostart"
@@ -40,9 +41,10 @@ type Server struct {
 	switcherEngine *switcher.Engine
 	switcherConfig *switcher.ConfigStore
 	browserScanner *browserscan.Scanner
-	uiSyncHub      *uisync.Hub
-	uiBridgeMgr    *uisync.BridgeManager
-	autostartMgr   *autostart.Manager
+	uiSyncHub         *uisync.Hub
+	uiBridgeMgr       *uisync.BridgeManager
+	uiActivatePending atomic.Bool
+	autostartMgr      *autostart.Manager
 	systrayCtrl    systray.Controller
 	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
 	openBrowser    BrowserOpener
@@ -470,11 +472,14 @@ func (s *Server) Handler() http.Handler {
 		}
 		var req struct {
 			Email string `json:"email"`
+			Force bool   `json:"force"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		ctx, cancel := context.WithTimeout(r.Context(), 65*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Minute)
 		defer cancel()
-		res, err := s.switcherEngine.SwitchManual(ctx, strings.TrimSpace(req.Email))
+		res, err := s.switcherEngine.SwitchManualWithOptions(ctx, strings.TrimSpace(req.Email), switcher.ManualSwitchOptions{
+			Force: req.Force,
+		})
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -1027,6 +1032,51 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, ev)
 	})
 
+	mux.HandleFunc("/api/ui-sync/observer.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(uisync.RenderMainWorldObserverJS()))
+	})
+
+	isTurnBusyForUIActivate := func(gst idlegate.GateStatus) bool {
+		if gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0 {
+			return true
+		}
+		if gst.Enabled && !gst.Busy && gst.GateLocked && !gst.QuotaStalled {
+			return true
+		}
+		if gst.TurnSource == idlegate.TurnSourceLanguageServerRPC {
+			return false
+		}
+		return gst.Busy || gst.ActiveRanCount > 0 || (gst.Enabled && gst.GateLocked && !gst.QuotaStalled)
+	}
+	waitForUIActivateIdle := func(ctx context.Context) bool {
+		if s.idleGate == nil {
+			return true
+		}
+		for {
+			s.idleGate.EvaluateOnce()
+			if !isTurnBusyForUIActivate(s.idleGate.Status()) {
+				return true
+			}
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}
+
 	mux.HandleFunc("/api/ui-sync/activate", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -1036,16 +1086,52 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "BridgeManager chưa khởi tạo"})
 			return
 		}
+		var req struct {
+			WhenIdle bool `json:"when_idle"`
+			QuietMs  int  `json:"quiet_ms"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
 		if s.idleGate != nil {
+			s.idleGate.EvaluateOnce()
 			gst := s.idleGate.Status()
-			if gst.Busy || gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveRanCount > 0 {
-				writeJSON(w, http.StatusConflict, map[string]any{
-					"error": fmt.Sprintf("Đang bảo vệ tiến trình hoạt động (%s) — cầu nối sẽ tự kích hoạt ngay khi rảnh hoặc lần mở lại kế tiếp!", gst.Reason),
+			if isTurnBusyForUIActivate(gst) {
+				if !req.WhenIdle {
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error": fmt.Sprintf("Đang bảo vệ tiến trình hoạt động (%s) — cầu nối sẽ tự kích hoạt ngay khi rảnh hoặc lần mở lại kế tiếp!", gst.Reason),
+					})
+					return
+				}
+				quietDur := 1500 * time.Millisecond
+				if req.QuietMs > 0 {
+					quietDur = time.Duration(req.QuietMs) * time.Millisecond
+				}
+				if s.uiActivatePending.CompareAndSwap(false, true) {
+					go func() {
+						defer s.uiActivatePending.Store(false)
+						bgCtx, cancelBg := context.WithTimeout(context.Background(), 25*time.Minute)
+						defer cancelBg()
+						if !waitForUIActivateIdle(bgCtx) {
+							return
+						}
+						time.Sleep(quietDur)
+						if !waitForUIActivateIdle(bgCtx) {
+							return
+						}
+						actCtx, cancelAct := context.WithTimeout(context.Background(), 3*time.Minute)
+						defer cancelAct()
+						_, _ = s.uiBridgeMgr.ActivateNow(actCtx)
+					}()
+				}
+				writeJSON(w, http.StatusAccepted, map[string]any{
+					"scheduled": true,
+					"message":   "Đã lên lịch tự động áp dụng cầu nối app.asar và khởi động lại Antigravity ngay khi lượt Agent hiện tại kết thúc!",
 				})
 				return
 			}
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
 		defer cancel()
 		st, err := s.uiBridgeMgr.ActivateNow(ctx)
 		if err != nil {

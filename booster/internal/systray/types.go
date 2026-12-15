@@ -50,6 +50,27 @@ type Config struct {
 	OnToggleAutostart  func() (bool, error)
 	OnRefreshQuotas    func()
 	OnQuit             func()
+	// OnQuitReason, when set, is preferred over OnQuit and receives one of the QuitReason* constants so the
+	// daemon can tell an intentional tray "Thoát" from an external WM_CLOSE / session end (SDD 050).
+	OnQuitReason func(reason string)
+}
+
+// Quit reasons reported via Config.OnQuitReason.
+const (
+	QuitReasonTrayMenu   = "tray-menu"
+	QuitReasonEndSession = "end-session"
+	QuitReasonWMClose    = "wm-close"
+)
+
+// dispatchQuit invokes OnQuitReason (preferred) or the legacy OnQuit callback.
+func dispatchQuit(cfg Config, reason string) {
+	if cfg.OnQuitReason != nil {
+		cfg.OnQuitReason(reason)
+		return
+	}
+	if cfg.OnQuit != nil {
+		cfg.OnQuit()
+	}
 }
 
 // FormatTrayTooltip builds a concise Vietnamese multi-line tooltip fitting comfortably within Win32's 127-UTF16-unit limit.

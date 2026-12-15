@@ -598,4 +598,135 @@ Write-Output ("RESULT=OK DECOY_SAFE=" + $decoySafe + " DISMISSED=" + $modalDismi
 	}
 }
 
+func TestExecuteSwitch_CapturesPreSwitchSnapshotBeforeHotSwapWhenAutoResumeEnabled(t *testing.T) {
+	tmp := t.TempDir()
+	store := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"cur@example.com", "next@example.com"} {
+		if err := store.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29." + em,
+			RefreshToken: "1//rt_" + em,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         "PRO",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgStore := NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qStore := NewQuotaStore(filepath.Join(tmp, "qlog"), "")
+
+	var order []string
+	var hotSwitchedTo string
+	eng := NewEngine(EngineDeps{
+		Store:          store,
+		Config:         cfgStore,
+		Quotas:         qStore,
+		AppStoragePath: filepath.Join(tmp, "app_storage.json"),
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "cur@example.com", ActiveModelPool: "gemini"}
+		},
+		CapturePreSwitch: func(_ context.Context) int {
+			order = append(order, "disk_snapshot_unexpected")
+			return 2
+		},
+		CapturePreHotSwap: func(_ context.Context) {
+			order = append(order, "hot_snapshot")
+		},
+		PreSwapLogoutLS: func(_ context.Context) {
+			order = append(order, "pre_logout")
+		},
+		WriteCredentials: func(_ vault.StoredCredential) error {
+			order = append(order, "write_cred")
+			return nil
+		},
+		HotSwapLS: func(_ context.Context, targetEmail string) (string, bool, error) {
+			order = append(order, "hot_swap")
+			return targetEmail, true, nil
+		},
+		OnHotSwitched: func(targetEmail string) {
+			hotSwitchedTo = targetEmail
+		},
+		DismissOnboarding: func(_ context.Context) (int, error) { return 0, nil },
+	})
+
+	res, err := eng.SwitchManual(context.Background(), "next@example.com")
+	if err != nil {
+		t.Fatalf("SwitchManual failed: %v", err)
+	}
+	if !res.HotSwapped || res.SnapshottedThreads != 0 {
+		t.Fatalf("expected HotSwapped=true SnapshottedThreads=0, got %+v", res)
+	}
+	// Primary atomic HotSwap MUST NOT invoke PreSwapLogoutLS (AuthLogoutRPC) when direct WinCred hydration succeeds!
+	if len(order) != 3 || order[0] != "hot_snapshot" || order[1] != "write_cred" || order[2] != "hot_swap" {
+		t.Fatalf("expected atomic zero-logout order [hot_snapshot write_cred hot_swap], got order=%v", order)
+	}
+	if hotSwitchedTo != "next@example.com" {
+		t.Fatalf("expected OnHotSwitched(next@example.com), got %q", hotSwitchedTo)
+	}
+}
+
+func TestEngine_ZeroLogoutAtomicHotSwapFallsBackToPreSwapLogoutOnlyWhenDirectSyncDeclines(t *testing.T) {
+	tmp := t.TempDir()
+	store := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"cur@example.com", "next@example.com"} {
+		if err := store.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "at-" + em,
+			RefreshToken: "rt-" + em,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         "PRO",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgStore := NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qStore := NewQuotaStore(filepath.Join(tmp, "qlog"), "")
+
+	var order []string
+	attempts := 0
+	eng := NewEngine(EngineDeps{
+		Store:          store,
+		Config:         cfgStore,
+		Quotas:         qStore,
+		AppStoragePath: filepath.Join(tmp, "app_storage.json"),
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "cur@example.com", ActiveModelPool: "gemini"}
+		},
+		PreSwapLogoutLS: func(_ context.Context) {
+			order = append(order, "fallback_logout")
+		},
+		WriteCredentials: func(_ vault.StoredCredential) error {
+			order = append(order, "write_cred")
+			return nil
+		},
+		HotSwapLS: func(_ context.Context, targetEmail string) (string, bool, error) {
+			attempts++
+			order = append(order, "hot_swap_"+strconv.Itoa(attempts))
+			if attempts == 1 {
+				return "", false, nil
+			}
+			return targetEmail, true, nil
+		},
+		RecycleLS: func(_ context.Context, targetEmail string) (string, error) {
+			t.Fatalf("RecycleLS must not run when fallback logout+HotSwap succeeds")
+			return targetEmail, nil
+		},
+		DismissOnboarding: func(_ context.Context) (int, error) { return 0, nil },
+	})
+
+	res, err := eng.SwitchManual(context.Background(), "next@example.com")
+	if err != nil {
+		t.Fatalf("SwitchManual failed: %v", err)
+	}
+	if !res.HotSwapped {
+		t.Fatalf("expected HotSwapped=true after fallback logout+retry, got %+v", res)
+	}
+	want := []string{"write_cred", "hot_swap_1", "fallback_logout", "write_cred", "hot_swap_2"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("expected fallback order %v, got %v", want, order)
+	}
+}
+
+
 

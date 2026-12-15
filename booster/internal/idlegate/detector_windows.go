@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,9 +29,10 @@ var (
 	procCreateToolhelp32Snap = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW      = kernel32.NewProc("Process32FirstW")
 	procProcess32NextW       = kernel32.NewProc("Process32NextW")
-	procOpenProcess          = kernel32.NewProc("OpenProcess")
-	procGetExitCodeProcess   = kernel32.NewProc("GetExitCodeProcess")
-	procCloseHandle          = kernel32.NewProc("CloseHandle")
+	procOpenProcess               = kernel32.NewProc("OpenProcess")
+	procGetExitCodeProcess        = kernel32.NewProc("GetExitCodeProcess")
+	procQueryFullProcessImageName = kernel32.NewProc("QueryFullProcessImageNameW")
+	procCloseHandle               = kernel32.NewProc("CloseHandle")
 	procLstrlenA             = kernel32.NewProc("lstrlenA")
 
 	ntdll                         = system32DLL("ntdll.dll")
@@ -121,6 +123,46 @@ func HasProcessRunning(exeName string) (bool, error) {
 	}
 	for i := range procs {
 		if strings.EqualFold(procs[i].ExeName, target) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// HasAntigravityUpdaterRunning reports whether an Antigravity NSIS installer or updater helper is actively running.
+func HasAntigravityUpdaterRunning() (bool, error) {
+	procs, _, err := snapshotProcessEntries()
+	if err != nil {
+		return false, err
+	}
+	for i := range procs {
+		if IsAntigravityUpdaterProcess(procs[i].ExeName, "") {
+			return true, nil
+		}
+		base := strings.ToLower(strings.TrimSpace(filepath.Base(procs[i].ExeName)))
+		if base == "elevate.exe" || base == "au_.exe" || strings.HasSuffix(base, ".tmp") {
+			cmd := queryProcessCommandLineWin32(procs[i].PID)
+			if IsAntigravityUpdaterProcess(procs[i].ExeName, cmd) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// HasAntigravityDesktopRunning reports whether any Electron desktop/renderer Antigravity.exe process is running,
+// ignoring orphaned ELECTRON_RUN_AS_NODE sidecar_sdk Node workers that remain alive after the IDE window closes.
+func HasAntigravityDesktopRunning() (bool, error) {
+	procs, _, err := snapshotProcessEntries()
+	if err != nil {
+		return false, err
+	}
+	for i := range procs {
+		if !strings.EqualFold(procs[i].ExeName, "Antigravity.exe") {
+			continue
+		}
+		cmd := queryProcessCommandLineWin32(procs[i].PID)
+		if IsAntigravityDesktopProcess(procs[i].ExeName, cmd) {
 			return true, nil
 		}
 	}
@@ -317,6 +359,13 @@ func IsProcessAlive(pid uint32) bool {
 	return isProcessAliveWin32(pid)
 }
 
+// IsLanguageServerProcessAlive reports whether pid is currently running AND belongs to an Antigravity language_server*
+// executable (preventing recycled Windows PIDs in stale ~/.gemini/antigravity/daemon/hub_*.json files from being
+// mistaken for live language_server Connect-RPC hubs).
+func IsLanguageServerProcessAlive(pid uint32) bool {
+	return isLanguageServerProcessAliveWin32(pid)
+}
+
 func defaultQueryMidTurnTurns(now time.Time) (int, error) {
 	return InspectBrainMidTurnTurns(DefaultBrainDir(), now, 20*time.Second), nil
 }
@@ -326,13 +375,18 @@ func defaultQueryQuotaStalled(now time.Time) (bool, error) {
 	return stalled, nil
 }
 
+func defaultQueryQuotaStalledDetailed(now time.Time) (bool, time.Time, error) {
+	_, stalled, stalledAt := InspectBrainTurnActivityDetailed(DefaultBrainDir(), now, 60*time.Second)
+	return stalled, stalledAt, nil
+}
+
 // QueryDefaultUserStatusSummary fetches the live account's email, credits balance, and min model fraction
 // across active Antigravity language_server hubs. Returns nil if no live hub responds.
 func QueryDefaultUserStatusSummary() *UserQuotaCreditsSummary {
-	hubs := ParseLiveDaemonHubs(defaultDaemonDir(), isProcessAliveWin32)
+	hubs := ParseLiveDaemonHubs(defaultDaemonDir(), isLanguageServerProcessAliveWin32)
 	for _, hub := range hubs {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		sum, err := QueryUserStatusSummaryRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken)
+		sum, err := QueryUserStatusSummaryRPC(ctx, hub.BaseURL(), hub.CSRFToken)
 		cancel()
 		if err == nil && sum.Email != "" {
 			return &sum
@@ -367,34 +421,44 @@ func isProcessAliveWin32(pid uint32) bool {
 	return ok != 0 && code == stillActive
 }
 
-func defaultQueryDetailedLiveTurns(freshSince time.Time) (int, int, string, error) {
-	hubs := ParseLiveDaemonHubs(defaultDaemonDir(), isProcessAliveWin32)
-	if len(hubs) > 0 {
-		seenRoots := map[string]bool{}
-		seenSubs := map[string]bool{}
-		anySucceeded := false
-		for _, hub := range hubs {
-			ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-			roots, subs, err := QueryActiveAgentCountsRPC(ctx, fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken, freshSince)
-			cancel()
-			if err != nil {
-				continue
-			}
-			anySucceeded = true
-			for _, id := range roots {
-				seenRoots[id] = true
-			}
-			for _, id := range subs {
-				seenSubs[id] = true
-			}
-		}
-		if anySucceeded {
-			return len(seenRoots), len(seenSubs), TurnSourceLanguageServerRPC, nil
-		}
+func isLanguageServerProcessAliveWin32(pid uint32) bool {
+	if pid == 0 {
+		return false
 	}
+	const (
+		processQueryLimitedInfo = 0x1000
+		stillActive             = 259
+	)
+	h, _, _ := procOpenProcess.Call(processQueryLimitedInfo, 0, uintptr(pid))
+	if h == 0 {
+		return false
+	}
+	defer procCloseHandle.Call(h)
+	var code uint32
+	ok, _, _ := procGetExitCodeProcess.Call(h, uintptr(unsafe.Pointer(&code)))
+	if ok == 0 || code != stillActive {
+		return false
+	}
+	var buf [1024]uint16
+	size := uint32(len(buf))
+	qok, _, _ := procQueryFullProcessImageName.Call(
+		h,
+		0,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&size)),
+	)
+	if qok == 0 || size == 0 {
+		return false
+	}
+	return isLanguageServerName(syscall.UTF16ToString(buf[:size]))
+}
 
-	turns, err := defaultQueryRunningTurns(freshSince)
-	return turns, 0, TurnSourceSQLiteFallback, err
+func defaultQueryDetailedLiveTurns(freshSince time.Time) (int, int, string, error) {
+	return QueryDetailedLiveTurnsFromDirWithSummaryDB(defaultDaemonDir(), defaultConversationDBPath(), isLanguageServerProcessAliveWin32, time.Now().UTC(), freshSince, defaultQueryRunningTurns)
+}
+
+func defaultQueryDetailedLiveTurnsAndSteps(freshSince time.Time) (int, int, int, string, error) {
+	return QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB(defaultDaemonDir(), defaultConversationDBPath(), isLanguageServerProcessAliveWin32, time.Now().UTC(), freshSince, defaultQueryRunningTurns)
 }
 
 func defaultQueryRunningTurns(freshSince time.Time) (int, error) {
@@ -478,11 +542,102 @@ func QueryActiveRunningTurns(dbPath string, freshSince time.Time) (int, error) {
 		}
 		ts := cStringToString(txtPtr)
 		parsed, ok := parseSQLiteTime(ts)
-		if ok && !parsed.Before(freshSince) {
+		if ok && (isZeroOrAncientYearOne(parsed) || !parsed.Before(freshSince)) {
 			activeCount++
 		}
 	}
 	return activeCount, nil
+}
+
+// QueryNotFullyIdleSummaryRows reads un-killed conversation_summaries.db rows where not_fully_idle != 0 via winsqlite3.dll
+// in read-only URI mode (including active WAL frames). Returns nil, nil if dbPath does not exist or lacks not_fully_idle.
+func QueryNotFullyIdleSummaryRows(dbPath string) ([]NotFullyIdleSummaryRow, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if err := winsqlite3.Load(); err != nil {
+		return nil, fmt.Errorf("winsqlite3.dll unavailable: %w", err)
+	}
+
+	slashPath := filepath.ToSlash(dbPath)
+	uri := "file:" + slashPath + "?mode=ro"
+	uriBytes := append([]byte(uri), 0)
+
+	var db uintptr
+	rc, _, _ := procSQLiteOpenV2.Call(
+		uintptr(unsafe.Pointer(&uriBytes[0])),
+		uintptr(unsafe.Pointer(&db)),
+		uintptr(sqliteOpenReadOnly|sqliteOpenURI),
+		0,
+	)
+	if rc != sqliteOK || db == 0 {
+		if db != 0 {
+			_, _, _ = procSQLiteCloseV2.Call(db)
+		}
+		return nil, fmt.Errorf("sqlite3_open_v2 rc=%d", rc)
+	}
+	defer procSQLiteCloseV2.Call(db)
+
+	_, _, _ = procSQLiteBusyTimeout.Call(db, 200)
+
+	fullQuery := []byte("SELECT conversation_id, parent_conversation_id, nesting_depth, status, last_modified_time FROM conversation_summaries WHERE not_fully_idle != 0 AND killed = 0\x00")
+	var stmt uintptr
+	rc, _, _ = procSQLitePrepareV2.Call(
+		db,
+		uintptr(unsafe.Pointer(&fullQuery[0])),
+		uintptr(len(fullQuery)-1),
+		uintptr(unsafe.Pointer(&stmt)),
+		0,
+	)
+	if rc != sqliteOK || stmt == 0 {
+		minQuery := []byte("SELECT conversation_id, '', 0, status, last_modified_time FROM conversation_summaries WHERE not_fully_idle != 0 AND killed = 0\x00")
+		rc, _, _ = procSQLitePrepareV2.Call(
+			db,
+			uintptr(unsafe.Pointer(&minQuery[0])),
+			uintptr(len(minQuery)-1),
+			uintptr(unsafe.Pointer(&stmt)),
+			0,
+		)
+	}
+	if rc != sqliteOK || stmt == 0 {
+		return nil, nil
+	}
+	defer procSQLiteFinalize.Call(stmt)
+
+	readCol := func(col int) string {
+		ptr, _, _ := procSQLiteColumnText.Call(stmt, uintptr(col))
+		if ptr == 0 {
+			return ""
+		}
+		return strings.TrimSpace(cStringToString(ptr))
+	}
+
+	var rows []NotFullyIdleSummaryRow
+	for {
+		stepRC, _, _ := procSQLiteStep.Call(stmt)
+		if stepRC != sqliteRow {
+			break
+		}
+		cid := readCol(0)
+		if cid == "" {
+			continue
+		}
+		depth, _ := strconv.Atoi(readCol(2))
+		rows = append(rows, NotFullyIdleSummaryRow{
+			ConversationID:       cid,
+			ParentConversationID: readCol(1),
+			NestingDepth:         depth,
+			Status:               readCol(3),
+			LastModifiedTime:     readCol(4),
+		})
+	}
+	return rows, nil
 }
 
 func cStringToString(ptr uintptr) string {

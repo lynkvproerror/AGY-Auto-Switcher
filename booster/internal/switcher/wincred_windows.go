@@ -53,6 +53,10 @@ var (
 		"gemini:antigravity",
 		"LegacyGeneric:target=gemini:antigravity",
 	}
+	optionalUnifiedTargetIDs = []string{
+		"antigravity-unified",
+		"LegacyGeneric:target=antigravity-unified",
+	}
 )
 
 func system32LazyDLL(name string) *syscall.LazyDLL {
@@ -120,7 +124,6 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 		AuthMethod:   "consumer",
 		IDTokenEmail: email,
 		Email:        email,
-		ProjectID:    strings.TrimSpace(cred.ProjectID),
 		WriterID:     fmt.Sprintf("agy-purego-%d", time.Now().UnixNano()),
 	}
 
@@ -182,6 +185,24 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 		}
 	}
 
+	// Future-proof slottedTokenStorage mirror: if Antigravity has already created the "antigravity-unified" WinCred slot
+	// on this host, keep it synchronized with the active consumer credential without creating premature unified slots on legacy setups.
+	for _, optTarget := range optionalUnifiedTargetIDs {
+		if existing, rErr := readWinCredBlob(optTarget); rErr == nil && len(existing) > 0 {
+			if targetUTF16, uErr := syscall.UTF16PtrFromString(optTarget); uErr == nil {
+				wc := winCredentialW{
+					Type:               credTypeGeneric,
+					TargetName:         targetUTF16,
+					CredentialBlobSize: uint32(len(blob)),
+					CredentialBlob:     &blob[0],
+					Persist:            credPersistLocalMachine,
+					UserName:           userUTF16,
+				}
+				_, _, _ = procCredWriteW.Call(uintptr(unsafe.Pointer(&wc)), 0)
+			}
+		}
+	}
+
 	// Best-effort sync to standalone / CLI token files so compositeTokenStorage fallback matches WinCred
 	if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
 		fallbackPayload := map[string]any{
@@ -192,7 +213,6 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 			"auth_method":    "consumer",
 			"id_token_email": email,
 			"email":          email,
-			"project_id":     strings.TrimSpace(cred.ProjectID),
 			"writer_id":      p.WriterID,
 			"token":          p.Token,
 		}
@@ -296,9 +316,9 @@ func DefaultReadWinCredWriterID() string {
 // terminate the previous account's MendelStateCache/RefreshingTokenSource goroutines (preventing 55-minute onTokenRefreshed RAM hijacks)
 // without stopping active Cascade agent trajectories.
 func DefaultPreSwapLogoutLanguageServer(ctx context.Context) {
-	hubs := idlegate.ParseLiveDaemonHubs(idlegate.DefaultDaemonDir(), idlegate.IsProcessAlive)
+	hubs := idlegate.ParseLiveDaemonHubs(idlegate.DefaultDaemonDir(), idlegate.IsLanguageServerProcessAlive)
 	for _, hub := range hubs {
-		baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+		baseURL := hub.BaseURL()
 		lCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 		_ = idlegate.AuthLogoutRPC(lCtx, baseURL, hub.CSRFToken)
 		cancel()
@@ -311,7 +331,7 @@ func DefaultPreSwapLogoutLanguageServer(ctx context.Context) {
 // when the running process keeps its previous session email in RAM so the engine can cleanly fall back to recycle.
 func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (string, bool, error) {
 	daemonDir := idlegate.DefaultDaemonDir()
-	hubs := idlegate.ParseLiveDaemonHubs(daemonDir, idlegate.IsProcessAlive)
+	hubs := idlegate.ParseLiveDaemonHubs(daemonDir, idlegate.IsLanguageServerProcessAlive)
 	if len(hubs) == 0 {
 		return "", false, nil
 	}
@@ -320,7 +340,7 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 	// with dedicated per-RPC timeouts (previously all 4 RPCs shared a single 1200ms context, which expired
 	// before QueryUserStatusRPC whenever cold CloudCode HTTPS round-trips took >1.2s after AuthLogout cache flush).
 	syncHubOnce := func(hub idlegate.LanguageServerHub) {
-		baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+		baseURL := hub.BaseURL()
 
 		tCtx, cancelT := context.WithTimeout(ctx, 2000*time.Millisecond)
 		_, _ = idlegate.HasAuthTokenRPC(tCtx, baseURL, hub.CSRFToken)
@@ -345,8 +365,14 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 	for time.Now().Before(deadline) {
 		allMatched := true
 		matchedEmail := ""
+		matchedCount := 0
+		aliveChecked := 0
 		for _, hub := range hubs {
-			baseURL := fmt.Sprintf("http://127.0.0.1:%d", hub.HTTPPort)
+			if !idlegate.IsLanguageServerProcessAlive(hub.PID) {
+				continue
+			}
+			aliveChecked++
+			baseURL := hub.BaseURL()
 			qCtx, cancelQ := context.WithTimeout(ctx, 2500*time.Millisecond)
 			em, err := idlegate.QueryUserStatusRPC(qCtx, baseURL, hub.CSRFToken)
 			cancelQ()
@@ -359,8 +385,9 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 				continue
 			}
 			matchedEmail = strings.TrimSpace(em)
+			matchedCount++
 		}
-		if allMatched && matchedEmail != "" {
+		if aliveChecked > 0 && allMatched && matchedCount > 0 && matchedEmail != "" {
 			return matchedEmail, true, nil
 		}
 		select {
@@ -385,7 +412,7 @@ func DefaultRecycleLanguageServerWithReassert(ctx context.Context, targetEmail s
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	desktopAlive, _ := idlegate.HasProcessRunning("Antigravity.exe")
+	desktopAlive, _ := idlegate.HasAntigravityDesktopRunning()
 	daemonDir := idlegate.DefaultDaemonDir()
 
 	lsPIDs, _ := idlegate.FindLanguageServerPIDs()
@@ -414,7 +441,7 @@ func DefaultRecycleLanguageServerWithReassert(ctx context.Context, targetEmail s
 	_, verifiedEmail, err := idlegate.WaitForAccountEmailAcrossHubsExcluding(
 		waitCtx,
 		daemonDir,
-		idlegate.IsProcessAlive,
+		idlegate.IsLanguageServerProcessAlive,
 		excludedPIDs,
 		targetEmail,
 		350*time.Millisecond,
@@ -463,7 +490,7 @@ func sweepDeadDaemonDescriptors(daemonDir string, deadPIDs map[uint32]bool) {
 		if json.Unmarshal(raw, &hdr) != nil {
 			continue
 		}
-		if hdr.PID == 0 || deadPIDs[hdr.PID] || !idlegate.IsProcessAlive(hdr.PID) {
+		if hdr.PID == 0 || deadPIDs[hdr.PID] || !idlegate.IsLanguageServerProcessAlive(hdr.PID) {
 			_ = os.Remove(full)
 		}
 	}

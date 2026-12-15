@@ -9,9 +9,10 @@ import (
 
 // SyncEvent represents the latest account switch notification sequence for live UI refresh.
 type SyncEvent struct {
-	Seq       uint64    `json:"seq"`
-	Email     string    `json:"email"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Seq             uint64    `json:"seq"`
+	Email           string    `json:"email"`
+	ObserverVersion int       `json:"observer_ver,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // Hub coordinates zero-CPU long-poll wakeups whenever the active IDE account changes.
@@ -107,9 +108,10 @@ func (h *Hub) Current() SyncEvent {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return SyncEvent{
-		Seq:       h.seq,
-		Email:     h.lastEmail,
-		UpdatedAt: h.updatedAt,
+		Seq:             h.seq,
+		Email:           h.lastEmail,
+		ObserverVersion: ObserverVersion,
+		UpdatedAt:       h.updatedAt,
 	}
 }
 
@@ -150,7 +152,7 @@ func (h *Hub) Wait(ctx context.Context, sinceSeq uint64, timeout time.Duration) 
 	h.mu.Lock()
 	h.lastSeenAt = time.Now().UTC()
 	if h.seq > 0 && h.seq != sinceSeq && (sinceSeq > 0 || h.lastEmail != "") {
-		ev := SyncEvent{Seq: h.seq, Email: h.lastEmail, UpdatedAt: h.updatedAt}
+		ev := SyncEvent{Seq: h.seq, Email: h.lastEmail, ObserverVersion: ObserverVersion, UpdatedAt: h.updatedAt}
 		h.mu.Unlock()
 		return ev
 	}

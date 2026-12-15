@@ -1,0 +1,52 @@
+# Tasks: Prevent V240 Session Reload And Midturn Chat Drop
+
+> Execute **one task at a time** (small diff `<= 5` files). Follow **Test-First (TDD)**: write failing test from `Given/When/Then` first, implement minimal code, verify test passes, then mark `[x]`.
+
+- [x] **T1:** Write failing TDD tests and implement Antigravity v2.40.1 `sessionGeneration` neutralization across `/connect-websocket`, `window.fetch` (JSON + binary protobuf `HasAuthToken` field 11 & `GetAuthStatus` field 1->19), and `BroadcastChannel`
+  - **Covers:** AC-1
+  - **Files:** `booster/internal/uisync/uisync_test.go`, `booster/internal/uisync/observer.go`
+  - **Verify:** `go test -count=1 ./internal/uisync`
+- [x] **T2:** Export `InspectConversationInterruptReason` and implement in-memory `CapturePreHotSwap` + automatic mid-turn dropped conversation rescue in `HandleHotSwapTransition`
+  - **Covers:** AC-3
+  - **Files:** `booster/internal/idlegate/ls_rpc.go`, `booster/internal/guiwatch/continuity.go`, `booster/internal/guiwatch/continuity_test.go`
+  - **Verify:** `go test -count=1 ./internal/idlegate ./internal/guiwatch`
+- [x] **T3:** Wire pre-HotSwap in-memory capture into `executePreparedSwitchLocked` and gate proactive `PromoteToUltraIfPreferred` behind `!agentBusy`
+  - **Covers:** AC-2, AC-3
+  - **Files:** `booster/internal/switcher/engine.go`, `booster/internal/switcher/onboarding_v2_test.go`, `booster/cmd/as-oauth-booster/main.go`
+  - **Verify:** `go test -count=1 ./internal/switcher ./cmd/as-oauth-booster`
+- [x] **T4:** Pass `go vet ./...` and all `14/14` package tests, rebuild `AGY-OAuth-Booster.exe` (`-H=windowsgui`), hot-deploy into Session 1, and verify `app.asar.agy-staged` restaged cleanly for Antigravity v2.40.1
+  - **Covers:** AC-4
+  - **Files:** `AGY-OAuth-Booster.exe`, `specs/051-prevent-v240-session-reload-and-midturn-chat-drop/spec.md`, `specs/051-prevent-v240-session-reload-and-midturn-chat-drop/tasks.md`
+  - **Verify:** `go vet ./... && go test -count=1 -p 3 ./...`
+- [x] **T5:** Write failing TDD tests and implement zero-logout atomic `HotSwapLS` (with `PreSwapLogoutLS` fallback only on direct sync failure), native consumer WinCred schema normalization, and bounded `ShouldDeferProactiveAutoSwitchWhileBusy` mid-turn protection
+  - **Covers:** AC-5
+  - **Files:** `booster/internal/switcher/engine.go`, `booster/internal/switcher/wincred_windows.go`, `booster/internal/switcher/onboarding_v2_test.go`, `booster/internal/switcher/instant_autoswitch_test.go`, `booster/internal/switcher/switcher_test.go`
+  - **Verify:** `go test -count=1 ./internal/switcher`
+- [x] **T6:** Write failing TDD tests and implement version-idempotent live loopback `GET /api/ui-sync/observer.js` + `SyncEvent.ObserverVersion` dynamic preload hot-upgrade
+  - **Covers:** AC-6
+  - **Files:** `booster/internal/uisync/observer.go`, `booster/internal/uisync/hub.go`, `booster/internal/uisync/uisync_test.go`, `booster/internal/server/server.go`, `booster/internal/server/server_test.go`
+  - **Verify:** `go test -count=1 ./internal/uisync ./internal/server`
+- [x] **T7:** Write failing TDD tests and implement switch-canceled/error mid-turn rescue (`InspectHotSwapDropReason`) plus progress-aware multi-minute busy deferral (`AdvanceBusyDeferralWindow` + `MaxBusyActiveTurnHardCap`)
+  - **Covers:** AC-3, AC-5
+  - **Files:** `booster/internal/idlegate/ls_rpc.go`, `booster/internal/guiwatch/continuity.go`, `booster/internal/guiwatch/continuity_test.go`, `booster/internal/switcher/engine.go`, `booster/internal/switcher/instant_autoswitch_test.go`
+  - **Verify:** `go test -count=1 ./internal/idlegate ./internal/guiwatch ./internal/switcher`
+- [x] **T8:** Write failing TDD tests and implement live-replaceable `window.__agyObsHooks` dispatch, 64-bit `skipVar` + `fn===0` protobuf shield, and `JSON.parse` persistent `/connect-websocket` `sessionGeneration` neutralization across hot upgrades
+  - **Covers:** AC-1, AC-6
+  - **Files:** `booster/internal/uisync/observer.go`, `booster/internal/uisync/uisync_test.go`
+  - **Verify:** `go test -count=1 ./internal/uisync ./internal/server`
+- [x] **T9:** Filter headless `sidecar_sdk` Node workers from `BridgeManager` desktop running detection via `IsAntigravityDesktopProcess` & `HasAntigravityDesktopRunning`
+  - **Covers:** AC-4
+  - **Files:** `booster/internal/idlegate/detector.go`, `booster/internal/idlegate/detector_windows.go`, `booster/internal/idlegate/idlegate_test.go`, `booster/internal/uisync/asar.go`
+  - **Verify:** `go test -count=1 ./internal/idlegate ./internal/uisync`
+- [x] **T10:** Write failing TDD tests and implement live-RPC deep-thinking busy deferral (`EffectiveBusyStallElapsed`, `MaxBusyLiveRPCStallDeferral = 20m`, `MaxBusyActiveTurnHardCap = 2h`) plus `IDLE` root continuity rescue when a `RUNNING` child subagent is canceled mid-turn
+  - **Covers:** AC-3, AC-5
+  - **Files:** `booster/internal/switcher/engine.go`, `booster/internal/switcher/instant_autoswitch_test.go`, `booster/internal/guiwatch/continuity.go`, `booster/internal/guiwatch/continuity_test.go`
+  - **Verify:** `go test -count=1 ./internal/switcher ./internal/guiwatch`
+- [x] **T11:** Narrow `hk.onJsonParse` with `isAuthGenShape` (`ObserverVersion = 4`), detach `POST /api/switcher/switch` from HTTP client cancelation, and add turn-aware `when_idle` activation to `POST /api/ui-sync/activate` + hardened `defaultGracefulRestartAntigravity`
+  - **Covers:** AC-1, AC-4, AC-5, AC-6
+  - **Files:** `booster/internal/uisync/observer.go`, `booster/internal/uisync/asar.go`, `booster/internal/uisync/uisync_test.go`, `booster/internal/server/server.go`, `booster/internal/server/server_test.go`
+  - **Verify:** `go vet ./... && go test -count=1 ./internal/uisync ./internal/server`
+- [x] **T12:** Filter persistent `mcp_server` / `rea-agents` / ` mcp` stdio processes from `IdleGate` RAN detection and lower active-turn emergency floor to `BusyNearZeroEmergencyFloor = 0.005` (`0.5%`) so active turns always finish without mid-turn disconnects or continuation prompts
+  - **Covers:** AC-4, AC-5
+  - **Files:** `booster/internal/idlegate/detector.go`, `booster/internal/idlegate/idlegate_test.go`, `booster/internal/switcher/engine.go`, `booster/internal/switcher/instant_autoswitch_test.go`, `AGY-OAuth-Booster.exe`
+  - **Verify:** `go vet ./... && go test -count=1 ./internal/idlegate ./internal/switcher`

@@ -1274,9 +1274,7 @@ func (m *Manager) dispatchMenuCommand(cmd uint32) {
 		}
 	case cmdQuitApp:
 		m.CloseAppWindow()
-		if m.cfg.OnQuit != nil {
-			m.cfg.OnQuit()
-		}
+		m.fireQuit(QuitReasonTrayMenu, false)
 		_ = m.Close()
 	}
 }
@@ -1402,9 +1400,7 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			if wParam != 0 {
 				_ = mgr.shellNotifyIconOnThread(nimDelete, hwnd, 0, "")
 				mgr.closeHiddenOrphanAppWindow()
-				if mgr.cfg.OnQuit != nil {
-					go mgr.cfg.OnQuit()
-				}
+				mgr.fireQuit(QuitReasonEndSession, true)
 			}
 			return 0
 		case wmClose:
@@ -1416,9 +1412,7 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			mgr.mu.Unlock()
 			_ = mgr.shellNotifyIconOnThread(nimDelete, hwnd, 0, "")
 			mgr.closeHiddenOrphanAppWindow()
-			if mgr.cfg.OnQuit != nil {
-				go mgr.cfg.OnQuit()
-			}
+			mgr.fireQuit(QuitReasonWMClose, true)
 			_, _, _ = procDestroyWindow.Call(hwnd)
 			return 0
 		case wmTrayShutdown:

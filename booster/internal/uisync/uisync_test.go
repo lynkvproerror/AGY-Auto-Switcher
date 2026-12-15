@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"as-oauth-booster/internal/idlegate"
+	"as-oauth-booster/internal/pecred"
 	"as-oauth-booster/internal/uisync"
 )
 
@@ -1170,4 +1175,987 @@ const ctx = vm.createContext(sandbox);
 		t.Fatalf("Node WebSocket DOM cloak verification failed: %v\nOutput:\n%s", runErr, string(out))
 	}
 }
+
+func TestPreloadObserver_NeutralizesAntigravityV240SessionGenerationReloadAcrossWSFetchAndBroadcast(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil || nodePath == "" {
+		t.Skip("node not installed")
+	}
+
+	tmp := t.TempDir()
+	asarPath := filepath.Join(tmp, "app.asar")
+	orig := buildMockAsar(t, map[string]string{
+		"dist/preload.js": "// base preload\n",
+	})
+	if err := os.WriteFile(asarPath, orig, 0o644); err != nil {
+		t.Fatalf("write asar: %v", err)
+	}
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:     asarPath,
+		BoosterURL:   "http://127.0.0.1:18990",
+		IsAppRunning: func() bool { return false },
+	})
+	if _, err := mgr.EnsureBridge(); err != nil {
+		t.Fatalf("EnsureBridge: %v", err)
+	}
+	preloadBytes, err := uisync.ReadAsarFile(asarPath, "dist/preload.js")
+	if err != nil {
+		t.Fatalf("ReadAsarFile: %v", err)
+	}
+	snippet := string(preloadBytes)
+	preloadPath := filepath.Join(tmp, "preload_snippet.js")
+	if err := os.WriteFile(preloadPath, []byte(snippet), 0o644); err != nil {
+		t.Fatalf("write snippet: %v", err)
+	}
+
+	harnessPath := filepath.Join(tmp, "verify_v240_session_gen.js")
+	harnessJS := `
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const snippet = fs.readFileSync(path.join(__dirname, 'preload_snippet.js'), 'utf8');
+
+class FakeEventTarget {
+  constructor() { this._l = new Map(); }
+  addEventListener(t, fn) {
+    if (!this._l.has(t)) this._l.set(t, []);
+    this._l.get(t).push(fn);
+  }
+  removeEventListener(t, fn) {
+    const arr = this._l.get(t);
+    if (!arr) return;
+    const i = arr.indexOf(fn);
+    if (i >= 0) arr.splice(i, 1);
+  }
+}
+
+class FakeWS extends FakeEventTarget {
+  constructor(url) { super(); this.url = url; this.onmessage = null; }
+  send(_d) {}
+  emitRaw(data) {
+    const ev = { type: 'message', data, stopImmediatePropagation() {} };
+    const arr = (this._l.get('message') || []).slice();
+    for (const fn of arr) fn.call(this, ev);
+    if (typeof this.onmessage === 'function') this.onmessage.call(this, ev);
+  }
+}
+
+class FakeBroadcastChannel {
+  constructor(name) { this.name = name; this.sent = []; }
+  postMessage(msg) { this.sent.push(msg); }
+}
+
+let nextFetchResp = null;
+const win = {
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  EventTarget: FakeEventTarget,
+  WebSocket: FakeWS,
+  BroadcastChannel: FakeBroadcastChannel,
+  Response: globalThis.Response,
+  Headers: globalThis.Headers,
+  Blob: globalThis.Blob,
+  ArrayBuffer,
+  Uint8Array,
+  TextEncoder,
+  TextDecoder,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  addEventListener: () => {},
+  fetch: async () => nextFetchResp,
+};
+win.top = win;
+win.self = win;
+win.window = win;
+
+let mainHookCode = '';
+const preloadSandbox = {
+  globalThis: { location: { protocol: 'http:', hostname: '127.0.0.1' } },
+  isRemoteWindow: false,
+  fetch: async () => ({ ok: true, json: async () => ({ seq: 1, email: 'active@example.com' }) }),
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  AbortController,
+  Promise,
+  Number,
+  electron_1: {
+    ipcRenderer: { invoke: async () => ({}), on: () => {} },
+    contextBridge: { exposeInMainWorld: (k, v) => { win[k] = v; } },
+    webFrame: { executeJavaScript: async (code) => { if (!mainHookCode) mainHookCode = code; } },
+  },
+};
+preloadSandbox.globalThis.top = preloadSandbox.globalThis;
+preloadSandbox.globalThis.self = preloadSandbox.globalThis;
+
+vm.runInNewContext(snippet, preloadSandbox);
+assert.ok(mainHookCode.length > 0, 'Expected mainHook injected');
+vm.runInNewContext(mainHookCode, win);
+
+// Exact Antigravity v2.40.1 Yxb + gyb reload logic from /main.js:
+function Yxb(a) {
+  return typeof a === 'bigint' ? (a > 0n ? a : 0n)
+    : (typeof a === 'string' && /^\d+$/.test(a) ? ((a = BigInt(a)), a > 0n ? a : 0n) : 0n);
+}
+let reloadCount = 0;
+const authMgr = {
+  sessionGeneration: 1n,
+  _authState: { state: 'signedIn' },
+  reloadWindow: () => { reloadCount++; },
+};
+function gyb(a, b) {
+  b = Yxb(b);
+  if (b <= 0n) return (a.sessionGeneration = 0n), false;
+  if (b === a.sessionGeneration) return false;
+  a.sessionGeneration = b;
+  if (a._authState.state !== 'signedIn') return false;
+  a.reloadWindow();
+  return true;
+}
+
+(async () => {
+  // 1. /connect-websocket HasAuthToken + GetAuthStatus (string + ArrayBuffer JSON) after HOT_SWAP_RAM (sessionGeneration = "4")
+  const ws = new win.WebSocket('ws://127.0.0.1:52920/connect-websocket');
+  const rx = [];
+  ws.addEventListener('message', (ev) => {
+    const txt = typeof ev.data === 'string' ? ev.data : new TextDecoder('utf-8').decode(new Uint8Array(ev.data));
+    rx.push(JSON.parse(txt));
+  });
+  ws.send(JSON.stringify({ streamId: 'hat-1', type: 'start', procedure: '/exa.language_server_pb.LanguageServerService/HasAuthToken' }));
+  ws.emitRaw(JSON.stringify({ streamId: 'hat-1', type: 'data', payload: { hasToken: true, supportsUnifiedLogin: true, sessionGeneration: '4' } }));
+  ws.emitRaw(JSON.stringify({ streamId: 'hat-1', type: 'end', statusCode: 200 }));
+
+  const enc = new TextEncoder();
+  ws.send(enc.encode(JSON.stringify({ streamId: 'gas-2', type: 'start', procedure: '/exa.language_server_pb.LanguageServerService/GetAuthStatus' })));
+  ws.emitRaw(enc.encode(JSON.stringify({ streamId: 'gas-2', type: 'data', payload: { authResult: { hasValidAuth: true, grantedScopes: ['email', 'openid'], sessionGeneration: '5' } } })).buffer);
+  ws.emitRaw(enc.encode(JSON.stringify({ streamId: 'gas-2', type: 'end', statusCode: 200 })).buffer);
+
+  const hatPayload = rx.find((f) => f.streamId === 'hat-1' && f.type === 'data').payload;
+  assert.strictEqual(hatPayload.hasToken, true);
+  assert.strictEqual(hatPayload.supportsUnifiedLogin, true);
+  authMgr.sessionGeneration = 1n;
+  gyb(authMgr, hatPayload.sessionGeneration);
+  assert.strictEqual(reloadCount, 0, 'WS HasAuthToken sessionGeneration=4 triggered reloadWindow()!');
+
+  const gasPayload = rx.find((f) => f.streamId === 'gas-2' && f.type === 'data').payload;
+  assert.strictEqual(gasPayload.authResult.hasValidAuth, true);
+  assert.deepStrictEqual(gasPayload.authResult.grantedScopes, ['email', 'openid']);
+  authMgr.sessionGeneration = 1n;
+  gyb(authMgr, gasPayload.authResult.sessionGeneration);
+  assert.strictEqual(reloadCount, 0, 'WS GetAuthStatus sessionGeneration=5 triggered reloadWindow()!');
+
+  // 2. window.fetch JSON HasAuthToken & GetAuthStatus
+  nextFetchResp = new Response(JSON.stringify({ hasToken: true, supportsUnifiedLogin: true, sessionGeneration: '7' }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+  const fHatJson = await (await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/HasAuthToken')).json();
+  assert.strictEqual(fHatJson.hasToken, true);
+  authMgr.sessionGeneration = 1n;
+  gyb(authMgr, fHatJson.sessionGeneration);
+  assert.strictEqual(reloadCount, 0, 'fetch JSON HasAuthToken triggered reloadWindow()!');
+
+  // 3. window.fetch Binary Protobuf HasAuthToken (exact live v2.40.1 wire bytes: 08-01-48-01-58-04 -> field 1=1, field 9=1, field 11=4)
+  nextFetchResp = new Response(new Uint8Array([0x08, 0x01, 0x48, 0x01, 0x58, 0x04]), {
+    status: 200,
+    headers: { 'content-type': 'application/proto' },
+  });
+  const hatBytes = new Uint8Array(await (await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/HasAuthToken')).arrayBuffer());
+  assert.deepStrictEqual(Array.from(hatBytes), [0x08, 0x01, 0x48, 0x01], 'Expected binary HasAuthToken field 11 stripped cleanly, got ' + Array.from(hatBytes));
+
+  // 4. window.fetch Binary Protobuf GetAuthStatus (outer field 1 auth_result -> field 1=1, field 8="email", field 19 (0x98 0x01) = 4)
+  nextFetchResp = new Response(new Uint8Array([0x0a, 0x0c, 0x08, 0x01, 0x42, 0x05, 0x65, 0x6d, 0x61, 0x69, 0x6c, 0x98, 0x01, 0x04]), {
+    status: 200,
+    headers: { 'content-type': 'application/proto' },
+  });
+  const gasBytes = new Uint8Array(await (await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/GetAuthStatus')).arrayBuffer());
+  assert.deepStrictEqual(Array.from(gasBytes), [0x0a, 0x09, 0x08, 0x01, 0x42, 0x05, 0x65, 0x6d, 0x61, 0x69, 0x6c], 'Expected binary GetAuthStatus auth_result field 19 stripped with updated outer length, got ' + Array.from(gasBytes));
+
+  // 4b. Binary Protobuf with 64-bit (>35-bit, 8-byte) varints and Connect-envelope invalid tag 0x00 guard
+  nextFetchResp = new Response(new Uint8Array([0x08, 0x01, 0x10, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x58, 0x90, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]), {
+    status: 200,
+    headers: { 'content-type': 'application/proto' },
+  });
+  const hat64Bytes = new Uint8Array(await (await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/HasAuthToken')).arrayBuffer());
+  assert.deepStrictEqual(Array.from(hat64Bytes), [0x08, 0x01, 0x10, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], 'Expected 64-bit sibling & field-11 varint handled cleanly');
+  nextFetchResp = new Response(new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x06, 0x08, 0x01, 0x48, 0x01, 0x58, 0x04]), {
+    status: 200,
+    headers: { 'content-type': 'application/connect+proto' },
+  });
+  const envBytes = new Uint8Array(await (await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/HasAuthToken')).arrayBuffer());
+  assert.deepStrictEqual(Array.from(envBytes), [0x00, 0x00, 0x00, 0x00, 0x04, 0x08, 0x01, 0x48, 0x01], '5-byte application/connect+proto frame must strip field 11 and update 4-byte frame length');
+  nextFetchResp = new Response(new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x99, 0x08, 0x01, 0x58, 0x04]), {
+    status: 200,
+    headers: { 'content-type': 'application/connect+proto' },
+  });
+  const badEnvBytes = new Uint8Array(await (await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/HasAuthToken')).arrayBuffer());
+  assert.deepStrictEqual(Array.from(badEnvBytes), [0x00, 0x00, 0x00, 0x00, 0x99, 0x08, 0x01, 0x58, 0x04], 'Truncated/malformed leading 0x00 buffer must remain uncorrupted');
+
+  // 5. BroadcastChannel cross-view postMessage sanitization
+  const bc = new win.BroadcastChannel('agy-auth');
+  bc.postMessage({ isGcpTos: false, sessionGeneration: '9', grantedScopes: ['openid'] });
+  authMgr.sessionGeneration = 1n;
+  gyb(authMgr, bc.sent[0].sessionGeneration);
+  assert.strictEqual(reloadCount, 0, 'BroadcastChannel sessionGeneration triggered reloadWindow()!');
+
+  process.exit(0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	if err := os.WriteFile(harnessPath, []byte(harnessJS), 0o644); err != nil {
+		t.Fatalf("write harness: %v", err)
+	}
+	out, runErr := exec.Command(nodePath, harnessPath).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("Node v2.40.1 sessionGeneration shield verification failed: %v\nOutput:\n%s", runErr, string(out))
+	}
+}
+
+func TestPreloadObserver_LiveHotUpgradesMainWorldObserverFromLoopbackWithoutWindowReload(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	tmp := t.TempDir()
+	asarPath := filepath.Join(tmp, "app.asar")
+	orig := buildMockAsar(t, map[string]string{
+		"dist/preload.js": "const isRemoteWindow = false;\n",
+	})
+	if err := os.WriteFile(asarPath, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:     asarPath,
+		BoosterURL:   "http://127.0.0.1:18990",
+		IsAppRunning: func() bool { return false },
+	})
+	if _, err := mgr.EnsureBridge(); err != nil {
+		t.Fatal(err)
+	}
+	preloadBytes, err := uisync.ReadAsarFile(asarPath, "dist/preload.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observerJS := uisync.RenderMainWorldObserverJS()
+	if uisync.ObserverVersion < 3 || !strings.Contains(observerJS, "__agyUiSyncVer") {
+		t.Fatalf("expected versioned RenderMainWorldObserverJS (v>=3), got ver=%d", uisync.ObserverVersion)
+	}
+
+	snippetPath := filepath.Join(tmp, "preload_hot.js")
+	obsPath := filepath.Join(tmp, "observer_v3.js")
+	harnessPath := filepath.Join(tmp, "verify_hot_upgrade.js")
+	if err := os.WriteFile(snippetPath, preloadBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(obsPath, []byte(observerJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	curVerStr := strconv.Itoa(uisync.ObserverVersion)
+	nextVerStr := strconv.Itoa(uisync.ObserverVersion + 1)
+
+	harnessJS := `
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const snippet = fs.readFileSync(path.join(__dirname, 'preload_hot.js'), 'utf8');
+const observerV3 = fs.readFileSync(path.join(__dirname, 'observer_v3.js'), 'utf8');
+
+let waitPolls = 0;
+let observerFetches = 0;
+let releaseIdle = null;
+const nextVer = ` + nextVerStr + `;
+
+const win = {
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  setTimeout: (fn, ms) => (ms === 750 ? 0 : setTimeout(fn, Math.min(ms, 20))),
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  addEventListener: () => {},
+  fetch: async (input) => {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (String(url).includes('/api/ui-sync/observer.js')) {
+      observerFetches++;
+      return {
+        ok: true,
+        text: async () => 'if(!(Number(window.__agyUiSyncVer||0)>=' + nextVer + ')){window.__agyUiSyncVer=' + nextVer + ';window.__agyHotUpgradedLive=true;}',
+      };
+    }
+    if (String(url).includes('/api/ui-sync/wait')) {
+      waitPolls++;
+      if (waitPolls === 1) {
+        return {
+          ok: true,
+          json: async () => ({ seq: 101, email: 'live.upgrade@example.com', observer_ver: nextVer }),
+        };
+      }
+      await new Promise((r) => { releaseIdle = r; });
+      return { ok: false };
+    }
+    return { ok: false };
+  },
+  electron_1: {
+    ipcRenderer: {
+      invoke: async () => ({}),
+      on: () => {},
+    },
+    contextBridge: {
+      exposeInMainWorld: (k, v) => { win[k] = v; },
+    },
+    webFrame: {
+      executeJavaScript: async (code) => vm.runInContext(code, ctx),
+    },
+  },
+};
+win.window = win;
+win.globalThis = win;
+win.self = win;
+win.top = win;
+const ctx = vm.createContext(win);
+
+(async () => {
+  vm.runInContext(snippet, ctx);
+  assert.strictEqual(win.__agyUiSyncVer, ` + curVerStr + `, 'Expected initial embedded observer version');
+  // Re-running identical observerV3 must be a strict no-op
+  vm.runInContext(observerV3, ctx);
+  assert.strictEqual(win.__agyUiSyncVer, ` + curVerStr + `);
+
+  await new Promise((r) => setTimeout(r, 90));
+  assert.strictEqual(observerFetches, 1, 'Expected preload to fetch /api/ui-sync/observer.js once on observer_ver bump');
+  assert.strictEqual(win.__agyHotUpgradedLive, true, 'Expected remote loopback observer upgrade applied in main world');
+  assert.strictEqual(win.__agyUiSyncVer, nextVer, 'Expected __agyUiSyncVer bumped to nextVer');
+  process.exit(0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	if err := os.WriteFile(harnessPath, []byte(harnessJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, runErr := exec.Command(nodePath, harnessPath).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("Node live hot-upgrade verification failed: %v\nOutput:\n%s", runErr, string(out))
+	}
+}
+
+func TestMainWorldObserver_LiveReplaceableHooksAndJsonParseProtectPreExistingWebSocketsAcrossHotUpgrades(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	tmp := t.TempDir()
+	obsV3 := uisync.RenderMainWorldObserverJS()
+	curVer := strconv.Itoa(uisync.ObserverVersion)
+	nextVer := strconv.Itoa(uisync.ObserverVersion + 1)
+	obsV4 := strings.Replace(
+		obsV3,
+		"if(Number(window.__agyUiSyncVer||0)>="+curVer+")return;window.__agyUiSyncVer="+curVer+";",
+		"if(Number(window.__agyUiSyncVer||0)>="+nextVer+")return;window.__agyUiSyncVer="+nextVer+";window.__v4Installed=true;",
+		1,
+	)
+
+	v3Path := filepath.Join(tmp, "obs_v3.js")
+	v4Path := filepath.Join(tmp, "obs_v4.js")
+	harnessPath := filepath.Join(tmp, "verify_replaceable_hooks.js")
+	if err := os.WriteFile(v3Path, []byte(obsV3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v4Path, []byte(obsV4), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	harnessJS := `
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const obsV3 = fs.readFileSync(path.join(__dirname, 'obs_v3.js'), 'utf8');
+const obsV4 = fs.readFileSync(path.join(__dirname, 'obs_v4.js'), 'utf8');
+
+class FakeEventTarget {
+  constructor() { this._l = new Map(); }
+  addEventListener(t, fn) {
+    if (!this._l.has(t)) this._l.set(t, []);
+    this._l.get(t).push(fn);
+  }
+  removeEventListener(t, fn) {
+    const arr = this._l.get(t);
+    if (!arr) return;
+    const i = arr.indexOf(fn);
+    if (i >= 0) arr.splice(i, 1);
+  }
+}
+
+class RawWS extends FakeEventTarget {
+  constructor(url) { super(); this.url = url; this.onmessage = null; }
+  send(_d) {}
+  emitRaw(data) {
+    const ev = { type: 'message', data, stopImmediatePropagation() {} };
+    const arr = (this._l.get('message') || []).slice();
+    for (const fn of arr) fn.call(this, ev);
+    if (typeof this.onmessage === 'function') this.onmessage.call(this, ev);
+  }
+}
+
+class FakeBC {
+  constructor(name) { this.name = name; this.sent = []; }
+  postMessage(msg) { this.sent.push(msg); }
+}
+
+let nextFetchResp = null;
+const win = {
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  EventTarget: FakeEventTarget,
+  WebSocket: RawWS,
+  BroadcastChannel: FakeBC,
+  Response: globalThis.Response,
+  Headers: globalThis.Headers,
+  Blob: globalThis.Blob,
+  ArrayBuffer,
+  Uint8Array,
+  TextEncoder,
+  TextDecoder,
+  WeakMap,
+  Map,
+  Set,
+  Promise,
+  Number,
+  Date,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  addEventListener: () => {},
+  fetch: async () => nextFetchResp,
+};
+win.window = win;
+win.globalThis = win;
+win.self = win;
+win.top = win;
+const ctx = vm.createContext(win);
+
+// 1. Create a persistent /connect-websocket BEFORE any observer script runs!
+const preExistingWS = vm.runInContext('new WebSocket("ws://127.0.0.1:52920/connect-websocket")', ctx);
+const preRx = [];
+vm.runInContext('globalThis.__bindPre = (ws, out) => { ws.addEventListener("message", (ev) => { out.push(JSON.parse(ev.data)); }); };', ctx);
+win.__bindPre(preExistingWS, preRx);
+
+// Exact Antigravity v2.40.1 Yxb + gyb reload check
+function Yxb(a) {
+  return typeof a === 'bigint' ? (a > 0n ? a : 0n)
+    : (typeof a === 'string' && /^\d+$/.test(a) ? ((a = BigInt(a)), a > 0n ? a : 0n) : 0n);
+}
+let reloadCount = 0;
+const authMgr = {
+  sessionGeneration: 1n,
+  _authState: { state: 'signedIn' },
+  reloadWindow: () => { reloadCount++; },
+};
+function gyb(a, b) {
+  b = Yxb(b);
+  if (b <= 0n) return (a.sessionGeneration = 0n), false;
+  if (b === a.sessionGeneration) return false;
+  a.sessionGeneration = b;
+  if (a._authState.state !== 'signedIn') return false;
+  a.reloadWindow();
+  return true;
+}
+
+(async () => {
+  // 2. Inject V3 observer AFTER preExistingWS is already open and listening
+  vm.runInContext(obsV3, ctx);
+  assert.ok(win.__agyObsHooks && typeof win.__agyObsHooks === 'object', 'Expected window.__agyObsHooks dispatch table');
+  for (const fnName of ['onFetch', 'onBcPost', 'onWsSend', 'onWsFrame', 'onJsonParse']) {
+    assert.strictEqual(typeof win.__agyObsHooks[fnName], 'function', 'Expected hook ' + fnName);
+  }
+
+  const fetchRef = win.fetch;
+  const wsRef = win.WebSocket;
+  const bcRef = win.BroadcastChannel.prototype.postMessage;
+  const jsonParseRef = vm.runInContext('JSON.parse', ctx);
+  const setIntRef = win.setInterval;
+
+  // 3. Emit HasAuthToken & GetAuthStatus frames on preExistingWS (including stringified nested payload)
+  preExistingWS.emitRaw(JSON.stringify({
+    streamId: 'pre-hat-1',
+    type: 'data',
+    payload: { hasToken: true, supportsUnifiedLogin: true, sessionGeneration: '11' },
+  }));
+  preExistingWS.emitRaw(JSON.stringify({
+    streamId: 'pre-gas-2',
+    type: 'data',
+    payload: { authResult: { hasValidAuth: true, grantedScopes: ['openid', 'email'], sessionGeneration: '12' } },
+  }));
+  preExistingWS.emitRaw(JSON.stringify({
+    streamId: 'pre-hat-str',
+    type: 'data',
+    payload: JSON.stringify({ hasToken: true, session_generation: '13' }),
+  }));
+
+  assert.strictEqual(preRx.length, 3);
+  assert.strictEqual(preRx[0].payload.hasToken, true);
+  authMgr.sessionGeneration = 1n;
+  gyb(authMgr, preRx[0].payload.sessionGeneration);
+  assert.strictEqual(reloadCount, 0, 'Pre-existing WS HasAuthToken triggered reloadWindow()!');
+
+  assert.strictEqual(preRx[1].payload.authResult.hasValidAuth, true);
+  assert.deepStrictEqual(Array.from(preRx[1].payload.authResult.grantedScopes), ['openid', 'email']);
+  authMgr.sessionGeneration = 1n;
+  gyb(authMgr, preRx[1].payload.authResult.sessionGeneration);
+  assert.strictEqual(reloadCount, 0, 'Pre-existing WS GetAuthStatus triggered reloadWindow()!');
+
+  const nestedParsed = vm.runInContext('JSON.parse', ctx)(preRx[2].payload);
+  assert.strictEqual(nestedParsed.hasToken, true);
+  authMgr.sessionGeneration = 1n;
+  gyb(authMgr, nestedParsed.session_generation);
+  assert.strictEqual(reloadCount, 0, 'Pre-existing WS stringified payload triggered reloadWindow()!');
+
+  // 4. Verify chat transcript frames, arbitrary user/tool JSON objects with "sessionGeneration", custom revivers, and primitives are 100% preserved
+  const vmParse = vm.runInContext('JSON.parse', ctx);
+  const chatFrame = vmParse(JSON.stringify({
+    streamId: 'chat-99',
+    type: 'data',
+    payload: { steps: [{ type: 'PLANNER_RESPONSE', text: 'Neutralized sessionGeneration reload cleanly' }], sessionGeneration: 'keep-in-chat' },
+  }));
+  assert.strictEqual(chatFrame.payload.steps[0].text, 'Neutralized sessionGeneration reload cleanly');
+  assert.strictEqual(chatFrame.payload.sessionGeneration, 'keep-in-chat', 'Must NOT strip sessionGeneration from non-auth chat payload');
+  const userObj = vmParse('{"customToolConfig":true,"sessionGeneration":"keep-me","session_generation":"keep-snake"}');
+  assert.strictEqual(userObj.sessionGeneration, 'keep-me', 'Must NOT strip sessionGeneration from arbitrary user/developer JSON');
+  assert.strictEqual(userObj.session_generation, 'keep-snake', 'Must NOT strip session_generation from arbitrary user/developer JSON');
+  const revived = vmParse('{"a":3,"b":4}', (k, v) => (k === 'a' ? v * 10 : v));
+  assert.strictEqual(revived.a, 30);
+  assert.strictEqual(revived.b, 4);
+  assert.strictEqual(vmParse('"sessionGeneration"'), 'sessionGeneration');
+  assert.strictEqual(vmParse('null'), null);
+
+  // 5. Open a wrapped WebSocket under V3, then hot-upgrade to V4 and verify ZERO double-wrapping + live hook replacement!
+  const wrappedWS = vm.runInContext('new WebSocket("ws://127.0.0.1:52920/connect-websocket")', ctx);
+  const wrappedRx = [];
+  wrappedWS.addEventListener('message', (ev) => { wrappedRx.push(vmParse(ev.data)); });
+
+  vm.runInContext(obsV4, ctx);
+  assert.strictEqual(win.__v4Installed, true, 'Expected V4 hot-upgrade executed');
+  assert.strictEqual(win.fetch, fetchRef, 'window.fetch must NOT be double-wrapped on V3->V4 hot upgrade');
+  assert.strictEqual(win.WebSocket, wsRef, 'window.WebSocket must NOT be double-wrapped on V3->V4 hot upgrade');
+  assert.strictEqual(win.BroadcastChannel.prototype.postMessage, bcRef, 'BroadcastChannel.postMessage must NOT be double-wrapped');
+  assert.strictEqual(vm.runInContext('JSON.parse', ctx), jsonParseRef, 'JSON.parse must NOT be double-wrapped');
+  assert.strictEqual(win.setInterval, setIntRef, 'window.setInterval must NOT be double-wrapped');
+
+  // Prove live hook replacement works on BOTH already-open wrappedWS AND fetch/BroadcastChannel/JSON.parse
+  let v4WsFrameIntercepts = 0;
+  const prevWsFrame = win.__agyObsHooks.onWsFrame;
+  win.__agyObsHooks.onWsFrame = function() {
+    v4WsFrameIntercepts++;
+    return prevWsFrame.apply(this, arguments);
+  };
+  wrappedWS.send(JSON.stringify({ streamId: 'v4-hat', type: 'start', procedure: '/exa.language_server_pb.LanguageServerService/HasAuthToken' }));
+  wrappedWS.emitRaw(JSON.stringify({ streamId: 'v4-hat', type: 'data', payload: { hasToken: true, sessionGeneration: '22' } }));
+  assert.strictEqual(v4WsFrameIntercepts, 1, 'Expected already-open wrappedWS to dispatch through live-replaced __agyObsHooks.onWsFrame');
+  assert.strictEqual(wrappedRx.length, 1);
+  authMgr.sessionGeneration = 1n;
+  gyb(authMgr, wrappedRx[0].payload.sessionGeneration);
+  assert.strictEqual(reloadCount, 0, 'Post-upgrade wrappedWS HasAuthToken triggered reloadWindow()!');
+
+  // 6. Verify 5-byte gRPC-Web framed responses (application/grpc-web+proto and application/grpc-web+json with 0x80 trailer frames)
+  assert.ok(Number(win.__agyUiSyncVer) >= 5, 'Expected ObserverVersion >= 5 for gRPC-Web framing shield');
+  const frame5 = (flag, payloadU8) => {
+    const out = new Uint8Array(5 + payloadU8.length);
+    out[0] = flag;
+    out[1] = (payloadU8.length >>> 24) & 255;
+    out[2] = (payloadU8.length >>> 16) & 255;
+    out[3] = (payloadU8.length >>> 8) & 255;
+    out[4] = payloadU8.length & 255;
+    out.set(payloadU8, 5);
+    return out;
+  };
+  const concatU8 = (a, b) => {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  };
+  const trailerBytes = new TextEncoder().encode('grpc-status:0\r\n');
+  const trailerFrame = frame5(0x80, trailerBytes);
+
+  // 6a. Framed application/grpc-web+proto HasAuthTokenResponse: field 1=1 (08 01), field 11=9 (58 09) + 0x80 trailer
+  const hatProtoRaw = new Uint8Array([0x08, 0x01, 0x58, 0x09]);
+  const framedProtoBody = concatU8(frame5(0x00, hatProtoRaw), trailerFrame);
+  nextFetchResp = new Response(framedProtoBody, {
+    status: 200,
+    headers: { 'content-type': 'application/grpc-web+proto' },
+  });
+  const gotProtoRes = await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/HasAuthToken');
+  const gotProtoBuf = new Uint8Array(await gotProtoRes.arrayBuffer());
+  assert.strictEqual(gotProtoBuf[0], 0x00, 'Expected data frame flag 0x00 preserved');
+  const msgLen = ((gotProtoBuf[1] << 24) >>> 0) + (gotProtoBuf[2] << 16) + (gotProtoBuf[3] << 8) + gotProtoBuf[4];
+  assert.strictEqual(msgLen, 2, 'Expected 4-byte big-endian frame length updated from 4 to 2 after stripping field 11');
+  assert.deepStrictEqual(Array.from(gotProtoBuf.subarray(5, 5 + msgLen)), [0x08, 0x01], 'Expected field 1 preserved and field 11 stripped');
+  assert.deepStrictEqual(Array.from(gotProtoBuf.subarray(5 + msgLen)), Array.from(trailerFrame), 'Expected 0x80 trailer frame preserved byte-for-byte');
+
+  // 6b. Framed application/grpc-web+json GetAuthStatusResponse + 0x80 trailer
+  const gasJsonBytes = new TextEncoder().encode(JSON.stringify({ authResult: { hasValidAuth: true, sessionGeneration: '19' } }));
+  const framedJsonBody = concatU8(frame5(0x00, gasJsonBytes), trailerFrame);
+  nextFetchResp = new Response(framedJsonBody, {
+    status: 200,
+    headers: { 'content-type': 'application/grpc-web+json' },
+  });
+  const gotJsonRes = await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/GetAuthStatus');
+  const gotJsonBuf = new Uint8Array(await gotJsonRes.arrayBuffer());
+  const jLen = ((gotJsonBuf[1] << 24) >>> 0) + (gotJsonBuf[2] << 16) + (gotJsonBuf[3] << 8) + gotJsonBuf[4];
+  const unframedJson = JSON.parse(new TextDecoder().decode(gotJsonBuf.subarray(5, 5 + jLen)));
+  assert.strictEqual(unframedJson.authResult.hasValidAuth, true);
+  assert.strictEqual(unframedJson.authResult.sessionGeneration, undefined, 'Expected sessionGeneration stripped inside 5-byte framed grpc-web+json');
+  assert.deepStrictEqual(Array.from(gotJsonBuf.subarray(5 + jLen)), Array.from(trailerFrame), 'Expected 0x80 trailer preserved on grpc-web+json');
+
+  // 7. Verify ObserverVersion >= 6 strips proto3 HasAuthTokenResponse when false booleans (hasToken/supportsUnifiedLogin)
+  // are omitted while unified/isGcpTos/hasUncommittedCandidate/authMode are present, without stripping arbitrary user JSON!
+  assert.ok(Number(win.__agyUiSyncVer) >= 7, 'Expected ObserverVersion >= 6 (+1 upgraded in VM) for proto3 omitted-boolean auth shield');
+  const proto3OmittedFrame = vmParse(JSON.stringify({
+    streamId: 'hat-proto3',
+    type: 'data',
+    payload: { unified: true, sessionGeneration: '23' },
+  }));
+  assert.strictEqual(proto3OmittedFrame.payload.sessionGeneration, undefined, 'Expected sessionGeneration stripped on proto3 omitted-hasToken HasAuthTokenResponse');
+  assert.strictEqual(proto3OmittedFrame.payload.unified, true);
+
+  const userChatJson = vmParse(JSON.stringify({
+    conversationId: 'conv-1',
+    message: 'debugging sessionGeneration field',
+    sessionGeneration: 'keep-me',
+  }));
+  assert.strictEqual(userChatJson.sessionGeneration, 'keep-me', 'User/tool JSON carrying sessionGeneration must remain untouched');
+
+  // 8. Verify binary protobuf GetUserStatusResponse with trailing fields AFTER field 7 (email="a@b.co" + field 34=1 + field 36="g1-pro")
+  // extracts exact "a@b.co" without trailing garbage bytes (regression test for parseProtoStatusEmail l2.i+l2.v fix)!
+  let syncedEm = '';
+  win.__agyEnsureOnboardingSync = async (em) => { syncedEm = String(em || ''); };
+  // UserStatus submessage: field 7 (0x3a) len 6 "a@b.co" (61 40 62 2e 63 6f) + field 34 (0x90 0x02) varint 1 (0x01) + field 36 (0xa2 0x02) len 6 "g1-pro"
+  const innerUs = new Uint8Array([
+    0x3a, 0x06, 0x61, 0x40, 0x62, 0x2e, 0x63, 0x6f,
+    0x90, 0x02, 0x01,
+    0xa2, 0x02, 0x06, 0x67, 0x31, 0x2d, 0x70, 0x72, 0x6f,
+  ]);
+  const outerUs = new Uint8Array(2 + innerUs.length);
+  outerUs[0] = 0x0a;
+  outerUs[1] = innerUs.length;
+  outerUs.set(innerUs, 2);
+  nextFetchResp = new Response(outerUs, {
+    status: 200,
+    headers: { 'content-type': 'application/proto' },
+  });
+  await win.fetch('http://127.0.0.1:52920/exa.language_server_pb.LanguageServerService/GetUserStatus');
+  assert.strictEqual(syncedEm, 'a@b.co', 'Expected exact email without trailing protobuf fields, got ' + JSON.stringify(syncedEm));
+
+  process.exit(0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`;
+	if err := os.WriteFile(harnessPath, []byte(harnessJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, runErr := exec.Command(nodePath, harnessPath).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("Node live-replaceable hooks & JSON.parse shield verification failed: %v\nOutput:\n%s", runErr, string(out))
+	}
+}
+
+func TestPreloadObserver_SurvivesMinifiedPreloadWithoutElectron1GlobalAndCustomScheme(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	asarDir := t.TempDir()
+	asarPath := filepath.Join(asarDir, "app.asar")
+	// Minified preload: NO `electron_1` and NO `isRemoteWindow` variables in scope!
+	if err := os.WriteFile(asarPath, buildMockAsar(t, map[string]string{
+		"dist/preload.js": `"use strict";(()=>{const e=require("electron");void e;})();`,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:     asarPath,
+		BoosterURL:   "http://127.0.0.1:18990",
+		IsAppRunning: func() bool { return false },
+	})
+	st, err := mgr.EnsureBridge()
+	if err != nil || !st.AsarPatched {
+		t.Fatalf("EnsureBridge failed: st=%+v err=%v", st, err)
+	}
+	patchedPreload, err := uisync.ReadAsarFile(asarPath, "dist/preload.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	harnessPath := filepath.Join(asarDir, "verify_minified_preload.js")
+	harnessJS := `
+const assert = require('assert');
+const vm = require('vm');
+const preloadCode = ` + strconv.Quote(string(patchedPreload)) + `;
+let executedMainWorld = '';
+const fakeElectron = {
+  ipcRenderer: { invoke: async () => ({}), on: () => {} },
+  contextBridge: { exposeInMainWorld: () => {} },
+  webFrame: { executeJavaScript: async (js) => { executedMainWorld = js; } },
+};
+const sandbox = {
+  require: (mod) => (mod === 'electron' ? fakeElectron : {}),
+  location: { protocol: 'agy:', hostname: 'app' },
+  fetch: async () => new Promise(() => {}),
+  Promise,
+  Number,
+  setTimeout,
+  clearTimeout,
+};
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox;
+sandbox.top = sandbox;
+vm.runInNewContext(preloadCode, sandbox);
+assert.ok(executedMainWorld.includes('__agyUiSyncVer=7'), 'Expected ObserverVersion=7 injected even without electron_1/isRemoteWindow under agy: protocol');
+`
+	if err := os.WriteFile(harnessPath, []byte(harnessJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, runErr := exec.Command(nodePath, harnessPath).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("Minified preload resilience verification failed: %v\nOutput:\n%s", runErr, string(out))
+	}
+}
+
+func TestIsAntigravityUpdaterProcess_DetectsNSISAndIgnoresNormalTools(t *testing.T) {
+	if !idlegate.IsAntigravityUpdaterProcess("Antigravity-x64.exe", `"C:\Users\Dev\AppData\Local\antigravity-updater\pending\Antigravity-x64.exe" --updated /S`) {
+		t.Fatal("expected Antigravity-x64.exe recognized as updater")
+	}
+	if !idlegate.IsAntigravityUpdaterProcess("elevate.exe", `"C:\Users\Dev\AppData\Local\antigravity-updater\pending\temp.exe" --updated`) {
+		t.Fatal("expected elevate.exe spawning antigravity-updater recognized as updater")
+	}
+	if idlegate.IsAntigravityUpdaterProcess("pwsh.exe", `pwsh -c "Get-Content C:\Users\Dev\AppData\Local\antigravity-updater\pending\update-info.json"`) {
+		t.Fatal("expected user shell inspecting update-info.json NOT misclassified as NSIS updater")
+	}
+	if idlegate.IsAntigravityUpdaterProcess("Antigravity.exe", `"C:\Users\Dev\AppData\Local\Programs\Antigravity\Antigravity.exe"`) {
+		t.Fatal("expected normal Antigravity.exe NOT classified as updater")
+	}
+}
+
+func TestBridgeManager_ActivateNowAppliesPendingNSISUpdateAndPatchesNewAsarBeforeLaunch(t *testing.T) {
+	tmp := t.TempDir()
+	asarDir := filepath.Join(tmp, "Programs", "Antigravity", "resources")
+	if err := os.MkdirAll(asarDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	asarPath := filepath.Join(asarDir, "app.asar")
+	oldV240Clean := buildMockAsar(t, map[string]string{
+		"dist/preload.js": `const VERSION = "2.40.1";`,
+	})
+	newV241Clean := buildMockAsar(t, map[string]string{
+		"dist/preload.js": `const VERSION = "2.41.1";`,
+	})
+	if err := os.WriteFile(asarPath, oldV240Clean, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage pending NSIS installer + update-info.json with real SHA-512
+	pendingDir := filepath.Join(tmp, "antigravity-updater", "pending")
+	if err := os.MkdirAll(pendingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installerBytes := []byte("MOCK_NSIS_INSTALLER_PAYLOAD_V2411")
+	sum := sha512.Sum512(installerBytes)
+	installerPath := filepath.Join(pendingDir, "Antigravity-x64.exe")
+	if err := os.WriteFile(installerPath, installerBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infoJSON, _ := json.Marshal(map[string]any{
+		"fileName":              "Antigravity-x64.exe",
+		"sha512":                base64.StdEncoding.EncodeToString(sum[:]),
+		"isAdminRightsRequired": false,
+	})
+	if err := os.WriteFile(filepath.Join(pendingDir, "update-info.json"), infoJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var appRunning atomic.Bool
+	appRunning.Store(true)
+
+	// Pre-stage an old v2.40.1 .agy-staged while v2.40.1 is still running (exact real-world state!)
+	var installerRan atomic.Bool
+	var launchedWithPatchedV241 atomic.Bool
+	var gotInstallerArgs []string
+
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:          asarPath,
+		BoosterURL:        "http://127.0.0.1:18990",
+		PendingUpdaterDir: pendingDir,
+		IsAppRunning:      appRunning.Load,
+		IsUpdaterRunning:  func() bool { return false },
+		StopUIWindow: func(ctx context.Context) error {
+			appRunning.Store(false)
+			return nil
+		},
+		RunUpdateInstaller: func(ctx context.Context, exePath string, args ...string) error {
+			if appRunning.Load() {
+				t.Fatal("installer ran while Antigravity was still marked running")
+			}
+			gotInstallerArgs = append([]string(nil), args...)
+			installerRan.Store(true)
+			// Simulate NSIS silent extraction overwriting app.asar with clean v2.41.1
+			return os.WriteFile(asarPath, newV241Clean, 0o644)
+		},
+		StartUIWindow: func(ctx context.Context) error {
+			// CRITICAL: BEFORE Antigravity.exe starts, app.asar MUST already be v2.41.1 + ObserverVersion=7!
+			pl, err := uisync.ReadAsarFile(asarPath, "dist/preload.js")
+			if err != nil {
+				t.Fatalf("read preload before launch: %v", err)
+			}
+			s := string(pl)
+			if !strings.Contains(s, `VERSION = "2.41.1"`) {
+				t.Fatalf("CRITICAL REGRESSION: old v2.40.1 .agy-staged overwrote newly installed v2.41.1 app.asar! preload:\n%s", s)
+			}
+			if !strings.Contains(s, uisync.BridgeMarker) || !strings.Contains(s, "__agyUiSyncVer=7") {
+				t.Fatalf("CRITICAL: v2.41.1 app.asar was NOT patched before StartUIWindow launched Antigravity.exe! preload:\n%s", s)
+			}
+			appRunning.Store(true)
+			launchedWithPatchedV241.Store(true)
+			return nil
+		},
+	})
+
+	// Stage v2.40.1 while running first
+	st0, err := mgr.EnsureBridge()
+	if err != nil || !st0.StagedReady {
+		t.Fatalf("expected initial v2.40.1 staged ready while running, got %+v err=%v", st0, err)
+	}
+
+	// Trigger ActivateNow: must stop v2.40.1 -> run --updated /S -> refresh .bak to v2.41.1 & patch v2.41.1 -> launch v2.41.1!
+	stFinal, err := mgr.ActivateNow(context.Background())
+	if err != nil {
+		t.Fatalf("ActivateNow failed: %v", err)
+	}
+	if !installerRan.Load() || !launchedWithPatchedV241.Load() {
+		t.Fatalf("expected installerRan && launchedWithPatchedV241, got installer=%v launched=%v", installerRan.Load(), launchedWithPatchedV241.Load())
+	}
+	if strings.Join(gotInstallerArgs, " ") != "--updated /S" {
+		t.Fatalf("expected silent non-force-run NSIS flags [--updated /S], got %v", gotInstallerArgs)
+	}
+	if !stFinal.AsarPatched || stFinal.StagedReady {
+		t.Fatalf("expected final status AsarPatched=true StagedReady=false, got %+v", stFinal)
+	}
+	bakBytes, err := os.ReadFile(asarPath + ".agy-orig.bak")
+	if err != nil || !bytes.Equal(bakBytes, newV241Clean) {
+		t.Fatal("expected .agy-orig.bak refreshed to clean v2.41.1 app.asar")
+	}
+	if _, err := os.Stat(filepath.Join(pendingDir, "update-info.json")); !os.IsNotExist(err) {
+		t.Fatal("expected pending update-info.json cleaned up after successful install")
+	}
+}
+
+func TestBridgeManager_WatcherSkipsEnsureBridgeWhileNSISUpdaterRunning(t *testing.T) {
+	tmp := t.TempDir()
+	asarPath := filepath.Join(tmp, "app.asar")
+	orig := buildMockAsar(t, map[string]string{"dist/preload.js": `const V = 1;`})
+	if err := os.WriteFile(asarPath, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var updaterAlive atomic.Bool
+	updaterAlive.Store(true)
+
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:         asarPath,
+		BoosterURL:       "http://127.0.0.1:18990",
+		IsAppRunning:     func() bool { return false },
+		IsUpdaterRunning: updaterAlive.Load,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.RunAutoApplyWatcher(ctx)
+	}()
+
+	time.Sleep(1500 * time.Millisecond)
+	if st := mgr.Status(); st.AsarPatched {
+		cancel()
+		<-done
+		t.Fatal("expected RunAutoApplyWatcher NOT to patch app.asar while NSIS updater is running")
+	}
+
+	// Rewrite app.asar (simulating NSIS finishing extraction) and clear updaterAlive
+	updated := buildMockAsar(t, map[string]string{"dist/preload.js": `const V = 2;`})
+	_ = os.WriteFile(asarPath, updated, 0o644)
+	_ = os.Chtimes(asarPath, time.Now().Add(2*time.Second), time.Now().Add(2*time.Second))
+	updaterAlive.Store(false)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.Status().AsarPatched {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !mgr.Status().AsarPatched {
+		t.Fatal("expected RunAutoApplyWatcher to automatically patch app.asar once NSIS updater exits")
+	}
+}
+
+func TestPreflight_ExtractedAntigravityV2411Compatibility(t *testing.T) {
+	scratchV2411 := strings.TrimSpace(os.Getenv("AGY_PREFLIGHT_EXTRACTED_DIR"))
+	if scratchV2411 == "" {
+		t.Skip("AGY_PREFLIGHT_EXTRACTED_DIR not set")
+	}
+	lsPath := filepath.Join(scratchV2411, "resources", "bin", "language_server.exe")
+	srcAsar := filepath.Join(scratchV2411, "resources", "app.asar")
+	if _, err := os.Stat(lsPath); err != nil {
+		t.Skip("extracted binary not present at AGY_PREFLIGHT_EXTRACTED_DIR")
+	}
+	creds, err := pecred.ExtractFromFile(lsPath)
+	if err != nil {
+		t.Fatalf("pecred.ExtractFromFile failed on extracted language_server.exe: %v", err)
+	}
+	if len(creds.ClientID) != 73 || !strings.HasPrefix(creds.ClientSecret, "GOCSPX-") {
+		t.Fatalf("unexpected credentials shape: %+v", creds)
+	}
+
+	tmp := t.TempDir()
+	testAsar := filepath.Join(tmp, "app.asar")
+	rawAsar, err := os.ReadFile(srcAsar)
+	if err != nil {
+		t.Fatalf("read extracted app.asar: %v", err)
+	}
+	if err := os.WriteFile(testAsar, rawAsar, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:     testAsar,
+		BoosterURL:   "http://127.0.0.1:18990",
+		IsAppRunning: func() bool { return false },
+	})
+	st, err := mgr.EnsureBridge()
+	if err != nil || !st.AsarPatched {
+		t.Fatalf("BridgeManager.EnsureBridge failed on extracted app.asar: st=%+v err=%v", st, err)
+	}
+	pl, err := uisync.ReadAsarFile(testAsar, "dist/preload.js")
+	if err != nil || !strings.Contains(string(pl), "__agyUiSyncVer=7") {
+		t.Fatalf("expected patched dist/preload.js readable with ObserverVersion=7, err=%v", err)
+	}
+
+	realPendingDir := uisync.DefaultPendingUpdaterDir()
+	if realPendingDir != "" {
+		if _, pErr := os.Stat(filepath.Join(realPendingDir, "update-info.json")); pErr == nil {
+			if got := uisync.ResolvePendingUpdateInstaller(realPendingDir); got == "" {
+				t.Fatal("expected ResolvePendingUpdateInstaller to validate SHA-512 of pending Antigravity-x64.exe")
+			}
+		}
+	}
+}
+
+
 

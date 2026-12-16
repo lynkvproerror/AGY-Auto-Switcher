@@ -11,6 +11,7 @@ import (
 type SyncEvent struct {
 	Seq             uint64    `json:"seq"`
 	Email           string    `json:"email"`
+	ProxyOverride   bool      `json:"proxy_override,omitempty"`
 	ObserverVersion int       `json:"observer_ver,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -20,6 +21,7 @@ type Hub struct {
 	mu            sync.Mutex
 	seq           uint64
 	lastEmail     string
+	proxyOverride bool
 	updatedAt     time.Time
 	notifyCh      chan struct{}
 	activeWaiters int
@@ -84,6 +86,12 @@ func (h *Hub) SeedEmail(email string) {
 
 // Notify advances the monotonic sequence counter and immediately wakes all waiting UI listeners.
 func (h *Hub) Notify(email string) {
+	h.NotifyWithOverride(email, false)
+}
+
+// NotifyWithOverride wakes all waiting UI listeners and communicates whether email is currently active via
+// per-step CloudCode proxy override (before deferred WinCred commit completes).
+func (h *Hub) NotifyWithOverride(email string, proxyOverride bool) {
 	if h == nil {
 		return
 	}
@@ -94,6 +102,7 @@ func (h *Hub) Notify(email string) {
 	if norm != "" || h.lastEmail == "" {
 		h.lastEmail = norm
 	}
+	h.proxyOverride = proxyOverride
 	oldCh := h.notifyCh
 	h.notifyCh = make(chan struct{})
 	h.mu.Unlock()
@@ -110,6 +119,7 @@ func (h *Hub) Current() SyncEvent {
 	return SyncEvent{
 		Seq:             h.seq,
 		Email:           h.lastEmail,
+		ProxyOverride:   h.proxyOverride,
 		ObserverVersion: ObserverVersion,
 		UpdatedAt:       h.updatedAt,
 	}
@@ -152,7 +162,7 @@ func (h *Hub) Wait(ctx context.Context, sinceSeq uint64, timeout time.Duration) 
 	h.mu.Lock()
 	h.lastSeenAt = time.Now().UTC()
 	if h.seq > 0 && h.seq != sinceSeq && (sinceSeq > 0 || h.lastEmail != "") {
-		ev := SyncEvent{Seq: h.seq, Email: h.lastEmail, ObserverVersion: ObserverVersion, UpdatedAt: h.updatedAt}
+		ev := SyncEvent{Seq: h.seq, Email: h.lastEmail, ProxyOverride: h.proxyOverride, ObserverVersion: ObserverVersion, UpdatedAt: h.updatedAt}
 		h.mu.Unlock()
 		return ev
 	}

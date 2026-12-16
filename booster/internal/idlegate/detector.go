@@ -25,6 +25,7 @@ type State struct {
 	ActiveSubagentCount int       `json:"active_subagent_count"`
 	ActiveTurnCount     int       `json:"active_turn_count"`
 	ActiveStepCount     int       `json:"active_step_count,omitempty"`
+	ActiveTitles        []string  `json:"active_titles,omitempty"`
 	TurnSource          string    `json:"turn_source,omitempty"`
 	QuotaStalled        bool      `json:"quota_stalled,omitempty"`
 	QuotaStalledAt      time.Time `json:"quota_stalled_at,omitempty"`
@@ -46,6 +47,9 @@ type DetailedTurnQuerier func(freshSince time.Time) (rootCount int, subagentCoun
 // DetailedTurnStepQuerier returns separate root agent count, child subagent count, summed live step count, and source identifier.
 type DetailedTurnStepQuerier func(freshSince time.Time) (rootCount int, subagentCount int, stepCount int, source string, err error)
 
+// DetailedTurnStepTitleQuerier returns root agent count, subagent count, summed step count, active root conversation titles, and source identifier.
+type DetailedTurnStepTitleQuerier func(freshSince time.Time) (rootCount int, subagentCount int, stepCount int, titles []string, source string, err error)
+
 // MidTurnChecker reports conversations currently in a brief pause between tool completion and next planner step.
 type MidTurnChecker func(now time.Time) (int, error)
 
@@ -63,6 +67,7 @@ type Detector struct {
 	scanProcs            ProcessScanner
 	queryDetailed        DetailedTurnQuerier
 	queryDetailedSteps   DetailedTurnStepQuerier
+	queryDetailedTitles  DetailedTurnStepTitleQuerier
 	midTurnCheck         MidTurnChecker
 	quotaStalledCheck    QuotaStalledChecker
 	quotaStalledDetailed QuotaStalledDetailedChecker
@@ -87,6 +92,7 @@ func WithTurnQuerier(fn TurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
+			d.queryDetailedTitles = nil
 			d.queryDetailedSteps = nil
 			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
 				n, err := fn(cutoff)
@@ -101,6 +107,7 @@ func WithHybridTurnQuerier(fn HybridTurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
+			d.queryDetailedTitles = nil
 			d.queryDetailedSteps = nil
 			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
 				n, src, err := fn(cutoff)
@@ -115,6 +122,7 @@ func WithDetailedTurnQuerier(fn DetailedTurnQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
+			d.queryDetailedTitles = nil
 			d.queryDetailedSteps = nil
 			d.queryDetailed = fn
 		}
@@ -126,9 +134,28 @@ func WithDetailedTurnStepQuerier(fn DetailedTurnStepQuerier) DetectorOption {
 	return func(d *Detector) {
 		if fn != nil {
 			d.customTurnQuerier = true
+			d.queryDetailedTitles = nil
 			d.queryDetailedSteps = fn
 			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
 				r, s, _, src, err := fn(cutoff)
+				return r, s, src, err
+			}
+		}
+	}
+}
+
+// WithDetailedTurnStepTitleQuerier injects a turn querier reporting root agent, subagent, step counts, and active root titles.
+func WithDetailedTurnStepTitleQuerier(fn DetailedTurnStepTitleQuerier) DetectorOption {
+	return func(d *Detector) {
+		if fn != nil {
+			d.customTurnQuerier = true
+			d.queryDetailedTitles = fn
+			d.queryDetailedSteps = func(cutoff time.Time) (int, int, int, string, error) {
+				r, s, st, _, src, err := fn(cutoff)
+				return r, s, st, src, err
+			}
+			d.queryDetailed = func(cutoff time.Time) (int, int, string, error) {
+				r, s, _, _, src, err := fn(cutoff)
 				return r, s, src, err
 			}
 		}
@@ -185,6 +212,7 @@ func NewDetector(opts ...DetectorOption) *Detector {
 		scanProcs:            defaultScanProcesses,
 		queryDetailed:        defaultQueryDetailedLiveTurns,
 		queryDetailedSteps:   defaultQueryDetailedLiveTurnsAndSteps,
+		queryDetailedTitles:  defaultQueryDetailedLiveTurnsStepsAndTitles,
 		midTurnCheck:         defaultQueryMidTurnTurns,
 		quotaStalledCheck:    defaultQueryQuotaStalled,
 		quotaStalledDetailed: defaultQueryQuotaStalledDetailed,
@@ -220,7 +248,25 @@ func (d *Detector) Probe() State {
 		}
 	}
 
-	if d.queryDetailedSteps != nil {
+	if d.queryDetailedTitles != nil {
+		cutoff := now.UTC().Add(-d.turnFreshWindow)
+		if roots, subs, steps, titles, src, err := d.queryDetailedTitles(cutoff); err == nil {
+			state.TurnSource = src
+			if roots > 0 {
+				state.ActiveAgentCount = roots
+			}
+			if subs > 0 {
+				state.ActiveSubagentCount = subs
+			}
+			if steps > 0 {
+				state.ActiveStepCount = steps
+			}
+			if len(titles) > 0 {
+				state.ActiveTitles = titles
+			}
+			state.ActiveTurnCount = state.ActiveAgentCount + state.ActiveSubagentCount
+		}
+	} else if d.queryDetailedSteps != nil {
 		cutoff := now.UTC().Add(-d.turnFreshWindow)
 		if roots, subs, steps, src, err := d.queryDetailedSteps(cutoff); err == nil {
 			state.TurnSource = src

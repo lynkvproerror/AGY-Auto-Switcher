@@ -23,12 +23,16 @@ import (
 )
 
 const (
-	createNewProcessGroup  = 0x00000200
-	detachedProcess        = 0x00000008
-	createBreakawayFromJob = 0x01000000
-	th32csSnapProcessWd    = 0x00000002
-	processTerminateWd     = 0x0001
-	processSyncWd          = 0x00100000
+	createNewProcessGroup          = 0x00000200
+	detachedProcess                = 0x00000008
+	createBreakawayFromJob         = 0x01000000
+	th32csSnapProcessWd            = 0x00000002
+	processTerminateWd             = 0x0001
+	processSyncWd                  = 0x00100000
+	defaultWatchdogPollInterval    = 350 * time.Millisecond
+	defaultWatchdogDeadConfirms    = 2
+	defaultWatchdogMinBackoff      = 400 * time.Millisecond
+	defaultWedgedTCPProbeThreshold = 85 // ~30s total wedged-socket tolerance at 350ms probes
 )
 
 var (
@@ -286,9 +290,9 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 	selfPID := uint32(os.Getpid())
 	tcpUnreachableStreak := 0
 	res := watchdog.Run(ctx, watchdog.Config{
-		Interval:     3 * time.Second,
-		DeadConfirms: 2,
-		MinBackoff:   2 * time.Second,
+		Interval:     defaultWatchdogPollInterval,
+		DeadConfirms: defaultWatchdogDeadConfirms,
+		MinBackoff:   defaultWatchdogMinBackoff,
 		MaxBackoff:   60 * time.Second,
 		HealthyReset: 120 * time.Second,
 		DaemonAlive: func() bool {
@@ -297,12 +301,12 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 				return false
 			}
 			if port > 0 {
-				if probeLocalTCPPort(port, 750*time.Millisecond) {
+				if probeLocalTCPPort(port, 500*time.Millisecond) {
 					tcpUnreachableStreak = 0
 					return true
 				}
 				tcpUnreachableStreak++
-				if tcpUnreachableStreak >= 10 {
+				if tcpUnreachableStreak >= defaultWedgedTCPProbeThreshold {
 					killed := terminateWedgedPeerProcesses(selfExe, selfPID)
 					lg.Logf("daemon mutex held but TCP 127.0.0.1:%d unreachable for %d probes -> terminated %d wedged process(es)", port, tcpUnreachableStreak, killed)
 					tcpUnreachableStreak = 0

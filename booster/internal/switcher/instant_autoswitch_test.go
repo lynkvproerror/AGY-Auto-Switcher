@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1318,5 +1319,207 @@ func TestEngine_PostSwitchStaleQuotaStallDoesNotChainSwitchesAndAutoSwitchYields
 	mu.Unlock()
 	if finalActive != "backup2@example.com" || len(finalSwaps) != 2 {
 		t.Fatalf("expected exactly 2 total hot-swaps ([backup1 backup2]) with TriggerAutoSwitch yielding to completed manual switch, got active=%q swaps=%v", finalActive, finalSwaps)
+	}
+}
+
+func TestPendingSwitch_DynamicCountersTimelineCancelQueueAndLiveQuotaRefresh(t *testing.T) {
+	var mu sync.Mutex
+	activeEmail := "cur@example.com"
+	liveAgents := 4
+	liveSubs := 3
+	countingActiveFetches := false
+	quotaFetchCalls := 0
+
+	qSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isActiveTok := strings.Contains(r.Header.Get("Authorization"), "tok-cur@example.com")
+		switch {
+		case strings.Contains(r.URL.Path, "loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "proj-1",
+				"currentTier":             map[string]any{"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+			})
+		case strings.Contains(r.URL.Path, "retrieveUserQuotaSummary"):
+			mu.Lock()
+			if countingActiveFetches && isActiveTok {
+				quotaFetchCalls++
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"buckets": []any{
+					map[string]any{
+						"modelId":           "gemini-2.5-pro",
+						"remainingFraction": 0.78,
+						"resetTime":         time.Now().UTC().Add(3 * time.Hour).Format(time.RFC3339),
+					},
+				},
+			})
+		case strings.Contains(r.URL.Path, "fetchAvailableModels"):
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer qSrv.Close()
+
+	tmp := t.TempDir()
+	timelineDir := filepath.Join(tmp, "timeline")
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"cur@example.com", "next@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + em, RefreshToken: "rt-" + em,
+			Expiry: time.Now().Add(time.Hour), Tier: "ULTRA", Status: "on",
+		})
+	}
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			mu.Lock()
+			a, s := liveAgents, liveSubs
+			mu.Unlock()
+			return a, s, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASPendingObs_%d`, time.Now().UnixNano()),
+		Enabled:         true,
+		ReleaseDebounce: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), qSrv.URL)
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		IdleGate:         gate,
+		TimelineDirs:     []string{timelineDir},
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			activeEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{
+				Email: em, ActiveModelPool: "gemini", ActiveModelFraction: 0.78, HasActiveModelQuota: true,
+			}
+		},
+	})
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		eng.Run(runCtx)
+	}()
+	defer func() {
+		cancelRun()
+		<-runDone
+		time.Sleep(50 * time.Millisecond)
+	}()
+
+	// 1. QueueOrExecuteManualSwitch MUST return queued=true in <400ms without blocking while 4 Agents & 3 Subagents are active!
+	t0 := time.Now()
+	qRes, queued, qErr := eng.QueueOrExecuteManualSwitch(context.Background(), "next@example.com", switcher.ManualSwitchOptions{}, 80*time.Millisecond)
+	if qErr != nil || !queued || qRes.ToEmail != "next@example.com" || time.Since(t0) > 600*time.Millisecond {
+		t.Fatalf("expected non-blocking queued=true for next@example.com, got queued=%v res=%+v err=%v dur=%v", queued, qRes, qErr, time.Since(t0))
+	}
+
+	st1 := eng.Status()
+	if st1.State != switcher.StateWaitingIdle || st1.PendingTargetEmail != "next@example.com" || st1.PendingMode != "manual" || st1.WaitingSince.IsZero() {
+		t.Fatalf("expected WAITING_IDLE with PendingTargetEmail=next@example.com PendingMode=manual, got state=%q target=%q mode=%q since=%v", st1.State, st1.PendingTargetEmail, st1.PendingMode, st1.WaitingSince)
+	}
+	if !strings.Contains(st1.StatusMessage, "4 Agent, 3 Subagent") {
+		t.Fatalf("expected initial 4 Agent, 3 Subagent in StatusMessage, got %q", st1.StatusMessage)
+	}
+
+	// 2. When active turns drop to 2 Agent, 1 Subagent, StatusMessage MUST dynamically update AND Engine.Run MUST still refresh active quota!
+	mu.Lock()
+	countingActiveFetches = true
+	quotaFetchCalls = 0
+	liveAgents = 2
+	liveSubs = 1
+	mu.Unlock()
+
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	sawDynamicMsg := false
+	for time.Now().Before(deadline) {
+		stNow := eng.Status()
+		if strings.Contains(stNow.StatusMessage, "2 Agent, 1 Subagent") {
+			sawDynamicMsg = true
+		}
+		mu.Lock()
+		fetches := quotaFetchCalls
+		mu.Unlock()
+		if sawDynamicMsg && fetches > 0 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !sawDynamicMsg {
+		t.Fatalf("expected StatusMessage to dynamically update to 2 Agent, 1 Subagent, got %q", eng.Status().StatusMessage)
+	}
+	mu.Lock()
+	gotFetches := quotaFetchCalls
+	mu.Unlock()
+	if gotFetches == 0 {
+		t.Fatal("expected Engine.Run to keep polling active account Cloud Code quota while in WAITING_IDLE")
+	}
+
+	// 3. CancelPendingManualSwitch MUST cancel the queued manual switch cleanly and restore StateIdle + log WAIT_IDLE_START & WAIT_IDLE_CANCEL!
+	if !eng.CancelPendingManualSwitch() {
+		t.Fatal("expected CancelPendingManualSwitch()=true while manual switch is waiting")
+	}
+	time.Sleep(90 * time.Millisecond)
+	stAfterCancel := eng.Status()
+	if stAfterCancel.State != switcher.StateIdle || stAfterCancel.PendingTargetEmail != "" || stAfterCancel.PendingMode != "" {
+		t.Fatalf("expected clean StateIdle after CancelPendingManualSwitch, got state=%q target=%q mode=%q msg=%q", stAfterCancel.State, stAfterCancel.PendingTargetEmail, stAfterCancel.PendingMode, stAfterCancel.StatusMessage)
+	}
+
+	entries, _ := os.ReadDir(timelineDir)
+	var logContent string
+	for _, ent := range entries {
+		raw, _ := os.ReadFile(filepath.Join(timelineDir, ent.Name()))
+		logContent += string(raw)
+	}
+	if !strings.Contains(logContent, "WAIT_IDLE_START") || !strings.Contains(logContent, "WAIT_IDLE_CANCEL") {
+		t.Fatalf("expected switch_timeline log to record WAIT_IDLE_START and WAIT_IDLE_CANCEL, got:\n%s", logContent)
+	}
+
+	// 4. Re-queue and let turns finish -> switch MUST auto-complete and clear pending metadata!
+	_, queued2, qErr2 := eng.QueueOrExecuteManualSwitch(context.Background(), "next@example.com", switcher.ManualSwitchOptions{}, 60*time.Millisecond)
+	if qErr2 != nil || !queued2 {
+		t.Fatalf("expected second queue=true, got queued=%v err=%v", queued2, qErr2)
+	}
+	mu.Lock()
+	liveAgents = 0
+	liveSubs = 0
+	mu.Unlock()
+
+	doneDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(doneDeadline) {
+		mu.Lock()
+		curAct := activeEmail
+		mu.Unlock()
+		if curAct == "next@example.com" && eng.Status().State == switcher.StateIdle {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	mu.Lock()
+	finalEmail := activeEmail
+	mu.Unlock()
+	stFinal := eng.Status()
+	if finalEmail != "next@example.com" || stFinal.PendingTargetEmail != "" || stFinal.PendingMode != "" {
+		t.Fatalf("expected queued switch to complete to next@example.com and clear pending fields, got active=%q state=%q pending=%q", finalEmail, stFinal.State, stFinal.PendingTargetEmail)
 	}
 }

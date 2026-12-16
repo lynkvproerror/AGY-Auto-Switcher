@@ -2528,6 +2528,78 @@ func TestBridgeManager_ActivateNowShieldsAgainstConcurrentAutoApplyWatcher(t *te
 	}
 }
 
+func TestObserverV9_ProxyEmailOverrideRewritesGetUserStatusAcrossFetchWsAndJsonParse(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	if uisync.ObserverVersion < 9 {
+		t.Fatalf("expected ObserverVersion >= 9, got %d", uisync.ObserverVersion)
+	}
+
+	obsJS := uisync.RenderMainWorldObserverJS()
+	script := `
+const assert = require('assert');
+const synced = [];
+const win = {
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  __agyEnsureOnboardingSync: async (em) => { synced.push(em || ''); },
+  fetch: async (url) => {
+    if (String(url).includes('/api/ui-sync/status')) {
+      return new Response(JSON.stringify({ email: 'proxy-b@example.com', proxy_override: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({
+      userStatus: { email: 'stale-authclient-a@example.com', planStatus: { availablePromptCredits: 500 } },
+    }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  },
+  setInterval: () => 1,
+  clearInterval: () => {},
+  addEventListener: () => {},
+};
+globalThis.window = win;
+globalThis.Response = Response;
+
+` + obsJS + `
+
+(async () => {
+  assert.strictEqual(win.__agyUiSyncVer, 9);
+  win.__agySetProxyEmail('proxy-b@example.com');
+
+  // 1. Fetch /GetUserStatus JSON must rewrite userStatus.email to proxy-b@example.com
+  const res = await win.fetch('http://127.0.0.1:64239/exa.language_server_pb.LanguageServerService/GetUserStatus', { method: 'POST' });
+  const data = await res.json();
+  assert.strictEqual(data.userStatus.email, 'proxy-b@example.com');
+  assert.strictEqual(synced[synced.length - 1], 'proxy-b@example.com');
+
+  // 2. JSON.parse of WebSocket data frame containing stale userStatus.email must rewrite to proxy-b@example.com
+  const wsFrame = JSON.parse(JSON.stringify({
+    streamId: 'st-1',
+    type: 'data',
+    data: JSON.stringify({ userStatus: { email: 'stale-authclient-a@example.com' } }),
+  }));
+  const inner = JSON.parse(wsFrame.data);
+  assert.strictEqual(inner.userStatus.email, 'proxy-b@example.com');
+
+  // 3. Clearing proxy override restores native GetUserStatus email untouched
+  win.__agySetProxyEmail('');
+  const resNative = await win.fetch('http://127.0.0.1:64239/exa.language_server_pb.LanguageServerService/GetUserStatus', { method: 'POST' });
+  const dataNative = await resNative.json();
+  assert.strictEqual(dataNative.userStatus.email, 'stale-authclient-a@example.com');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	cmd := exec.Command("node", "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ObserverVersion=9 node VM verification failed: %v\n%s", err, string(out))
+	}
+}
+
+
 
 
 

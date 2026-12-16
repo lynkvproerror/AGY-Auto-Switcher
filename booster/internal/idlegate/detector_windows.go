@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -461,6 +462,10 @@ func defaultQueryDetailedLiveTurnsAndSteps(freshSince time.Time) (int, int, int,
 	return QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB(defaultDaemonDir(), defaultConversationDBPath(), isLanguageServerProcessAliveWin32, time.Now().UTC(), freshSince, defaultQueryRunningTurns)
 }
 
+func defaultQueryDetailedLiveTurnsStepsAndTitles(freshSince time.Time) (int, int, int, []string, string, error) {
+	return QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB(defaultDaemonDir(), defaultConversationDBPath(), isLanguageServerProcessAliveWin32, time.Now().UTC(), freshSince, defaultQueryRunningTurns)
+}
+
 func defaultQueryRunningTurns(freshSince time.Time) (int, error) {
 	dbPath := defaultConversationDBPath()
 	if dbPath == "" {
@@ -586,15 +591,27 @@ func QueryNotFullyIdleSummaryRows(dbPath string) ([]NotFullyIdleSummaryRow, erro
 
 	_, _, _ = procSQLiteBusyTimeout.Call(db, 200)
 
-	fullQuery := []byte("SELECT conversation_id, parent_conversation_id, nesting_depth, status, last_modified_time FROM conversation_summaries WHERE not_fully_idle != 0 AND killed = 0\x00")
+	titledQuery := []byte("SELECT conversation_id, parent_conversation_id, nesting_depth, status, last_modified_time, title FROM conversation_summaries WHERE not_fully_idle != 0 AND killed = 0\x00")
+	hasTitleCol := true
 	var stmt uintptr
 	rc, _, _ = procSQLitePrepareV2.Call(
 		db,
-		uintptr(unsafe.Pointer(&fullQuery[0])),
-		uintptr(len(fullQuery)-1),
+		uintptr(unsafe.Pointer(&titledQuery[0])),
+		uintptr(len(titledQuery)-1),
 		uintptr(unsafe.Pointer(&stmt)),
 		0,
 	)
+	if rc != sqliteOK || stmt == 0 {
+		hasTitleCol = false
+		fullQuery := []byte("SELECT conversation_id, parent_conversation_id, nesting_depth, status, last_modified_time FROM conversation_summaries WHERE not_fully_idle != 0 AND killed = 0\x00")
+		rc, _, _ = procSQLitePrepareV2.Call(
+			db,
+			uintptr(unsafe.Pointer(&fullQuery[0])),
+			uintptr(len(fullQuery)-1),
+			uintptr(unsafe.Pointer(&stmt)),
+			0,
+		)
+	}
 	if rc != sqliteOK || stmt == 0 {
 		minQuery := []byte("SELECT conversation_id, '', 0, status, last_modified_time FROM conversation_summaries WHERE not_fully_idle != 0 AND killed = 0\x00")
 		rc, _, _ = procSQLitePrepareV2.Call(
@@ -629,12 +646,17 @@ func QueryNotFullyIdleSummaryRows(dbPath string) ([]NotFullyIdleSummaryRow, erro
 			continue
 		}
 		depth, _ := strconv.Atoi(readCol(2))
+		var title string
+		if hasTitleCol {
+			title = readCol(5)
+		}
 		rows = append(rows, NotFullyIdleSummaryRow{
 			ConversationID:       cid,
 			ParentConversationID: readCol(1),
 			NestingDepth:         depth,
 			Status:               readCol(3),
 			LastModifiedTime:     readCol(4),
+			Title:                title,
 		})
 	}
 	return rows, nil
@@ -648,11 +670,14 @@ func cStringToString(ptr uintptr) string {
 	if n == 0 {
 		return ""
 	}
-	if n > 128 {
-		n = 128
+	if n > 256 {
+		n = 256
 	}
 	buf := make([]byte, n)
 	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), ptr, n)
+	for len(buf) > 0 && !utf8.Valid(buf) {
+		buf = buf[:len(buf)-1]
+	}
 	return string(buf)
 }
 

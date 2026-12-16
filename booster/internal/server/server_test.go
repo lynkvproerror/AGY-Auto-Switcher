@@ -452,8 +452,8 @@ func TestControlCenterUI_UnifiedRefreshButton(t *testing.T) {
 	_ = resp.Body.Close()
 	html := buf.String()
 
-	if !strings.Contains(html, "🔄 Cập nhật toàn bộ") {
-		t.Fatal("expected Control Center UI to display renamed unified button '🔄 Cập nhật toàn bộ'")
+	if !strings.Contains(html, "🔄 Làm mới") {
+		t.Fatal("expected Control Center UI to display compact unified button '🔄 Làm mới'")
 	}
 	for _, removed := range []string{
 		"🩺 Kiểm tra Token",
@@ -1296,7 +1296,7 @@ func TestControlCenterUI_IntuitiveHeroCardsAndAutoSave(t *testing.T) {
 		`class="switch-tile"`,
 		`id="btnThrDec"`,
 		`id="btnThrInc"`,
-		`setThresholdPreset(`,
+		`stepThreshold(`,
 		`:focus-visible`,
 	} {
 		if !strings.Contains(html, required) {
@@ -2062,7 +2062,7 @@ func TestSwitcherConfigAPI_AndControlCenterUI_SeparateWeeklyAndHourlyQuotaThresh
 		`id="cfgWeeklyThresholdPct"`,
 		`id="btnWeeklyThrDec"`,
 		`id="btnWeeklyThrInc"`,
-		`setWeeklyThresholdPreset(`,
+		`stepWeeklyThreshold(`,
 		`weekly_quota_threshold:`,
 		`Giờ (5h)`,
 		`Tuần ≤`,
@@ -2514,28 +2514,30 @@ func TestControlCenterUI_HeadlessChromiumDOM_PresetsSteppersRaceAndViewportWrap(
 	`, &wrapCheck); err != nil {
 		t.Fatalf("eval wrapCheck: %v", err)
 	}
-	if !wrapCheck.Wrapped || wrapCheck.Clipped {
-		t.Fatalf("expected .cfg-param-bar controls to wrap onto rows cleanly at 680px without clipping, got %+v", wrapCheck)
+	if wrapCheck.Clipped {
+		t.Fatalf("expected .cfg-param-bar controls to fit cleanly at 680px without horizontal clipping, got %+v", wrapCheck)
 	}
 	_, _ = cdp.call("Emulation.clearDeviceMetricsOverride", map[string]any{})
 
-	// Click preset buttons in real DOM: setWeeklyThresholdPreset(1) & setThresholdPreset(15)
-	var afterPresets struct {
-		SaveBadge string `json:"saveBadge"`
-		FhActive  bool   `json:"fhActive"`
-		WkActive  bool   `json:"wkActive"`
+	// Click stepper buttons in real DOM: #btnThrInc (+2%) & #btnWeeklyThrDec (-1%)
+	var afterSteppers struct {
+		SaveBadge string  `json:"saveBadge"`
+		FhVal     float64 `json:"fhVal"`
+		WkVal     float64 `json:"wkVal"`
 	}
 	if err := cdp.evalJSON(`
 		return new Promise(resolve => {
-			document.querySelector('.preset-chip[data-pct="15"]').click();
-			document.querySelector('.preset-chip[data-weekly-pct="1"]').click();
+			document.getElementById('cfgThresholdPct').value = '13';
+			document.getElementById('btnThrInc').click();
+			document.getElementById('cfgWeeklyThresholdPct').value = '2';
+			document.getElementById('btnWeeklyThrDec').click();
 			const check = () => {
 				const b = document.getElementById('cfgSaveStateBadge').textContent;
-				if (b.includes('Giờ 5h ≤ 15%') && b.includes('Tuần ≤ 1%')) {
+				if (b.includes('15%') && b.includes('1%')) {
 					resolve({
 						saveBadge: b,
-						fhActive: document.querySelector('.preset-chip[data-pct="15"]').classList.contains('active'),
-						wkActive: document.querySelector('.preset-chip[data-weekly-pct="1"]').classList.contains('active')
+						fhVal: parseFloat(document.getElementById('cfgThresholdPct').value),
+						wkVal: parseFloat(document.getElementById('cfgWeeklyThresholdPct').value)
 					});
 				} else {
 					setTimeout(check, 30);
@@ -2543,11 +2545,11 @@ func TestControlCenterUI_HeadlessChromiumDOM_PresetsSteppersRaceAndViewportWrap(
 			};
 			check();
 		});
-	`, &afterPresets); err != nil {
-		t.Fatalf("preset click DOM eval failed: %v", err)
+	`, &afterSteppers); err != nil {
+		t.Fatalf("stepper click DOM eval failed: %v", err)
 	}
-	if !afterPresets.FhActive || !afterPresets.WkActive {
-		t.Fatalf("expected 15%% 5h & 1%% Weekly preset chips to have .active class, got %+v", afterPresets)
+	if afterSteppers.FhVal != 15 || afterSteppers.WkVal != 1 {
+		t.Fatalf("expected 15%% 5h & 1%% Weekly values after stepper clicks, got %+v", afterSteppers)
 	}
 	gotCfg := cfgStore.Get()
 	if math.Abs(gotCfg.QuotaThreshold-0.15) > 1e-9 || math.Abs(gotCfg.WeeklyQuotaThreshold-0.01) > 1e-9 {
@@ -3664,4 +3666,510 @@ func TestServer_SwitcherConfigAndToggleAccount_Use25MinuteEvacuationBudget(t *te
 		}
 	})
 }
+
+func TestServer_MinimalistControlCenterUI(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "active@example.com", AccessToken: "tok-a", RefreshToken: "rt-a",
+		Expiry: time.Now().Add(time.Hour), Tier: "ULTRA", Status: "on",
+	})
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "active@example.com", Tier: "ULTRA", WeeklyFraction: 0.88, FiveHourFraction: 0.95})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "active@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	_ = resp.Body.Close()
+	html := buf.String()
+
+	// Static structural assertions across all 4 simplified areas (AC-1..AC-4)
+	for _, mustContain := range []string{
+		`id="btnAddAccountDrawer"`,
+		`Thêm tài khoản`,
+		`⚡ Đổi ngay`,
+		`🔄 Làm mới`,
+		`class="sys-strip"`,
+		`Cùng Win`,
+	} {
+		if !strings.Contains(html, mustContain) {
+			t.Fatalf("expected minimalist Control Center HTML to contain %q", mustContain)
+		}
+	}
+	for _, mustNotContain := range []string{
+		`class="preset-chip"`,
+		`class="st-sub"`,
+		`Điều phối tài khoản Antigravity tự động · Đổi mượt không ngắt phiên làm việc`,
+		`⚡ Chuyển thông minh ngay`,
+	} {
+		if strings.Contains(html, mustNotContain) {
+			t.Fatalf("expected cluttered UI element/copy %q removed from minimalist Control Center HTML", mustNotContain)
+		}
+	}
+
+	browserBin := findHeadlessChromiumBinary()
+	if browserBin == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	userDataDir, err := os.MkdirTemp("", "agy-minimalist-ui-dom-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cdp *miniCDPConn
+	cmd := exec.CommandContext(ctx, browserBin,
+		"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+		"--disable-extensions", "--window-size=1180,820", "--remote-debugging-port=0",
+		"--user-data-dir="+userDataDir, ts.URL+"/",
+	)
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(userDataDir)
+		t.Fatalf("launch headless browser: %v", err)
+	}
+	defer func() {
+		if cdp != nil {
+			_, _ = cdp.call("Browser.close", map[string]any{})
+			cdp.close()
+		}
+		if cmd.Process != nil {
+			_ = exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid)).Run()
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		for i := 0; i < 12; i++ {
+			if os.RemoveAll(userDataDir) == nil {
+				break
+			}
+			time.Sleep(60 * time.Millisecond)
+		}
+	}()
+
+	dtPortFile := filepath.Join(userDataDir, "DevToolsActivePort")
+	var cdpPort int
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, rErr := os.ReadFile(dtPortFile); rErr == nil {
+			lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+			if len(lines) >= 1 {
+				if p, pErr := strconv.Atoi(strings.TrimSpace(lines[0])); pErr == nil && p > 0 {
+					cdpPort = p
+					break
+				}
+			}
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if cdpPort == 0 {
+		t.Fatalf("missing DevToolsActivePort")
+	}
+	var pageWS string
+	for time.Now().Before(deadline) {
+		r, gErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", cdpPort))
+		if gErr == nil {
+			var targets []struct {
+				Type string `json:"type"`
+				URL  string `json:"url"`
+				WS   string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&targets)
+			_ = r.Body.Close()
+			for _, tg := range targets {
+				if tg.Type == "page" && strings.HasPrefix(tg.URL, ts.URL) && tg.WS != "" {
+					pageWS = tg.WS
+					break
+				}
+			}
+			if pageWS != "" {
+				break
+			}
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	cdp, err = dialMiniCDP(ctx, pageWS)
+	if err != nil {
+		t.Fatalf("dialMiniCDP: %v", err)
+	}
+
+	var domCheck struct {
+		PresetCount       int    `json:"presetCount"`
+		SubCopyCount      int    `json:"subCopyCount"`
+		TabsInsideDrawer  bool   `json:"tabsInsideDrawer"`
+		SaveOpacityIdle   string `json:"saveOpacityIdle"`
+		TtStateDisplay    string `json:"ttStateDisplay"`
+		DrawerOpenedOAuth bool   `json:"drawerOpenedOAuth"`
+		SwitchedToImport  bool   `json:"switchedToImport"`
+		NoHorizOverflow   bool   `json:"noHorizOverflow"`
+		AutoResumeHidden  bool   `json:"autoResumeHidden"`
+		ThreeTilesOneRow  bool   `json:"threeTilesOneRow"`
+	}
+	for i := 0; i < 35; i++ {
+		_ = cdp.evalJSON(`
+			if (typeof toggleAddAccountDrawer !== 'function' || document.readyState !== 'complete') {
+				return { tabsInsideDrawer: false };
+			}
+			const drawer = document.getElementById('toolDrawer');
+			const saveEl = document.getElementById('cfgSaveStateBadge');
+			const ttEl = document.getElementById('ttStateUltra');
+			const arTile = document.getElementById('tileAutoResume');
+			const t1 = document.getElementById('tileAutoSwitch').getBoundingClientRect();
+			const t3 = document.getElementById('tileLastMileDrain').getBoundingClientRect();
+			const addBtn = document.getElementById('btnAddAccountDrawer');
+			const idleOpacity = saveEl ? getComputedStyle(saveEl).opacity : '1';
+			if (addBtn && !drawer.classList.contains('open')) addBtn.click();
+			const openedOAuth = drawer.classList.contains('open') && document.getElementById('drawerOAuth').classList.contains('active');
+			document.getElementById('tabBtnImport').click();
+			const switchedImport = document.getElementById('drawerImport').classList.contains('active');
+			return {
+				presetCount: document.querySelectorAll('.preset-chip').length,
+				subCopyCount: document.querySelectorAll('.st-sub').length,
+				tabsInsideDrawer: !!(drawer && drawer.contains(document.getElementById('tabBtnOAuth')) && drawer.contains(document.getElementById('tabBtnImport')) && drawer.contains(document.getElementById('tabBtnScan'))),
+				saveOpacityIdle: idleOpacity,
+				ttStateDisplay: ttEl ? getComputedStyle(ttEl).display : '',
+				drawerOpenedOAuth: openedOAuth,
+				switchedToImport: switchedImport,
+				noHorizOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth + 2,
+				autoResumeHidden: !arTile || getComputedStyle(arTile).display === 'none',
+				threeTilesOneRow: Math.abs(t1.top - t3.top) < 4
+			};
+		`, &domCheck)
+		if domCheck.TabsInsideDrawer {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if domCheck.PresetCount != 0 || domCheck.SubCopyCount != 0 {
+		t.Fatalf("expected 0 preset-chip and 0 st-sub elements, got %+v", domCheck)
+	}
+	if !domCheck.AutoResumeHidden || !domCheck.ThreeTilesOneRow {
+		t.Fatalf("expected #tileAutoResume hidden and 3 visible switches on 1 row, got %+v", domCheck)
+	}
+	if !domCheck.TabsInsideDrawer || !domCheck.DrawerOpenedOAuth || !domCheck.SwitchedToImport {
+		t.Fatalf("expected unified #btnAddAccountDrawer with internal tabs switching cleanly, got %+v", domCheck)
+	}
+	if domCheck.SaveOpacityIdle != "0" || domCheck.TtStateDisplay != "none" || !domCheck.NoHorizOverflow {
+		t.Fatalf("expected quiet idle save pill (opacity 0), hidden .tt-state box, and zero overflow, got %+v", domCheck)
+	}
+}
+
+func TestServer_AsyncQueuedManualSwitchCancelAndPendingUI(t *testing.T) {
+	var mu sync.Mutex
+	activeEmail := "cur@example.com"
+	liveAgents := 3
+	liveSubs := 2
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"cur@example.com", "queued@example.com", "forced@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + em, RefreshToken: "rt-" + em,
+			Expiry: time.Now().Add(time.Hour), Tier: "ULTRA", Status: "on",
+		})
+	}
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithDetailedTurnStepTitleQuerier(func(time.Time) (int, int, int, []string, string, error) {
+			mu.Lock()
+			a, s := liveAgents, liveSubs
+			mu.Unlock()
+			var titles []string
+			if a > 0 {
+				titles = []string{"Hòa âm Thiền định", "Phối khí Jazz Ballad"}
+			}
+			return a, s, 250, titles, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASServerAsyncQueue_%d`, time.Now().UnixNano()),
+		Enabled:         true,
+		ReleaseDebounce: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		IdleGate:         gate,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			activeEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := activeEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetIdleGate(gate)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. POST /api/switcher/switch with async_when_busy=true MUST return queued=true in <500ms without blocking!
+	fastClient := &http.Client{Timeout: 3 * time.Second}
+	t0 := time.Now()
+	respQ, err := fastClient.Post(ts.URL+"/api/switcher/switch", "application/json", strings.NewReader(`{"email":"queued@example.com","async_when_busy":true}`))
+	if err != nil || respQ.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/switch async_when_busy failed: %v %v", respQ, err)
+	}
+	var qPayload struct {
+		Queued        bool   `json:"queued"`
+		ToEmail       string `json:"to_email"`
+		StatusMessage string `json:"status_message"`
+	}
+	_ = json.NewDecoder(respQ.Body).Decode(&qPayload)
+	_ = respQ.Body.Close()
+	if !qPayload.Queued || qPayload.ToEmail != "queued@example.com" || time.Since(t0) > 700*time.Millisecond {
+		t.Fatalf("expected fast queued=true response for queued@example.com, got %+v dur=%v", qPayload, time.Since(t0))
+	}
+
+	// 2. GET /api/status MUST expose idle_gate.active_titles + switcher.pending_target_email!
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %v %v", stResp, err)
+	}
+	var stData struct {
+		IdleGate struct {
+			ActiveTitles []string `json:"active_titles"`
+		} `json:"idle_gate"`
+		Switcher struct {
+			State              string `json:"state"`
+			PendingTargetEmail string `json:"pending_target_email"`
+			PendingMode        string `json:"pending_mode"`
+		} `json:"switcher"`
+	}
+	_ = json.NewDecoder(stResp.Body).Decode(&stData)
+	_ = stResp.Body.Close()
+	if stData.Switcher.State != switcher.StateWaitingIdle || stData.Switcher.PendingTargetEmail != "queued@example.com" || stData.Switcher.PendingMode != "manual" {
+		t.Fatalf("expected /api/status pending_target_email=queued@example.com in WAITING_IDLE, got %+v", stData.Switcher)
+	}
+	if len(stData.IdleGate.ActiveTitles) != 2 || stData.IdleGate.ActiveTitles[0] != "Hòa âm Thiền định" {
+		t.Fatalf("expected /api/status idle_gate.active_titles populated, got %#v", stData.IdleGate.ActiveTitles)
+	}
+
+	// 3. POST /api/switcher/cancel-wait MUST cancel the queued switch cleanly and restore IDLE!
+	respC, err := http.Post(ts.URL+"/api/switcher/cancel-wait", "application/json", strings.NewReader(`{}`))
+	if err != nil || respC.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/cancel-wait failed: %v %v", respC, err)
+	}
+	var cPayload struct {
+		Canceled bool   `json:"canceled"`
+		State    string `json:"state"`
+	}
+	_ = json.NewDecoder(respC.Body).Decode(&cPayload)
+	_ = respC.Body.Close()
+	if !cPayload.Canceled || cPayload.State != switcher.StateIdle {
+		t.Fatalf("expected canceled=true and state=IDLE, got %+v", cPayload)
+	}
+
+	// 4. Verify index.html embeds #pendingSwitchBar, cancelPendingSwitch, and forceSwitchAccount!
+	htmlResp, err := http.Get(ts.URL + "/")
+	if err != nil || htmlResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v %v", htmlResp, err)
+	}
+	rawHTML := make([]byte, 256*1024)
+	nRead, _ := htmlResp.Body.Read(rawHTML)
+	_ = htmlResp.Body.Close()
+	// Read entire body safely
+	htmlResp2, _ := http.Get(ts.URL + "/")
+	var buf strings.Builder
+	tmpBuf := make([]byte, 8192)
+	for {
+		nr, rErr := htmlResp2.Body.Read(tmpBuf)
+		if nr > 0 {
+			buf.Write(tmpBuf[:nr])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	_ = htmlResp2.Body.Close()
+	_ = nRead
+	page := buf.String()
+	for _, marker := range []string{"pendingSwitchBar", "cancelPendingSwitch", "forceSwitchAccount", "async_when_busy"} {
+		if !strings.Contains(page, marker) {
+			t.Fatalf("expected Control Center UI HTML to include %q", marker)
+		}
+	}
+}
+
+func TestServer_CloudCodeProxyMountedOnDaemonMuxAndInstantPerStepSwitch(t *testing.T) {
+	var mu sync.Mutex
+	lsEmail := "cur@example.com"
+	liveAgents := 3
+	liveSubs := 2
+	winCredWrites := 0
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "data: {\"auth\":%q,\"raw\":%s}\n\n", r.Header.Get("Authorization"), string(raw))
+	}))
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "cur@example.com", AccessToken: "tok-cur", RefreshToken: "rt-cur",
+		Expiry: time.Now().Add(time.Hour), ProjectID: "proj-cur", Tier: "ULTRA", Status: "on",
+	})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "next@example.com", AccessToken: "tok-next", RefreshToken: "rt-next",
+		Expiry: time.Now().Add(time.Hour), ProjectID: "proj-next", Tier: "ULTRA", Status: "on",
+	})
+
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			mu.Lock()
+			a, s := liveAgents, liveSubs
+			mu.Unlock()
+			return a, s, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASServerCCPA_%d`, time.Now().UnixNano()),
+		Enabled:         true,
+		ReleaseDebounce: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce()
+
+	uiHub := uisync.NewHub()
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), upstream.URL)
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:    vStore,
+		Config:   cfgStore,
+		Quotas:   qs,
+		IdleGate: gate,
+		WriteCredentials: func(vault.StoredCredential) error {
+			mu.Lock()
+			winCredWrites++
+			mu.Unlock()
+			return nil
+		},
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			mu.Lock()
+			lsEmail = target
+			mu.Unlock()
+			return target, true, nil
+		},
+		BindCloudCodeURL: func(_ context.Context, _ string) ([]uint32, error) {
+			return []uint32{53188}, nil
+		},
+		OnUISyncWithOverride: func(email string, override bool) {
+			uiHub.NotifyWithOverride(email, override)
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := lsEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	ccpaProxy := eng.AttachNewCloudCodeProxy(upstream.URL)
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetIdleGate(gate)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetUISync(uiHub, nil)
+	appSrv.SetCloudCodeProxy(ccpaProxy)
+
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+	eng.SetProxyEndpointURL(ts.URL + "/cloudcode-pa")
+
+	// 1. POST /api/switcher/switch while 3 Agents + 2 Subagents run -> instant per_step_proxy_handoff (queued=false)!
+	respSw, err := http.Post(ts.URL+"/api/switcher/switch", "application/json", strings.NewReader(`{"email":"next@example.com","async_when_busy":true}`))
+	if err != nil || respSw.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/switch failed: %v %v", respSw, err)
+	}
+	var swBody struct {
+		Queued  bool   `json:"queued"`
+		ToEmail string `json:"to_email"`
+		Reason  string `json:"reason"`
+	}
+	_ = json.NewDecoder(respSw.Body).Decode(&swBody)
+	_ = respSw.Body.Close()
+	if swBody.Queued || swBody.ToEmail != "next@example.com" || swBody.Reason != "per_step_proxy_handoff" {
+		t.Fatalf("expected instant per_step_proxy_handoff (queued=false), got %+v", swBody)
+	}
+	mu.Lock()
+	writes := winCredWrites
+	mu.Unlock()
+	if writes != 0 {
+		t.Fatalf("expected 0 WinCred writes while busy, got %d", writes)
+	}
+
+	// 2. POST /cloudcode-pa/v1internal:streamGenerateContent?alt=sse on daemon HTTP server stamps next@example.com!
+	respStep, err := http.Post(ts.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(`{"project":"proj-cur","request":{}}`))
+	if err != nil || respStep.StatusCode != http.StatusOK {
+		t.Fatalf("POST /cloudcode-pa/... failed: %v %v", respStep, err)
+	}
+	stepOut, _ := io.ReadAll(respStep.Body)
+	_ = respStep.Body.Close()
+	if !strings.Contains(string(stepOut), "Bearer tok-next") || !strings.Contains(string(stepOut), `"project":"proj-next"`) {
+		t.Fatalf("expected daemon /cloudcode-pa/ to stamp tok-next & proj-next, got %s", string(stepOut))
+	}
+
+	// 3. Verify /api/ui-sync/status reports proxy_override=true and email=next@example.com
+	respUI, err := http.Get(ts.URL + "/api/ui-sync/status")
+	if err != nil || respUI.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ui-sync/status failed: %v %v", respUI, err)
+	}
+	var uiSnap struct {
+		Email         string `json:"email"`
+		ProxyOverride bool   `json:"proxy_override"`
+	}
+	_ = json.NewDecoder(respUI.Body).Decode(&uiSnap)
+	_ = respUI.Body.Close()
+	if !uiSnap.ProxyOverride || uiSnap.Email != "next@example.com" {
+		t.Fatalf("expected /api/ui-sync/status proxy_override=true email=next@example.com, got %+v", uiSnap)
+	}
+}
+
+
+
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -309,6 +310,208 @@ func DefaultReadWinCredEmail() string {
 	return ""
 }
 
+// WinCredLeaseState captures the currently stored WinCred account identity and OAuth token expiry without altering metadata.
+type WinCredLeaseState struct {
+	Email        string
+	AccessToken  string
+	RefreshToken string
+	Expiry       time.Time
+	WriterID     string
+}
+
+// DefaultReadWinCredState reads the active OAuth token state from WinCred gemini:antigravity (or unified fallback).
+func DefaultReadWinCredState() (WinCredLeaseState, bool) {
+	for _, target := range append(append([]string(nil), wincredTargetIDs...), optionalUnifiedTargetIDs...) {
+		raw, err := readWinCredBlob(target)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var parsed wincredPayload
+		if json.Unmarshal(raw, &parsed) != nil {
+			continue
+		}
+		em := strings.ToLower(strings.TrimSpace(parsed.IDTokenEmail))
+		if em == "" {
+			em = strings.ToLower(strings.TrimSpace(parsed.Email))
+		}
+		accTok := strings.TrimSpace(parsed.Token.AccessToken)
+		if accTok == "" {
+			accTok = strings.TrimSpace(parsed.AccessToken)
+		}
+		refTok := strings.TrimSpace(parsed.Token.RefreshToken)
+		if refTok == "" {
+			refTok = strings.TrimSpace(parsed.RefreshToken)
+		}
+		expRaw := strings.TrimSpace(parsed.Token.Expiry)
+		if expRaw == "" {
+			expRaw = strings.TrimSpace(parsed.Expiry)
+		}
+		var exp time.Time
+		if expRaw != "" {
+			if t, pErr := time.Parse(time.RFC3339Nano, expRaw); pErr == nil {
+				exp = t
+			} else if t2, pErr2 := time.Parse(time.RFC3339, expRaw); pErr2 == nil {
+				exp = t2
+			}
+		}
+		if em != "" || accTok != "" {
+			return WinCredLeaseState{
+				Email:        em,
+				AccessToken:  accTok,
+				RefreshToken: refTok,
+				Expiry:       exp,
+				WriterID:     strings.TrimSpace(parsed.WriterID),
+			}, true
+		}
+	}
+	return WinCredLeaseState{}, false
+}
+
+// MutateSameAccountWinCredJSON updates ONLY token.access_token, token.expiry, token.expires_in (and top-level
+// access_token/expiry mirrors if present) inside an existing WinCred JSON blob while preserving 100% of refresh_token
+// and all metadata fields so language_server.exe's syncWithStoredTokenLocked takes the zero-interrupt UpdateSession path.
+func MutateSameAccountWinCredJSON(raw []byte, expectedEmail string, newAccessToken string, newExpiry time.Time) ([]byte, error) {
+	wantEmail := strings.ToLower(strings.TrimSpace(expectedEmail))
+	accTok := strings.TrimSpace(newAccessToken)
+	if wantEmail == "" || accTok == "" || newExpiry.IsZero() {
+		return nil, fmt.Errorf("invalid same-account WinCred lease mutation args for %q", wantEmail)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return nil, fmt.Errorf("parse existing WinCred JSON: %w", err)
+	}
+	gotEmail, _ := doc["id_token_email"].(string)
+	if strings.TrimSpace(gotEmail) == "" {
+		gotEmail, _ = doc["email"].(string)
+	}
+	if !strings.EqualFold(strings.TrimSpace(gotEmail), wantEmail) {
+		return nil, fmt.Errorf("existing WinCred email %q does not match expected %q", gotEmail, wantEmail)
+	}
+
+	tokMap, ok := doc["token"].(map[string]any)
+	if !ok || tokMap == nil {
+		return nil, fmt.Errorf("existing WinCred JSON for %q missing nested token object", wantEmail)
+	}
+	rt, _ := tokMap["refresh_token"].(string)
+	if strings.TrimSpace(rt) == "" {
+		rt, _ = doc["refresh_token"].(string)
+	}
+	if strings.TrimSpace(rt) == "" {
+		return nil, fmt.Errorf("existing WinCred JSON for %q missing refresh_token", wantEmail)
+	}
+
+	expStr := newExpiry.Format(time.RFC3339Nano)
+	secs := int64(time.Until(newExpiry).Seconds())
+	if secs < 60 {
+		secs = 3599
+	}
+	tokMap["access_token"] = accTok
+	tokMap["expiry"] = expStr
+	tokMap["expires_in"] = secs
+	doc["token"] = tokMap
+
+	if _, hasTopAcc := doc["access_token"]; hasTopAcc {
+		doc["access_token"] = accTok
+	}
+	if _, hasTopExp := doc["expiry"]; hasTopExp {
+		doc["expiry"] = expStr
+	}
+
+	blob, err := json.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+	if len(blob) > 2400 {
+		delete(doc, "access_token")
+		delete(doc, "expiry")
+		blob, err = json.Marshal(doc)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(blob) > 2560 {
+		return nil, fmt.Errorf("mutated WinCred lease blob exceeds 2560 bytes (%d)", len(blob))
+	}
+	return blob, nil
+}
+
+// DefaultExtendSameAccountWinCredLease updates ONLY access_token & expiry in-place on the currently stored WinCred account
+// without changing refresh_token or metadata so HasAuthTokenRPC triggers (*AntigravityHubAuthProvider).UpdateSession (0 CancelAllActive).
+func DefaultExtendSameAccountWinCredLease(email string, newAccessToken string, newExpiry time.Time) error {
+	em := strings.ToLower(strings.TrimSpace(email))
+	rawPrimary, err := readWinCredBlob(wincredTargetIDs[0])
+	if err != nil {
+		return err
+	}
+	blob, err := MutateSameAccountWinCredJSON(rawPrimary, em, newAccessToken, newExpiry)
+	if err != nil {
+		return err
+	}
+	userUTF16, err := syscall.UTF16PtrFromString(em)
+	if err != nil {
+		return err
+	}
+	for _, target := range wincredTargetIDs {
+		targetUTF16, tErr := syscall.UTF16PtrFromString(target)
+		if tErr != nil {
+			return tErr
+		}
+		wc := winCredentialW{
+			Type:               credTypeGeneric,
+			TargetName:         targetUTF16,
+			CredentialBlobSize: uint32(len(blob)),
+			CredentialBlob:     &blob[0],
+			Persist:            credPersistLocalMachine,
+			UserName:           userUTF16,
+		}
+		if ok, _, callErr := procCredWriteW.Call(uintptr(unsafe.Pointer(&wc)), 0); ok == 0 {
+			return fmt.Errorf("CredWriteW(%s) lease update failed: %w", target, callErr)
+		}
+	}
+	for _, optTarget := range optionalUnifiedTargetIDs {
+		if existing, rErr := readWinCredBlob(optTarget); rErr == nil && len(existing) > 0 {
+			optBlob := blob
+			if mutatedOpt, mErr := MutateSameAccountWinCredJSON(existing, em, newAccessToken, newExpiry); mErr == nil {
+				optBlob = mutatedOpt
+			}
+			if targetUTF16, uErr := syscall.UTF16PtrFromString(optTarget); uErr == nil {
+				wc := winCredentialW{
+					Type:               credTypeGeneric,
+					TargetName:         targetUTF16,
+					CredentialBlobSize: uint32(len(optBlob)),
+					CredentialBlob:     &optBlob[0],
+					Persist:            credPersistLocalMachine,
+					UserName:           userUTF16,
+				}
+				_, _, _ = procCredWriteW.Call(uintptr(unsafe.Pointer(&wc)), 0)
+			}
+		}
+	}
+	if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+		var doc map[string]any
+		if json.Unmarshal(blob, &doc) == nil && doc != nil {
+			syncStandaloneTokenFiles(home, doc)
+		}
+	}
+	return nil
+}
+
+// DefaultSyncSameAccountSessionLanguageServer invokes ONLY HasAuthTokenRPC across live language_server hubs so
+// syncWithStoredTokenLocked executes (*AntigravityHubAuthProvider).UpdateSession in-place without notifySessionReplaced.
+func DefaultSyncSameAccountSessionLanguageServer(ctx context.Context) int {
+	hubs := idlegate.ParseLiveDaemonHubs(idlegate.DefaultDaemonDir(), idlegate.IsLanguageServerProcessAlive)
+	synced := 0
+	for _, hub := range hubs {
+		hCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		_, err := idlegate.HasAuthTokenRPC(hCtx, hub.BaseURL(), hub.CSRFToken)
+		cancel()
+		if err == nil {
+			synced++
+		}
+	}
+	return synced
+}
+
 // DefaultReadWinCredWriterID reads the writer_id stamp from WinCred gemini:antigravity (or gemini:antigravity-unified fallback) so ReconcilePinnedAccount
 // can distinguish AGY Auto Switcher writes ("agy-purego-*") from stale language_server onTokenRefreshed overwrites.
 func DefaultReadWinCredWriterID() string {
@@ -411,6 +614,93 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 		}
 	}
 	return "", false, nil
+}
+
+// DefaultBindCloudCodeURLAcrossHubs dynamically binds SetCloudCodeURLRPC across all live language_server hubs
+// (calling SetCloudCodeURLRPC strictly once per live hub PID+URL pair so CodeAssistClient caches are never spammed),
+// returning the list of live hub PIDs currently bound to cloudCodeURL.
+var (
+	liveHubBoundMu   sync.Mutex
+	liveHubBoundURLs = map[uint32]string{}
+)
+
+func DefaultBindCloudCodeURLAcrossHubs(ctx context.Context, cloudCodeURL string) ([]uint32, error) {
+	daemonDir := idlegate.DefaultDaemonDir()
+	hubs := idlegate.ParseLiveDaemonHubs(daemonDir, idlegate.IsLanguageServerProcessAlive)
+	if len(hubs) == 0 {
+		return nil, nil
+	}
+	target := strings.TrimRight(strings.TrimSpace(cloudCodeURL), "/")
+	livePIDs := make(map[uint32]bool, len(hubs))
+	for _, h := range hubs {
+		livePIDs[h.PID] = true
+	}
+
+	liveHubBoundMu.Lock()
+	for pid := range liveHubBoundURLs {
+		if !livePIDs[pid] {
+			delete(liveHubBoundURLs, pid)
+		}
+	}
+	liveHubBoundMu.Unlock()
+
+	var bound []uint32
+	var lastErr error
+	for _, hub := range hubs {
+		liveHubBoundMu.Lock()
+		already := liveHubBoundURLs[hub.PID] == target
+		liveHubBoundMu.Unlock()
+		if already {
+			bound = append(bound, hub.PID)
+			continue
+		}
+		baseURL := hub.BaseURL()
+		bCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		err := idlegate.SetCloudCodeURLRPC(bCtx, baseURL, hub.CSRFToken, target)
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		liveHubBoundMu.Lock()
+		liveHubBoundURLs[hub.PID] = target
+		liveHubBoundMu.Unlock()
+		bound = append(bound, hub.PID)
+	}
+	return bound, lastErr
+}
+
+// DefaultRefreshModelCatalogAcrossHubs triggers GetCascadeModelConfigData across live language_server hubs
+// so CodeAssistClient reloads served model quota fractions through the per-step proxy without touching AuthClient.
+func DefaultRefreshModelCatalogAcrossHubs(ctx context.Context) {
+	hubs := idlegate.ParseLiveDaemonHubs(idlegate.DefaultDaemonDir(), idlegate.IsLanguageServerProcessAlive)
+	for _, hub := range hubs {
+		mCtx, cancel := context.WithTimeout(ctx, 3000*time.Millisecond)
+		_ = idlegate.RefreshModelConfigDataRPC(mCtx, hub.BaseURL(), hub.CSRFToken)
+		cancel()
+	}
+}
+
+// DefaultCheckHubsAuthValid reports whether all live language_server hubs currently hold valid AuthClient state.
+func DefaultCheckHubsAuthValid(ctx context.Context) (bool, int) {
+	hubs := idlegate.ParseLiveDaemonHubs(idlegate.DefaultDaemonDir(), idlegate.IsLanguageServerProcessAlive)
+	if len(hubs) == 0 {
+		return true, 0
+	}
+	checked := 0
+	for _, hub := range hubs {
+		qCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		valid, err := idlegate.QueryAuthValidStatusRPC(qCtx, hub.BaseURL(), hub.CSRFToken)
+		cancel()
+		if err != nil {
+			continue
+		}
+		checked++
+		if !valid {
+			return false, checked
+		}
+	}
+	return true, checked
 }
 
 // DefaultRecycleLanguageServer terminates running language_server.exe instances cleanly and verifies targetEmail in RAM.

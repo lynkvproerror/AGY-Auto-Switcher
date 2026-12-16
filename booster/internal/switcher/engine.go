@@ -2,9 +2,11 @@ package switcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"as-oauth-booster/internal/ccpaproxy"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/vault"
@@ -52,9 +55,15 @@ type SwitchEvent struct {
 
 // EngineStatus exposes live configuration, state, active account, active model pool, ranked candidates, and recent events.
 type EngineStatus struct {
-	State            string        `json:"state"`
-	StatusMessage    string        `json:"status_message"`
-	ActiveEmail      string        `json:"active_email"`
+	State                  string          `json:"state"`
+	StatusMessage          string          `json:"status_message"`
+	PendingTargetEmail     string          `json:"pending_target_email,omitempty"`
+	PendingMode            string          `json:"pending_mode,omitempty"`
+	WaitingSince           time.Time       `json:"waiting_since,omitempty"`
+	PerStepProxyActive     bool            `json:"per_step_proxy_active,omitempty"`
+	DeferredWinCredPending bool            `json:"deferred_wincred_pending,omitempty"`
+	ProxyStats             ccpaproxy.Stats `json:"proxy_stats,omitempty"`
+	ActiveEmail            string          `json:"active_email"`
 	ActiveModelLabel string        `json:"active_model_label,omitempty"`
 	ActiveModelPool  string        `json:"active_model_pool,omitempty"`
 	EffectivePool    string        `json:"effective_pool,omitempty"`
@@ -93,6 +102,15 @@ type EngineDeps struct {
 	OnSwitched            func(targetEmail string)
 	OnHotSwitched         func(targetEmail string)
 	OnUISync              func(targetEmail string)
+	OnUISyncWithOverride  func(targetEmail string, proxyOverride bool)
+	CloudCodeProxy        *ccpaproxy.Proxy
+	BindCloudCodeURL         func(ctx context.Context, cloudCodeURL string) ([]uint32, error)
+	RefreshHubModels         func(ctx context.Context)
+	CheckHubsAuthValid       func(ctx context.Context) (allValid bool, checked int)
+	ReadWinCredState         func() (WinCredLeaseState, bool)
+	ExtendWinCredLease       func(email string, newAccessToken string, newExpiry time.Time) error
+	SyncSameAccountSessionLS func(ctx context.Context) int
+	ProxyStatePath           string
 	AppStoragePath        string
 	DismissOnboarding     func(ctx context.Context) (int, error)
 	PrimeStepDelay        time.Duration
@@ -140,8 +158,25 @@ type Engine struct {
 	manualWaitMu          sync.Mutex
 	manualWaitCancel      context.CancelFunc
 	manualWaitSeq         uint64
+	manualCanceledSeq     uint64
+	pendingTargetEmail    string
+	pendingMode           string
+	waitingSince          time.Time
+	proxyMu               sync.Mutex
+	cloudCodeProxy        *ccpaproxy.Proxy
+	proxyEndpointURL      string
+	boundHubPIDs          map[uint32]string
+	proxyActiveEmail      string
+	pendingWinCredCommit  bool
+	lastAuthValidCheck    time.Time
 	deferredStatusActive  bool
 	deferredWaitMsg       string
+	leaseMu               sync.Mutex
+	leaseRunMu            sync.Mutex
+	lastLeaseEmail        string
+	lastLeaseRefreshAt    time.Time
+	lastLeaseCommittedExp time.Time
+	leaseNonceSeq         uint64
 }
 
 // NewEngine constructs a Pure-Go Switcher Engine with production defaults for any omitted OS callbacks.
@@ -197,6 +232,24 @@ func NewEngine(deps EngineDeps) *Engine {
 	if !hasMockedOS && deps.DismissOnboarding == nil {
 		deps.DismissOnboarding = DismissOnboardingModal
 	}
+	if !hasMockedOS && deps.BindCloudCodeURL == nil {
+		deps.BindCloudCodeURL = DefaultBindCloudCodeURLAcrossHubs
+	}
+	if !hasMockedOS && deps.RefreshHubModels == nil {
+		deps.RefreshHubModels = DefaultRefreshModelCatalogAcrossHubs
+	}
+	if !hasMockedOS && deps.CheckHubsAuthValid == nil {
+		deps.CheckHubsAuthValid = DefaultCheckHubsAuthValid
+	}
+	if !hasMockedOS && deps.ReadWinCredState == nil {
+		deps.ReadWinCredState = DefaultReadWinCredState
+	}
+	if !hasMockedOS && deps.ExtendWinCredLease == nil {
+		deps.ExtendWinCredLease = DefaultExtendSameAccountWinCredLease
+	}
+	if !hasMockedOS && deps.SyncSameAccountSessionLS == nil {
+		deps.SyncSameAccountSessionLS = DefaultSyncSameAccountSessionLanguageServer
+	}
 	eng := &Engine{
 		deps:                  deps,
 		state:                 StateIdle,
@@ -206,7 +259,10 @@ func NewEngine(deps EngineDeps) *Engine {
 		freeConfirmInFlight:   make(map[string]uint64),
 		freeConfirmedReady:    make(map[string]bool),
 		observedPaidInSession: make(map[string]bool),
+		cloudCodeProxy:        deps.CloudCodeProxy,
+		boundHubPIDs:          make(map[uint32]string),
 	}
+	eng.restoreProxyBreadcrumb()
 	if deps.Store != nil {
 		if creds, err := deps.Store.ListAccountCredentials(); err == nil {
 			for _, c := range creds {
@@ -226,6 +282,11 @@ func (e *Engine) setState(state string, msg string, lastErr string) {
 	e.state = state
 	e.statusMsg = msg
 	e.lastErr = lastErr
+	if state != StateWaitingIdle {
+		e.pendingTargetEmail = ""
+		e.pendingMode = ""
+		e.waitingSince = time.Time{}
+	}
 	e.stateMu.Unlock()
 }
 
@@ -243,10 +304,17 @@ func (e *Engine) appendEvent(ev SwitchEvent) {
 }
 
 // InitialActiveEmail resolves the currently active IDE account email on daemon boot,
-// preferring live Language Server RAM and falling back to stored WinCred metadata.
+// preferring any deferred per-step proxy target, then live Language Server RAM, and falling back to stored WinCred metadata.
 func (e *Engine) InitialActiveEmail() string {
 	if e == nil {
 		return ""
+	}
+	e.stateMu.RLock()
+	deferred := e.pendingWinCredCommit
+	proxyEm := e.proxyActiveEmail
+	e.stateMu.RUnlock()
+	if deferred && proxyEm != "" {
+		return proxyEm
 	}
 	if e.deps.QueryActiveSummary != nil {
 		if sum := e.deps.QueryActiveSummary(); sum != nil {
@@ -274,17 +342,22 @@ func (e *Engine) Status() EngineStatus {
 		creds, _ = e.deps.Store.ListAccountCredentials()
 	}
 	var activeEmail, activeModelLabel, activeModelPool string
-	if sum := e.deps.QueryActiveSummary(); sum != nil {
+	if sum := e.effectiveActiveSummary(); sum != nil {
 		activeEmail = strings.ToLower(strings.TrimSpace(sum.Email))
 		activeModelLabel = sum.ActiveModelLabel
 		activeModelPool = sum.ActiveModelPool
-		if e.deps.Store == nil {
-			e.deps.Quotas.UpdateFromLiveSummary(sum)
-		} else {
-			for _, c := range creds {
-				if strings.EqualFold(c.Email, activeEmail) {
-					e.deps.Quotas.UpdateFromLiveSummaryWithFallbackTier(sum, c.Tier)
-					break
+		e.stateMu.RLock()
+		isDeferred := e.pendingWinCredCommit && strings.EqualFold(e.proxyActiveEmail, activeEmail)
+		e.stateMu.RUnlock()
+		if !isDeferred {
+			if e.deps.Store == nil {
+				e.deps.Quotas.UpdateFromLiveSummary(sum)
+			} else {
+				for _, c := range creds {
+					if strings.EqualFold(c.Email, activeEmail) {
+						e.deps.Quotas.UpdateFromLiveSummaryWithFallbackTier(sum, c.Tier)
+						break
+					}
 				}
 			}
 		}
@@ -297,11 +370,18 @@ func (e *Engine) Status() EngineStatus {
 	}
 	views := BuildAccountViewsForPool(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, cfg, activeModelPool)
 
+	pActive, pStats := e.proxyTelemetrySnapshot()
 	e.stateMu.RLock()
 	st := EngineStatus{
-		State:            e.state,
-		StatusMessage:    e.statusMsg,
-		ActiveEmail:      activeEmail,
+		State:                  e.state,
+		StatusMessage:          e.statusMsg,
+		PendingTargetEmail:     e.pendingTargetEmail,
+		PendingMode:            e.pendingMode,
+		WaitingSince:           e.waitingSince,
+		PerStepProxyActive:     pActive,
+		DeferredWinCredPending: e.pendingWinCredCommit,
+		ProxyStats:             pStats,
+		ActiveEmail:            activeEmail,
 		ActiveModelLabel: activeModelLabel,
 		ActiveModelPool:  activeModelPool,
 		EffectivePool:    effectivePool,
@@ -383,7 +463,48 @@ func (e *Engine) cancelPendingManualWait() {
 	e.manualWaitMu.Unlock()
 }
 
+// CancelPendingManualSwitch cancels any queued manual switch currently waiting in WAITING_IDLE
+// for active Agent/Subagent turns to finish, restoring IDLE state cleanly with zero interruption.
+func (e *Engine) CancelPendingManualSwitch() bool {
+	if e == nil {
+		return false
+	}
+	e.manualWaitMu.Lock()
+	cancelFn := e.manualWaitCancel
+	if cancelFn != nil {
+		e.manualWaitCancel = nil
+		e.manualCanceledSeq = e.manualWaitSeq
+	}
+	e.manualWaitMu.Unlock()
+	if cancelFn == nil {
+		return false
+	}
+	cancelFn()
+	e.stateMu.Lock()
+	if e.state == StateWaitingIdle && e.pendingMode == "manual" {
+		e.state = StateIdle
+		e.statusMsg = "Sẵn sàng tự động luân chuyển"
+		e.pendingTargetEmail = ""
+		e.pendingMode = ""
+		e.waitingSince = time.Time{}
+	}
+	e.stateMu.Unlock()
+	return true
+}
+
 func (e *Engine) waitLiveRPCTurnBoundary(ctx context.Context, reason string, supersedeManual bool) error {
+	mode := "auto"
+	if supersedeManual {
+		mode = "manual"
+	}
+	return e.waitLiveRPCTurnBoundaryWithMeta(ctx, reason, supersedeManual, "", mode)
+}
+
+func formatWaitingTurnStatus(agents, subs int, reason string) string {
+	return fmt.Sprintf("⏳ Đang chờ lượt Agent hoàn tất (%d Agent, %d Subagent · %s) để chuyển không ngắt chat...", agents, subs, reason)
+}
+
+func (e *Engine) waitLiveRPCTurnBoundaryWithMeta(ctx context.Context, reason string, supersedeManual bool, pendingTarget string, pendingMode string) error {
 	if e == nil || e.deps.IdleGate == nil {
 		if supersedeManual {
 			e.cancelPendingManualWait()
@@ -435,30 +556,76 @@ func (e *Engine) waitLiveRPCTurnBoundary(ctx context.Context, reason string, sup
 		e.manualWaitMu.Unlock()
 		return ok
 	}
+	wasExplicitlyCanceled := func() bool {
+		if !supersedeManual {
+			return false
+		}
+		e.manualWaitMu.Lock()
+		ok := e.manualCanceledSeq == mySeq
+		e.manualWaitMu.Unlock()
+		return ok
+	}
 
-	e.setState(
-		StateWaitingIdle,
-		fmt.Sprintf("⏳ Đang chờ lượt Agent hoàn tất (%d Agent, %d Subagent · %s) để chuyển không ngắt chat...", gst.ActiveAgentCount, gst.ActiveSubagentCount, reason),
-		"",
-	)
+	waitStart := time.Now()
+	if strings.TrimSpace(pendingMode) == "" {
+		if supersedeManual {
+			pendingMode = "manual"
+		} else {
+			pendingMode = "auto"
+		}
+	}
+	e.stateMu.Lock()
+	e.state = StateWaitingIdle
+	e.statusMsg = formatWaitingTurnStatus(gst.ActiveAgentCount, gst.ActiveSubagentCount, reason)
+	e.lastErr = ""
+	e.pendingTargetEmail = strings.ToLower(strings.TrimSpace(pendingTarget))
+	e.pendingMode = pendingMode
+	e.waitingSince = waitStart
+	e.stateMu.Unlock()
+	e.logTimeline(waitStart, 0, "WAIT_IDLE_START", fmt.Sprintf("Xếp hàng chờ phiên rảnh (%d Agent, %d Subagent · %s)", gst.ActiveAgentCount, gst.ActiveSubagentCount, reason))
 
+	shownAgents := gst.ActiveAgentCount
+	shownSubs := gst.ActiveSubagentCount
 	lastSteps := gst.ActiveStepCount
 	lastAgents := gst.ActiveAgentCount
 	lastSubs := gst.ActiveSubagentCount
 	stallDeadline := time.Now().Add(MaxBusyLiveRPCStallDeferral)
+
+	clearWaitingStateIfOwner := func(idleMsg string) {
+		if !isStillOwner() {
+			return
+		}
+		e.stateMu.Lock()
+		if e.state == StateWaitingIdle {
+			e.state = StateIdle
+			if idleMsg != "" {
+				e.statusMsg = idleMsg
+			}
+		}
+		e.pendingTargetEmail = ""
+		e.pendingMode = ""
+		e.waitingSince = time.Time{}
+		e.stateMu.Unlock()
+	}
 
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-waitCtx.Done():
+			explicitCancel := wasExplicitlyCanceled()
 			if isStillOwner() {
-				e.stateMu.Lock()
-				if e.state == StateWaitingIdle {
-					e.state = StateIdle
-					e.statusMsg = "Đã hủy chờ lượt Agent kết thúc"
+				msg := "Đã hủy chờ lượt Agent kết thúc"
+				if explicitCancel {
+					msg = "Sẵn sàng tự động luân chuyển"
 				}
-				e.stateMu.Unlock()
+				clearWaitingStateIfOwner(msg)
+				e.logTimeline(waitStart, time.Since(waitStart), "WAIT_IDLE_CANCEL", fmt.Sprintf("Đã hủy hàng đợi chuyển tài khoản (%s)", reason))
+			} else {
+				e.logTimeline(waitStart, time.Since(waitStart), "WAIT_IDLE_SUPERSEDED", fmt.Sprintf("Thay thế hàng đợi cũ (%s) bằng yêu cầu mới", reason))
+			}
+			if explicitCancel {
+				return errors.New("đã hủy yêu cầu chờ chuyển tài khoản")
 			}
 			if supersedeManual && ctx.Err() == nil {
 				return errors.New("đã thay thế bởi yêu cầu chuyển tài khoản mới hơn")
@@ -468,6 +635,15 @@ func (e *Engine) waitLiveRPCTurnBoundary(ctx context.Context, reason string, sup
 			e.deps.IdleGate.EvaluateOnce()
 			cur := e.deps.IdleGate.Status()
 			if e.isEffectiveLiveRPCTurnBusy(cur) {
+				if (cur.ActiveAgentCount != shownAgents || cur.ActiveSubagentCount != shownSubs) && isStillOwner() {
+					shownAgents = cur.ActiveAgentCount
+					shownSubs = cur.ActiveSubagentCount
+					e.stateMu.Lock()
+					if e.state == StateWaitingIdle {
+						e.statusMsg = formatWaitingTurnStatus(shownAgents, shownSubs, reason)
+					}
+					e.stateMu.Unlock()
+				}
 				if !supersedeManual {
 					now := time.Now()
 					if cur.ActiveStepCount != lastSteps || cur.ActiveAgentCount != lastAgents || cur.ActiveSubagentCount != lastSubs {
@@ -476,13 +652,8 @@ func (e *Engine) waitLiveRPCTurnBoundary(ctx context.Context, reason string, sup
 						lastSubs = cur.ActiveSubagentCount
 						stallDeadline = now.Add(MaxBusyLiveRPCStallDeferral)
 					} else if !now.Before(stallDeadline) {
-						if isStillOwner() {
-							e.stateMu.Lock()
-							if e.state == StateWaitingIdle {
-								e.state = StateIdle
-							}
-							e.stateMu.Unlock()
-						}
+						clearWaitingStateIfOwner("")
+						e.logTimeline(waitStart, time.Since(waitStart), "WAIT_IDLE_READY", fmt.Sprintf("Giải phóng chờ do quá hạn treo phiên (%s)", reason))
 						return nil
 					}
 				}
@@ -509,13 +680,8 @@ func (e *Engine) waitLiveRPCTurnBoundary(ctx context.Context, reason string, sup
 					continue
 				}
 			}
-			if isStillOwner() {
-				e.stateMu.Lock()
-				if e.state == StateWaitingIdle {
-					e.state = StateIdle
-				}
-				e.stateMu.Unlock()
-			}
+			clearWaitingStateIfOwner("")
+			e.logTimeline(waitStart, time.Since(waitStart), "WAIT_IDLE_READY", fmt.Sprintf("Phiên đã rảnh sau %dms (%s) — tiến hành chuyển nóng", time.Since(waitStart).Milliseconds(), reason))
 			return nil
 		}
 	}
@@ -556,7 +722,7 @@ func (e *Engine) SwitchManualWithOptions(ctx context.Context, targetEmail string
 	if err := e.validateManualTargetAccount(target); err != nil {
 		return SwitchResult{}, err
 	}
-	preActive, _ := e.currentActiveContext()
+	preActive, prePool := e.currentActiveContext()
 	if target != "" && preActive != "" && strings.EqualFold(target, preActive) {
 		e.cancelPendingManualWait()
 		msg := fmt.Sprintf("✅ Tài khoản %s hiện đang hoạt động", target)
@@ -570,14 +736,28 @@ func (e *Engine) SwitchManualWithOptions(ctx context.Context, targetEmail string
 		}, nil
 	}
 
+	pendingTarget := target
+	if pendingTarget == "" {
+		if ranked, rErr := e.rankCandidates(preActive, prePool); rErr == nil {
+			for _, cand := range ranked {
+				if cand.Eligible {
+					pendingTarget = strings.ToLower(strings.TrimSpace(cand.Email))
+					break
+				}
+			}
+		}
+	}
+
 	if opts.Force {
+		e.cancelPendingManualWait()
+	} else if e.canUsePerStepProxy(ctx) {
 		e.cancelPendingManualWait()
 	} else {
 		waitLabel := "chuyển tay"
-		if target != "" {
-			waitLabel = "chuyển sang " + target
+		if pendingTarget != "" {
+			waitLabel = "chuyển sang " + pendingTarget
 		}
-		if err := e.waitLiveRPCTurnBoundary(ctx, waitLabel, true); err != nil {
+		if err := e.waitLiveRPCTurnBoundaryWithMeta(ctx, waitLabel, true, pendingTarget, "manual"); err != nil {
 			return SwitchResult{}, err
 		}
 	}
@@ -618,6 +798,97 @@ func (e *Engine) SwitchManualWithOptions(ctx context.Context, targetEmail string
 		return SwitchResult{}, err
 	}
 	return e.executePreparedSwitchLockedWithOptions(ctx, activeEmail, cred, "manual", "manual_click", opts.Force)
+}
+
+// QueueOrExecuteManualSwitch executes SwitchManualWithOptions immediately when Antigravity is IDLE (or opts.Force is true),
+// and otherwise queues the manual switch in a detached background goroutine (bounded by MaxBusyActiveTurnHardCap = 2h)
+// returning queued=true in <150ms so UI callers never freeze during multi-agent WAITING_IDLE periods.
+func (e *Engine) QueueOrExecuteManualSwitch(ctx context.Context, targetEmail string, opts ManualSwitchOptions, fastGrace time.Duration) (SwitchResult, bool, error) {
+	target := strings.ToLower(strings.TrimSpace(targetEmail))
+	if err := e.validateManualTargetAccount(target); err != nil {
+		return SwitchResult{}, false, err
+	}
+	preActive, prePool := e.currentActiveContext()
+	if target != "" && preActive != "" && strings.EqualFold(target, preActive) {
+		res, err := e.SwitchManualWithOptions(ctx, target, opts)
+		return res, false, err
+	}
+	previewTarget := target
+	if previewTarget == "" {
+		ranked, rErr := e.rankCandidates(preActive, prePool)
+		hasUsable := false
+		if rErr == nil {
+			for _, cand := range ranked {
+				if cand.Eligible {
+					previewTarget = strings.ToLower(strings.TrimSpace(cand.Email))
+					hasUsable = true
+					break
+				}
+			}
+			if !hasUsable && len(ranked) > 0 {
+				hasUsable = true
+				previewTarget = strings.ToLower(strings.TrimSpace(ranked[0].Email))
+			}
+		}
+		if !hasUsable {
+			res, err := e.SwitchManualWithOptions(ctx, target, opts)
+			return res, false, err
+		}
+	}
+
+	if opts.Force || e.deps.IdleGate == nil || e.canUsePerStepProxy(ctx) {
+		res, err := e.SwitchManualWithOptions(ctx, target, opts)
+		return res, false, err
+	}
+	e.deps.IdleGate.EvaluateOnce()
+	if !e.isEffectiveLiveRPCTurnBusy(e.deps.IdleGate.Status()) {
+		res, err := e.SwitchManualWithOptions(ctx, target, opts)
+		return res, false, err
+	}
+
+	if fastGrace <= 0 {
+		fastGrace = 120 * time.Millisecond
+	}
+	type manualOutcome struct {
+		res SwitchResult
+		err error
+	}
+	doneCh := make(chan manualOutcome, 1)
+	bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), MaxBusyActiveTurnHardCap)
+	go func() {
+		defer bgCancel()
+		r, err := e.SwitchManualWithOptions(bgCtx, target, opts)
+		doneCh <- manualOutcome{res: r, err: err}
+	}()
+
+	// Ensure background goroutine has registered WAITING_IDLE before returning queued=true.
+	enterDeadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(enterDeadline) {
+		select {
+		case out := <-doneCh:
+			return out.res, false, out.err
+		default:
+		}
+		e.stateMu.RLock()
+		isWaiting := e.state == StateWaitingIdle && e.pendingMode == "manual"
+		e.stateMu.RUnlock()
+		if isWaiting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	select {
+	case out := <-doneCh:
+		return out.res, false, out.err
+	case <-time.After(fastGrace):
+		return SwitchResult{
+			FromEmail: preActive,
+			ToEmail:   previewTarget,
+			Mode:      "manual",
+			Reason:    "queued_waiting_idle",
+		}, true, nil
+	}
 }
 
 // IsActiveEmail reports whether email matches the currently running Antigravity IDE account.
@@ -733,8 +1004,10 @@ func (e *Engine) EvacuateIfActiveTierDisabled(ctx context.Context) (bool, string
 		if err := e.waitAutoIdleIfBusy(ctx, "tier_disabled_evacuation"); err != nil {
 			return false, "", err
 		}
-	} else if err := e.waitLiveRPCTurnBoundary(ctx, "tier_disabled_evacuation", false); err != nil {
-		return false, "", err
+	} else if !e.canUsePerStepProxy(ctx) {
+		if err := e.waitLiveRPCTurnBoundary(ctx, "tier_disabled_evacuation", false); err != nil {
+			return false, "", err
+		}
 	}
 
 	e.switchMu.Lock()
@@ -792,8 +1065,10 @@ func (e *Engine) EvacuateIfActiveDisabled(ctx context.Context, disabledEmail str
 			_, _ = e.deps.IdleGate.WaitUntilIdle(waitCtx)
 			cancel()
 		}
-	} else if err := e.waitLiveRPCTurnBoundary(ctx, "disabled_evacuation", false); err != nil {
-		return false, "", err
+	} else if !e.canUsePerStepProxy(ctx) {
+		if err := e.waitLiveRPCTurnBoundary(ctx, "disabled_evacuation", false); err != nil {
+			return false, "", err
+		}
 	}
 
 	e.switchMu.Lock()
@@ -880,8 +1155,10 @@ func (e *Engine) EvacuateIfActiveDowngraded(ctx context.Context, downgradedEmail
 		if err := e.waitAutoIdleIfBusy(ctx, "downgraded_free_evacuation"); err != nil {
 			return false, "", err
 		}
-	} else if err := e.waitLiveRPCTurnBoundary(ctx, "downgraded_free_evacuation", false); err != nil {
-		return false, "", err
+	} else if !e.canUsePerStepProxy(ctx) {
+		if err := e.waitLiveRPCTurnBoundary(ctx, "downgraded_free_evacuation", false); err != nil {
+			return false, "", err
+		}
 	}
 
 	e.switchMu.Lock()
@@ -1038,8 +1315,10 @@ func (e *Engine) TriggerAutoSwitch(ctx context.Context, reason string) (SwitchRe
 		if err := e.waitAutoIdleIfBusy(ctx, reason); err != nil {
 			return SwitchResult{}, err
 		}
-	} else if err := e.waitLiveRPCTurnBoundary(ctx, reason, false); err != nil {
-		return SwitchResult{}, err
+	} else if !e.canUsePerStepProxy(ctx) {
+		if err := e.waitLiveRPCTurnBoundary(ctx, reason, false); err != nil {
+			return SwitchResult{}, err
+		}
 	}
 
 	e.switchMu.Lock()
@@ -1077,14 +1356,19 @@ func (e *Engine) updateActiveQuotaSummaryIfManaged(sum *idlegate.UserQuotaCredit
 }
 
 func (e *Engine) currentActiveContext() (string, string) {
-	if sum := e.deps.QueryActiveSummary(); sum != nil {
-		e.updateActiveQuotaSummaryIfManaged(sum)
+	if sum := e.effectiveActiveSummary(); sum != nil {
+		e.stateMu.RLock()
+		isDeferred := e.pendingWinCredCommit && strings.EqualFold(e.proxyActiveEmail, sum.Email)
+		e.stateMu.RUnlock()
+		if !isDeferred {
+			e.updateActiveQuotaSummaryIfManaged(sum)
+		}
 		return strings.ToLower(strings.TrimSpace(sum.Email)), sum.ActiveModelPool
 	}
 	return "", ""
 }
 
-func (e *Engine) rankCandidates(activeEmail string, activePool string) ([]Candidate, error) {
+func (e *Engine) rankCandidates(activeEmail string, activePool string, extraRequiredModels ...string) ([]Candidate, error) {
 	if e.deps.Store == nil {
 		return nil, errors.New("chưa cấu hình kho tài khoản")
 	}
@@ -1098,7 +1382,12 @@ func (e *Engine) rankCandidates(activeEmail string, activePool string) ([]Candid
 	}
 	var reqModels []string
 	if e.deps.QueryActiveModels != nil {
-		reqModels = e.deps.QueryActiveModels()
+		reqModels = append(reqModels, e.deps.QueryActiveModels()...)
+	}
+	for _, em := range extraRequiredModels {
+		if m := strings.TrimSpace(em); m != "" {
+			reqModels = append(reqModels, m)
+		}
 	}
 	qSnap := e.deps.Quotas.Snapshot()
 	cfg := e.deps.Config.Get()
@@ -1124,14 +1413,14 @@ func (e *Engine) rankCandidates(activeEmail string, activePool string) ([]Candid
 
 // selectAndPrepareCandidate iterates ranked candidates and automatically fails over to the next candidate
 // if the top candidate's refresh_token fails validation/refresh.
-func (e *Engine) selectAndPrepareCandidate(ctx context.Context, activeEmail string, activePool string) (vault.StoredCredential, error) {
-	ranked, err := e.rankCandidates(activeEmail, activePool)
+func (e *Engine) selectAndPrepareCandidate(ctx context.Context, activeEmail string, activePool string, extraRequiredModels ...string) (vault.StoredCredential, error) {
+	ranked, err := e.rankCandidates(activeEmail, activePool, extraRequiredModels...)
 	if err != nil {
 		return vault.StoredCredential{}, err
 	}
 	limit := len(ranked)
-	if limit > 5 {
-		limit = 5
+	if limit > 8 {
+		limit = 8
 	}
 	var lastErr error
 	for i := 0; i < limit; i++ {
@@ -1251,14 +1540,21 @@ func (e *Engine) executePreparedSwitchLocked(ctx context.Context, fromEmail stri
 
 func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fromEmail string, cred vault.StoredCredential, mode string, reason string, force bool) (SwitchResult, error) {
 	targetEmail := strings.ToLower(strings.TrimSpace(cred.Email))
+	usePerStepProxy := !force && e.canUsePerStepProxy(ctx)
+	if usePerStepProxy && e.isBusyForWinCredCommit() {
+		return e.executePerStepProxySwitchLocked(ctx, fromEmail, cred, mode, reason)
+	}
 	// Final zero-TOCTOU turn boundary check immediately after OAuth token refresh (prepareCredential / selectAndPrepareCandidate)
 	// and right before mutating AppStorage / WinCred / HotSwapLS so a turn that started during remote token refresh is never canceled.
 	if !force && e.deps.HotSwapLS != nil && e.deps.IdleGate != nil {
+		if e.canUsePerStepProxy(ctx) && e.isBusyForWinCredCommit() {
+			return e.executePerStepProxySwitchLocked(ctx, fromEmail, cred, mode, reason)
+		}
 		waitLabel := reason
 		if mode == "manual" && targetEmail != "" {
 			waitLabel = "chuyển sang " + targetEmail
 		}
-		if err := e.waitLiveRPCTurnBoundary(ctx, waitLabel, mode == "manual"); err != nil {
+		if err := e.waitLiveRPCTurnBoundaryWithMeta(ctx, waitLabel, mode == "manual", targetEmail, mode); err != nil {
 			return SwitchResult{}, err
 		}
 		if curAct, _ := e.currentActiveContext(); curAct != "" {
@@ -1276,6 +1572,7 @@ func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fro
 			}
 		}
 	}
+	e.syncProxyTargetForCredential(ctx, cred)
 	fromNorm := strings.ToLower(strings.TrimSpace(fromEmail))
 	start := time.Now()
 	e.setState(StateSwitching, fmt.Sprintf("⚡ Đang chuyển sang %s...", targetEmail), "")
@@ -1329,10 +1626,13 @@ func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fro
 		e.failSwitch(start, fromEmail, targetEmail, mode, err)
 		return SwitchResult{}, err
 	}
+	e.noteFullWinCredWrite(targetEmail, cred.Expiry)
 	e.stateMu.Lock()
 	e.switchSeq++
 	e.pinnedEmail = targetEmail
 	e.pinnedBySwitcher = true
+	e.proxyActiveEmail = targetEmail
+	e.pendingWinCredCommit = false
 	if CanonicalTierGroup(e.resolveAccountTier(targetEmail)) == TierGroupFree {
 		delete(e.observedPaidInSession, targetEmail)
 	}
@@ -1343,6 +1643,7 @@ func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fro
 		delete(e.freeConfirmedReady, fromNorm)
 	}
 	e.stateMu.Unlock()
+	e.clearProxyBreadcrumb()
 	e.logTimeline(start, time.Since(start), "WINCRED_WRITE", fmt.Sprintf("Đã ghi token mới của %s vào WinCred", targetEmail))
 
 	// 2. Try zero-restart RAM Hot-Swap immediately (no need to wait on child commands since LS is NOT killed!)
@@ -1377,9 +1678,7 @@ func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fro
 			// Immediately sync onboarding storage + notify UI Sync Hub before secondary summary RPCs so renderer
 			// updates fze.cache in 0ms ahead of any focus or status refresh event.
 			e.syncOnboardingState(targetEmail, true)
-			if e.deps.OnUISync != nil {
-				e.deps.OnUISync(targetEmail)
-			}
+			e.notifyUISync(targetEmail, false)
 			uiSyncedEarly = true
 			if sum := e.deps.QueryActiveSummary(); sum != nil {
 				e.updateActiveQuotaSummaryIfManaged(sum)
@@ -1476,8 +1775,8 @@ func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fro
 		}
 	}
 
-	if !uiSyncedEarly && e.deps.OnUISync != nil {
-		e.deps.OnUISync(targetEmail)
+	if !uiSyncedEarly {
+		e.notifyUISync(targetEmail, false)
 	}
 
 	// Automatically pre-warm any newly promoted Top-N standby 5h candidate in the background
@@ -2761,8 +3060,10 @@ func (e *Engine) PromoteToUltraIfPreferred(ctx context.Context) (bool, string, e
 		if err := e.waitAutoIdleIfBusy(ctx, "prefer_ultra_upgrade"); err != nil {
 			return false, "", err
 		}
-	} else if err := e.waitLiveRPCTurnBoundary(ctx, "prefer_ultra_upgrade", false); err != nil {
-		return false, "", err
+	} else if !e.canUsePerStepProxy(ctx) {
+		if err := e.waitLiveRPCTurnBoundary(ctx, "prefer_ultra_upgrade", false); err != nil {
+			return false, "", err
+		}
 	}
 
 	e.switchMu.Lock()
@@ -2804,8 +3105,9 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	pinned := e.pinnedEmail
 	pinnedBySw := e.pinnedBySwitcher
 	curState := e.state
+	deferredWinCred := e.pendingWinCredCommit
 	e.stateMu.RUnlock()
-	if curState == StateSwitching {
+	if curState == StateSwitching || deferredWinCred {
 		return false
 	}
 	if pinned == "" {
@@ -2977,6 +3279,7 @@ func (e *Engine) Run(ctx context.Context) {
 	var lastActiveQuotaPoll time.Time
 	var lastActivePollEmail string
 	var lastExpiredBucketCheck time.Time
+	var lastLeaseMaintainCheck time.Time
 	var lastPreemptCheck time.Time
 	var lastUltraCheck time.Time
 	var busyDefer BusyDeferralState
@@ -2994,12 +3297,14 @@ func (e *Engine) Run(ctx context.Context) {
 		e.stateMu.Unlock()
 	}
 
-	if initSum := e.deps.QueryActiveSummary(); initSum != nil && strings.TrimSpace(initSum.Email) != "" {
+	if initSum := e.effectiveActiveSummary(); initSum != nil && strings.TrimSpace(initSum.Email) != "" {
 		e.syncOnboardingState(initSum.Email, true)
-		if e.deps.OnUISync != nil {
-			e.deps.OnUISync(initSum.Email)
-		}
+		e.stateMu.RLock()
+		initDef := e.pendingWinCredCommit
+		e.stateMu.RUnlock()
+		e.notifyUISync(initSum.Email, initDef)
 	}
+	_ = e.EnsureCloudCodeProxyBound(ctx)
 	if e.deps.DismissOnboarding != nil {
 		go RunOnboardingPopupWatcher(ctx)
 	}
@@ -3016,24 +3321,62 @@ func (e *Engine) Run(ctx context.Context) {
 				}()
 			}
 
-			// Never evaluate triggers, evacuations, or RAM drift while an active switch or IdleGate wait is already underway
-			// (prevents 19ms TOCTOU double-switches between HotSwapLS RAM update and switch completion).
+			// Never evaluate triggers, evacuations, or RAM drift while an active switch is mid-swap.
+			// During WAITING_IDLE, keep active-account onboarding & live Cloud Code 5h/Weekly quota polling fresh
+			// while still skipping ReconcilePinnedAccount, evacuations, and auto-switch triggers to avoid double-switches.
 			e.stateMu.RLock()
 			curEngineState := e.state
 			e.stateMu.RUnlock()
-			if curEngineState == StateSwitching || curEngineState == StateWaitingIdle {
+			if curEngineState == StateSwitching {
+				continue
+			}
+			_ = e.EnsureCloudCodeProxyBound(ctx)
+			e.CommitDeferredWinCredIfSafe(ctx)
+			if time.Since(lastLeaseMaintainCheck) >= 12*time.Second {
+				lastLeaseMaintainCheck = time.Now()
+				e.MaintainWinCredSessionLease(ctx)
+			}
+			if curEngineState == StateWaitingIdle {
+				if wSum := e.effectiveActiveSummary(); wSum != nil && strings.TrimSpace(wSum.Email) != "" {
+					e.ensureOnboardingForActiveEmail(wSum.Email)
+					e.updateActiveQuotaSummaryIfManaged(wSum)
+					agentBusyWait := false
+					if e.deps.IdleGate != nil {
+						gst := e.deps.IdleGate.Status()
+						agentBusyWait = gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
+					}
+					waitPollInterval := 25 * time.Second
+					if agentBusyWait {
+						waitPollInterval = 8 * time.Second
+					}
+					if !strings.EqualFold(lastActivePollEmail, wSum.Email) || time.Since(lastActiveQuotaPoll) >= waitPollInterval {
+						lastActivePollEmail = wSum.Email
+						lastActiveQuotaPoll = time.Now()
+						activeEmailCopy := wSum.Email
+						go func() {
+							qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
+							defer cancelQ()
+							_, _ = e.RefreshQuotas(qCtx, activeEmailCopy)
+						}()
+					}
+				}
 				continue
 			}
 
 			// Always guard against stale onTokenRefreshed RAM/WinCred hijacks and keep onboarding state synced 24/7,
 			// even during post-switch cooldowns or when AutoSwitchEnabled is toggled off!
-			sum := e.deps.QueryActiveSummary()
+			sum := e.effectiveActiveSummary()
 			if sum != nil && strings.TrimSpace(sum.Email) != "" {
 				if e.ReconcilePinnedAccount(ctx, sum.Email) {
 					continue
 				}
 				e.ensureOnboardingForActiveEmail(sum.Email)
-				e.updateActiveQuotaSummaryIfManaged(sum)
+				e.stateMu.RLock()
+				isDefSum := e.pendingWinCredCommit && strings.EqualFold(e.proxyActiveEmail, sum.Email)
+				e.stateMu.RUnlock()
+				if !isDefSum {
+					e.updateActiveQuotaSummaryIfManaged(sum)
+				}
 
 				// If the currently running IDE account has been turned OFF ("status": "off"), evacuate immediately!
 				if e.deps.Store != nil {
@@ -3244,8 +3587,13 @@ func (e *Engine) Run(ctx context.Context) {
 			}
 			accQuota, hasQuota := e.deps.Quotas.Get(sum.Email)
 			_, reason := EvaluateAutoSwitchTriggerWithContext(sum, accQuota, hasQuota, cfg, quotaStalled, activeAgents, activeSubs, maxCtxTokens)
+			if reason == "" && e.deps.Health != nil {
+				if th, okH := e.deps.Health.Snapshot()[strings.ToLower(strings.TrimSpace(sum.Email))]; okH && strings.EqualFold(th.Status, "revoked") {
+					reason = "token_revoked_auto_rescue"
+				}
+			}
 			if reason != "" {
-				if gateBusy && !quotaStalled {
+				if gateBusy && !quotaStalled && !e.canUsePerStepProxy(ctx) && reason != "token_revoked_auto_rescue" {
 					liveFrac := activeBusySignatureFraction(sum, accQuota, hasQuota, cfg)
 					sig := ComputeBusyActivitySignature(activeAgents, activeSubs, activeRanPIDs, maxCtxTokens, liveFrac)
 					if activeStepCount > 0 {
@@ -3398,7 +3746,882 @@ func (e *Engine) ensureOnboardingForActiveEmail(email string) {
 		return
 	}
 	e.syncOnboardingState(em, true)
-	if e.deps.OnUISync != nil {
-		e.deps.OnUISync(em)
+	e.stateMu.RLock()
+	def := e.pendingWinCredCommit && strings.EqualFold(e.proxyActiveEmail, em)
+	e.stateMu.RUnlock()
+	e.notifyUISync(em, def)
+}
+
+type proxyBreadcrumbJSON struct {
+	Email     string    `json:"email"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (e *Engine) saveProxyBreadcrumb(email string) {
+	if e == nil || strings.TrimSpace(e.deps.ProxyStatePath) == "" {
+		return
 	}
+	em := strings.ToLower(strings.TrimSpace(email))
+	if em == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(e.deps.ProxyStatePath), 0o700)
+	raw, err := json.Marshal(proxyBreadcrumbJSON{Email: em, UpdatedAt: time.Now().UTC()})
+	if err == nil {
+		_ = os.WriteFile(e.deps.ProxyStatePath, raw, 0o600)
+	}
+}
+
+func (e *Engine) clearProxyBreadcrumb() {
+	if e == nil || strings.TrimSpace(e.deps.ProxyStatePath) == "" {
+		return
+	}
+	_ = os.Remove(e.deps.ProxyStatePath)
+}
+
+func (e *Engine) restoreProxyBreadcrumb() {
+	if e == nil || strings.TrimSpace(e.deps.ProxyStatePath) == "" {
+		return
+	}
+	raw, err := os.ReadFile(e.deps.ProxyStatePath)
+	if err != nil {
+		return
+	}
+	var parsed proxyBreadcrumbJSON
+	if json.Unmarshal(raw, &parsed) != nil {
+		return
+	}
+	em := strings.ToLower(strings.TrimSpace(parsed.Email))
+	if em == "" || (!parsed.UpdatedAt.IsZero() && time.Since(parsed.UpdatedAt) > 6*time.Hour) {
+		_ = os.Remove(e.deps.ProxyStatePath)
+		return
+	}
+	if e.deps.Store != nil {
+		if cred, cErr := e.deps.Store.GetAccountCredential(em); cErr != nil || strings.EqualFold(cred.Status, "off") {
+			_ = os.Remove(e.deps.ProxyStatePath)
+			return
+		}
+	}
+	e.stateMu.Lock()
+	e.proxyActiveEmail = em
+	e.pinnedEmail = em
+	e.pinnedBySwitcher = true
+	e.pendingWinCredCommit = true
+	e.stateMu.Unlock()
+}
+
+func (e *Engine) notifyUISync(email string, proxyOverride bool) {
+	if e == nil {
+		return
+	}
+	if e.deps.OnUISyncWithOverride != nil {
+		e.deps.OnUISyncWithOverride(email, proxyOverride)
+		return
+	}
+	if e.deps.OnUISync != nil {
+		e.deps.OnUISync(email)
+	}
+}
+
+func (e *Engine) resolveAccountProjectID(ctx context.Context, cred vault.StoredCredential) string {
+	em := strings.ToLower(strings.TrimSpace(cred.Email))
+	if p := strings.TrimSpace(cred.ProjectID); p != "" {
+		return p
+	}
+	if e.deps.Quotas != nil && em != "" {
+		if q, ok := e.deps.Quotas.Get(em); ok && strings.TrimSpace(q.ProjectID) != "" {
+			return strings.TrimSpace(q.ProjectID)
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = e.RefreshQuotas(qCtx, em)
+		cancel()
+		if q2, ok2 := e.deps.Quotas.Get(em); ok2 && strings.TrimSpace(q2.ProjectID) != "" {
+			return strings.TrimSpace(q2.ProjectID)
+		}
+	}
+	return "aicode-consumers"
+}
+
+func (e *Engine) buildProxyTarget(ctx context.Context, cred vault.StoredCredential) ccpaproxy.TargetAccount {
+	proj := e.resolveAccountProjectID(ctx, cred)
+	return ccpaproxy.TargetAccount{
+		Email:        strings.ToLower(strings.TrimSpace(cred.Email)),
+		AccessToken:  strings.TrimSpace(cred.AccessToken),
+		RefreshToken: strings.TrimSpace(cred.RefreshToken),
+		ProjectID:    proj,
+		Expiry:       cred.Expiry,
+	}
+}
+
+func (e *Engine) syncProxyTargetForCredential(ctx context.Context, cred vault.StoredCredential) {
+	if e == nil {
+		return
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	if p != nil && strings.TrimSpace(cred.Email) != "" {
+		p.SetTarget(e.buildProxyTarget(ctx, cred))
+	}
+}
+
+// CloudCodeProxy returns the attached loopback CCPA proxy instance, if configured.
+func (e *Engine) CloudCodeProxy() *ccpaproxy.Proxy {
+	if e == nil {
+		return nil
+	}
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
+	return e.cloudCodeProxy
+}
+
+// AttachNewCloudCodeProxy creates and attaches a loopback CCPA reverse proxy wired to Engine's token refresh,
+// project resolution, and transparent 401/429 pre-stream failover callbacks.
+func (e *Engine) AttachNewCloudCodeProxy(upstreamBaseURL string) *ccpaproxy.Proxy {
+	p := ccpaproxy.New(ccpaproxy.Config{
+		UpstreamBaseURL: upstreamBaseURL,
+		MountPrefix:     ccpaproxy.DefaultMountPrefix,
+		RefreshAccount: func(ctx context.Context, email string, force bool) (ccpaproxy.TargetAccount, error) {
+			em := strings.ToLower(strings.TrimSpace(email))
+			if e.deps.Store == nil || em == "" {
+				return ccpaproxy.TargetAccount{}, errors.New("missing store or email")
+			}
+			cred, err := e.deps.Store.GetAccountCredential(em)
+			if err != nil {
+				return ccpaproxy.TargetAccount{}, err
+			}
+			if !force && strings.TrimSpace(cred.AccessToken) != "" && (cred.Expiry.IsZero() || time.Until(cred.Expiry) >= 4*time.Minute) {
+				return e.buildProxyTarget(ctx, cred), nil
+			}
+			if e.deps.Refresher == nil || strings.TrimSpace(cred.RefreshToken) == "" {
+				return ccpaproxy.TargetAccount{}, errors.New("missing refresher or refresh_token")
+			}
+			refAcc, refErr := e.deps.Refresher(ctx, cred.RefreshToken)
+			if e.deps.Health != nil {
+				e.deps.Health.RecordOutcome(em, refAcc.Expiry, true, refErr)
+			}
+			if refErr != nil {
+				return ccpaproxy.TargetAccount{}, refErr
+			}
+			cred.AccessToken = strings.TrimSpace(refAcc.AccessToken)
+			if strings.TrimSpace(refAcc.RefreshToken) != "" {
+				cred.RefreshToken = strings.TrimSpace(refAcc.RefreshToken)
+			}
+			cred.Expiry = refAcc.Expiry
+			_ = e.deps.Store.SaveAuthenticatedAccount(vault.AccountInput{
+				Email:        cred.Email,
+				AccessToken:  cred.AccessToken,
+				RefreshToken: cred.RefreshToken,
+				Expiry:       cred.Expiry,
+				Tier:         cred.Tier,
+				ProjectID:    cred.ProjectID,
+				Status:       cred.Status,
+			})
+			return e.buildProxyTarget(ctx, cred), nil
+		},
+		ResolveProjectID: func(ctx context.Context, email string, _ string) (string, error) {
+			if e.deps.Store != nil {
+				if cred, err := e.deps.Store.GetAccountCredential(email); err == nil {
+					return e.resolveAccountProjectID(ctx, cred), nil
+				}
+			}
+			return "aicode-consumers", nil
+		},
+		FailoverAccount: func(ctx context.Context, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
+			return e.handleProxyStepFailover(ctx, failedEmail, statusCode, reason)
+		},
+	})
+	e.proxyMu.Lock()
+	e.cloudCodeProxy = p
+	e.proxyMu.Unlock()
+	return p
+}
+
+func splitFailoverReasonAndModel(reason string) (string, string) {
+	r := strings.TrimSpace(reason)
+	if idx := strings.Index(r, ":"); idx > 0 && idx+1 < len(r) {
+		return r[:idx], strings.TrimSpace(r[idx+1:])
+	}
+	return r, ""
+}
+
+func inferPoolFromRequestModel(modelID string, fallbackPool string) string {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	if low != "" {
+		if strings.Contains(low, "claude") || strings.Contains(low, "sonnet") || strings.Contains(low, "opus") || strings.Contains(low, "gpt") {
+			return PoolModeClaude
+		}
+		if strings.Contains(low, "gemini") {
+			return PoolModeGemini
+		}
+	}
+	return fallbackPool
+}
+
+func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
+	failedNorm := strings.ToLower(strings.TrimSpace(failedEmail))
+	if statusCode == http.StatusTooManyRequests && e.deps.Config != nil && !e.deps.Config.Get().AutoSwitchEnabled {
+		return ccpaproxy.TargetAccount{}, false
+	}
+	baseReason, reqModelID := splitFailoverReasonAndModel(reason)
+	_, activePool := e.currentActiveContext()
+	effectivePool := inferPoolFromRequestModel(reqModelID, activePool)
+	if statusCode == http.StatusUnauthorized && e.deps.Health != nil && failedNorm != "" {
+		e.deps.Health.RecordOutcome(failedNorm, time.Now(), true, &oauthflow.TokenRefreshError{
+			Revoked: true,
+			Err:     errors.New(`oauth2: "invalid_grant" "Bad Request"`),
+		})
+	}
+	if statusCode == http.StatusTooManyRequests && e.deps.Quotas != nil && failedNorm != "" {
+		if prevQ, okQ := e.deps.Quotas.Get(failedNorm); okQ {
+			if strings.EqualFold(effectivePool, PoolModeClaude) {
+				prevQ.ClaudeFiveHourFraction = 0
+			} else {
+				prevQ.FiveHourFraction = 0
+			}
+			prevQ.MinModelFraction = 0
+			prevQ.LastUpdated = time.Now().UTC()
+			e.deps.Quotas.Set(prevQ)
+		}
+		go func(em string) {
+			qCtx, cancelQ := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelQ()
+			_, _ = e.RefreshQuotas(qCtx, em)
+		}(failedNorm)
+	}
+	if statusCode == http.StatusForbidden && e.deps.Quotas != nil && failedNorm != "" {
+		if prevQ, okQ := e.deps.Quotas.Get(failedNorm); okQ {
+			prevQ.IsForbidden = true
+			prevQ.Status = "forbidden"
+			prevQ.LastUpdated = time.Now().UTC()
+			e.deps.Quotas.Set(prevQ)
+		} else {
+			e.deps.Quotas.Set(AccountQuota{
+				Email:       failedNorm,
+				IsForbidden: true,
+				Status:      "forbidden",
+				LastUpdated: time.Now().UTC(),
+			})
+		}
+		go func(em string) {
+			qCtx, cancelQ := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelQ()
+			_, _ = e.RefreshQuotas(qCtx, em)
+		}(failedNorm)
+	}
+	if statusCode == http.StatusNotFound && reqModelID != "" && e.deps.Quotas != nil && failedNorm != "" {
+		e.deps.Quotas.RecordUnsupportedModel(failedNorm, reqModelID)
+	}
+	cred, err := e.selectAndPrepareCandidate(ctx, failedNorm, effectivePool, reqModelID)
+	if err != nil {
+		return ccpaproxy.TargetAccount{}, false
+	}
+	if baseReason != "" && reqModelID != "" {
+		reason = fmt.Sprintf("%s (%s)", baseReason, reqModelID)
+	}
+	targetEmail := strings.ToLower(strings.TrimSpace(cred.Email))
+	target := e.buildProxyTarget(ctx, cred)
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	if p != nil {
+		p.SetTarget(target)
+	}
+	now := time.Now()
+	busy := e.isBusyForWinCredCommit()
+
+	e.stateMu.Lock()
+	e.switchSeq++
+	e.pinnedEmail = targetEmail
+	e.pinnedBySwitcher = true
+	e.proxyActiveEmail = targetEmail
+	e.pendingWinCredCommit = true
+	e.stateMu.Unlock()
+	e.saveProxyBreadcrumb(targetEmail)
+	e.syncOnboardingState(targetEmail, true)
+	e.notifyUISync(targetEmail, true)
+
+	msg := fmt.Sprintf("🛡️ Tự cứu hộ ngầm (%d %s) từ %s sang %s · 0 đứt mạch Agent", statusCode, reason, nonEmptyEmail(failedNorm), targetEmail)
+	e.logTimeline(now, 0, "PROXY_FAILOVER", msg)
+	e.appendEvent(SwitchEvent{
+		Timestamp: now,
+		Mode:      "auto",
+		FromEmail: failedNorm,
+		ToEmail:   targetEmail,
+		Success:   true,
+		Message:   msg,
+	})
+	e.setState(StateIdle, msg, "")
+	if !busy {
+		go e.CommitDeferredWinCredIfSafe(context.Background())
+	}
+	return target, true
+}
+
+// SetProxyEndpointURL sets the local loopback URL (e.g. "http://127.0.0.1:18990/cloudcode-pa") once the HTTP server is listening,
+// seeding the initial active account into the proxy and binding live language_server hubs via SetCloudCodeURLRPC.
+func (e *Engine) SetProxyEndpointURL(proxyURL string) {
+	if e == nil {
+		return
+	}
+	cleanURL := strings.TrimRight(strings.TrimSpace(proxyURL), "/")
+	e.proxyMu.Lock()
+	e.proxyEndpointURL = cleanURL
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+
+	if p != nil && e.deps.Store != nil {
+		seedEmail := e.InitialActiveEmail()
+		if seedEmail != "" {
+			if cred, err := e.deps.Store.GetAccountCredential(seedEmail); err == nil && strings.TrimSpace(cred.AccessToken) != "" {
+				p.SetTarget(e.buildProxyTarget(context.Background(), cred))
+			}
+		}
+	}
+	if cleanURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		_ = e.EnsureCloudCodeProxyBound(ctx)
+		cancel()
+	}
+}
+
+// EnsureCloudCodeProxyBound binds any newly discovered live language_server hub PIDs to proxyEndpointURL via SetCloudCodeURLRPC.
+func (e *Engine) EnsureCloudCodeProxyBound(ctx context.Context) bool {
+	if e == nil || e.deps.BindCloudCodeURL == nil {
+		return false
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	url := e.proxyEndpointURL
+	e.proxyMu.Unlock()
+	if p == nil || url == "" {
+		return false
+	}
+
+	pids, _ := e.deps.BindCloudCodeURL(ctx, url)
+	if len(pids) == 0 {
+		return false
+	}
+	e.proxyMu.Lock()
+	alive := make(map[uint32]string, len(pids))
+	for _, pid := range pids {
+		alive[pid] = url
+	}
+	e.boundHubPIDs = alive
+	e.proxyMu.Unlock()
+	return true
+}
+
+func (e *Engine) canUsePerStepProxy(ctx context.Context) bool {
+	if e == nil {
+		return false
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	url := e.proxyEndpointURL
+	boundCnt := len(e.boundHubPIDs)
+	e.proxyMu.Unlock()
+	if p == nil || url == "" {
+		return false
+	}
+	if boundCnt > 0 {
+		return true
+	}
+	return e.EnsureCloudCodeProxyBound(ctx)
+}
+
+func (e *Engine) proxyTelemetrySnapshot() (bool, ccpaproxy.Stats) {
+	if e == nil {
+		return false, ccpaproxy.Stats{}
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	url := e.proxyEndpointURL
+	boundCnt := len(e.boundHubPIDs)
+	e.proxyMu.Unlock()
+	if p == nil {
+		return false, ccpaproxy.Stats{}
+	}
+	return url != "" && boundCnt > 0, p.SnapshotStats()
+}
+
+func (e *Engine) isBusyForWinCredCommit() bool {
+	if e == nil || e.deps.IdleGate == nil {
+		return false
+	}
+	e.deps.IdleGate.EvaluateOnce()
+	gst := e.deps.IdleGate.Status()
+	return e.isEffectiveLiveRPCTurnBusy(gst)
+}
+
+func (e *Engine) effectiveActiveSummary() *idlegate.UserQuotaCreditsSummary {
+	if e == nil || e.deps.QueryActiveSummary == nil {
+		return nil
+	}
+	raw := e.deps.QueryActiveSummary()
+	e.stateMu.RLock()
+	deferred := e.pendingWinCredCommit
+	proxyEm := e.proxyActiveEmail
+	e.stateMu.RUnlock()
+	if !deferred || proxyEm == "" {
+		return raw
+	}
+	var cp idlegate.UserQuotaCreditsSummary
+	if raw != nil {
+		cp = *raw
+	}
+	if strings.EqualFold(strings.TrimSpace(cp.Email), proxyEm) {
+		return &cp
+	}
+	cp.Email = proxyEm
+	if e.deps.Quotas != nil {
+		if q, ok := e.deps.Quotas.Get(proxyEm); ok {
+			cp.UserTierName = q.Tier
+			cp.AICreditsAmount = q.AICreditsAmount
+			cp.AICreditsMinUse = q.AICreditsMinUse
+			cp.HasGeminiQuota = true
+			cp.HasGeminiWeeklyQuota = true
+			cp.HasGeminiFiveHourQuota = true
+			cp.GeminiWeeklyMinFraction = q.WeeklyFraction
+			cp.GeminiFiveHourMinFraction = q.FiveHourFraction
+			cp.GeminiMinFraction = math.Min(q.WeeklyFraction, q.FiveHourFraction)
+			cp.HasClaudeQuota = q.HasClaudeQuota
+			cp.HasClaudeWeeklyQuota = q.HasClaudeQuota
+			cp.HasClaudeFiveHourQuota = q.HasClaudeQuota
+			cp.ClaudeWeeklyMinFraction = q.ClaudeWeeklyFraction
+			cp.ClaudeFiveHourMinFraction = q.ClaudeFiveHourFraction
+			cp.ClaudeMinFraction = math.Min(q.ClaudeWeeklyFraction, q.ClaudeFiveHourFraction)
+			cp.HasModelQuota = true
+			cp.HasActiveModelQuota = true
+			if strings.EqualFold(cp.ActiveModelPool, PoolModeClaude) && q.HasClaudeQuota {
+				cp.ActiveModelFraction = cp.ClaudeMinFraction
+			} else {
+				cp.ActiveModelFraction = cp.GeminiMinFraction
+			}
+			cp.MinModelFraction = cp.ActiveModelFraction
+		}
+	}
+	return &cp
+}
+
+func (e *Engine) executePerStepProxySwitchLocked(ctx context.Context, fromEmail string, cred vault.StoredCredential, mode string, reason string) (SwitchResult, error) {
+	start := time.Now()
+	targetEmail := strings.ToLower(strings.TrimSpace(cred.Email))
+	fromNorm := strings.ToLower(strings.TrimSpace(fromEmail))
+
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	if p == nil {
+		return SwitchResult{}, errors.New("per-step proxy chưa khởi tạo")
+	}
+
+	target := e.buildProxyTarget(ctx, cred)
+	p.SetTarget(target)
+
+	e.stateMu.Lock()
+	e.switchSeq++
+	e.pinnedEmail = targetEmail
+	e.pinnedBySwitcher = true
+	e.proxyActiveEmail = targetEmail
+	e.pendingWinCredCommit = true
+	if CanonicalTierGroup(e.resolveAccountTier(targetEmail)) == TierGroupFree {
+		delete(e.observedPaidInSession, targetEmail)
+	}
+	delete(e.freeConfirmInFlight, targetEmail)
+	delete(e.freeConfirmedReady, targetEmail)
+	if fromNorm != "" {
+		delete(e.freeConfirmInFlight, fromNorm)
+		delete(e.freeConfirmedReady, fromNorm)
+	}
+	e.stateMu.Unlock()
+
+	e.saveProxyBreadcrumb(targetEmail)
+	e.syncOnboardingState(targetEmail, true)
+	e.notifyUISync(targetEmail, true)
+	if e.deps.RefreshHubModels != nil {
+		go func() {
+			mCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			e.deps.RefreshHubModels(mCtx)
+		}()
+	}
+
+	dur := time.Since(start)
+	e.logTimeline(start, dur, "PROXY_STEP_SWITCH", fmt.Sprintf("Tiếp nối từng bước sang %s (project=%s) · giữ sống 100%% Agent/Subagent, hoãn ghi WinCred tới khi rảnh", targetEmail, target.ProjectID))
+	msg := fmt.Sprintf("⚡ Đã nối tiếp từng bước sang %s (%dms) · 0 ngắt Agent (đồng bộ nền WinCred khi rảnh)", targetEmail, dur.Milliseconds())
+	switchedNow := time.Now()
+	e.appendEvent(SwitchEvent{
+		Timestamp:  switchedNow,
+		Mode:       mode,
+		FromEmail:  fromEmail,
+		ToEmail:    targetEmail,
+		Success:    true,
+		Message:    msg,
+		DurationMs: dur.Milliseconds(),
+	})
+	if e.deps.IdleGate != nil {
+		e.deps.IdleGate.MarkQuotaStallHandled(switchedNow)
+	}
+	e.setState(StateIdle, msg, "")
+	e.TriggerAutoPrimeAsync()
+
+	return SwitchResult{
+		FromEmail:  fromEmail,
+		ToEmail:    targetEmail,
+		Mode:       mode,
+		Reason:     "per_step_proxy_handoff",
+		DurationMs: dur.Milliseconds(),
+		HotSwapped: true,
+		SwitchedAt: switchedNow,
+		Duration:   dur,
+	}, nil
+}
+
+// CommitDeferredWinCredIfSafe writes any deferred per-step proxy target account to WinCred + HotSwapLS
+// once all active Agent/Subagent turns finish naturally (or immediately if the underlying AuthClient session lost valid auth).
+func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
+	if e == nil || e.deps.Store == nil || e.deps.WriteCredentials == nil {
+		return false
+	}
+	e.stateMu.RLock()
+	pending := e.pendingWinCredCommit
+	targetEmail := e.proxyActiveEmail
+	curState := e.state
+	lastAuthChk := e.lastAuthValidCheck
+	e.stateMu.RUnlock()
+	if !pending || targetEmail == "" || curState == StateSwitching {
+		return false
+	}
+
+	busy := e.isBusyForWinCredCommit()
+	authBroken := false
+	if busy && e.deps.CheckHubsAuthValid != nil && (lastAuthChk.IsZero() || time.Since(lastAuthChk) >= 6*time.Second) {
+		e.stateMu.Lock()
+		e.lastAuthValidCheck = time.Now()
+		e.stateMu.Unlock()
+		allValid, checked := e.deps.CheckHubsAuthValid(ctx)
+		if checked > 0 && !allValid {
+			if e.canUsePerStepProxy(ctx) && e.healBusyWinCredPlaceholderLease(ctx) {
+				healedValid, healedChecked := e.deps.CheckHubsAuthValid(ctx)
+				if healedChecked == 0 || healedValid {
+					authBroken = false
+				} else {
+					authBroken = true
+				}
+			} else {
+				authBroken = true
+			}
+		}
+	}
+	if busy && !authBroken {
+		return false
+	}
+
+	if !e.switchMu.TryLock() {
+		return false
+	}
+	defer e.switchMu.Unlock()
+
+	e.stateMu.RLock()
+	pending = e.pendingWinCredCommit
+	targetEmail = e.proxyActiveEmail
+	e.stateMu.RUnlock()
+	if !pending || targetEmail == "" {
+		return false
+	}
+	if !authBroken && e.isBusyForWinCredCommit() {
+		return false
+	}
+
+	cred, err := e.prepareCredential(ctx, targetEmail)
+	if err != nil {
+		return false
+	}
+	if !authBroken && e.isBusyForWinCredCommit() {
+		return false
+	}
+
+	start := time.Now()
+	e.syncOnboardingState(targetEmail, false)
+	if err := e.deps.WriteCredentials(cred); err != nil {
+		return false
+	}
+	e.noteFullWinCredWrite(targetEmail, cred.Expiry)
+	swapped := true
+	if e.deps.HotSwapLS != nil {
+		em, ok, _ := e.deps.HotSwapLS(ctx, targetEmail)
+		if (!ok || strings.TrimSpace(em) == "") && e.deps.PreSwapLogoutLS != nil && !e.isBusyForWinCredCommit() {
+			e.deps.PreSwapLogoutLS(ctx)
+			if e.deps.WriteCredentials(cred) == nil {
+				em, ok, _ = e.deps.HotSwapLS(ctx, targetEmail)
+			}
+		}
+		swapped = ok && strings.EqualFold(strings.TrimSpace(em), targetEmail)
+	}
+	if !swapped {
+		return false
+	}
+
+	e.stateMu.Lock()
+	if strings.EqualFold(e.proxyActiveEmail, targetEmail) {
+		e.pendingWinCredCommit = false
+		if e.state == StateIdle {
+			e.statusMsg = fmt.Sprintf("✅ Đã đồng bộ hoàn tất %s xuống WinCred & RAM (0 ngắt quãng)", targetEmail)
+		}
+	}
+	e.stateMu.Unlock()
+	e.clearProxyBreadcrumb()
+	e.syncOnboardingState(targetEmail, true)
+	e.notifyUISync(targetEmail, false)
+	e.logTimeline(start, time.Since(start), "DEFERRED_WINCRED_COMMIT", fmt.Sprintf("Hoàn tất đồng bộ nền WinCred & HotSwapLS cho %s lúc phiên rảnh (%dms)", targetEmail, time.Since(start).Milliseconds()))
+	return true
+}
+
+func (e *Engine) noteFullWinCredWrite(email string, exp time.Time) {
+	if e == nil {
+		return
+	}
+	em := strings.ToLower(strings.TrimSpace(email))
+	if exp.IsZero() {
+		exp = time.Now().Add(55 * time.Minute)
+	}
+	e.leaseMu.Lock()
+	e.lastLeaseEmail = em
+	e.lastLeaseRefreshAt = time.Now()
+	e.lastLeaseCommittedExp = exp
+	e.leaseMu.Unlock()
+}
+
+func stripWinCredLeaseSuffix(tok string) string {
+	t := strings.TrimSpace(tok)
+	if idx := strings.Index(t, ".agy-lease-"); idx > 0 {
+		return t[:idx]
+	}
+	return t
+}
+
+func isOAuthRevokedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var tre *oauthflow.TokenRefreshError
+	if errors.As(err, &tre) && tre.Revoked {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "invalid_grant") || strings.Contains(low, "token has been expired or revoked")
+}
+
+func (e *Engine) healBusyWinCredPlaceholderLease(ctx context.Context) bool {
+	if e == nil || e.deps.ReadWinCredState == nil || e.deps.ExtendWinCredLease == nil {
+		return false
+	}
+	wc, ok := e.deps.ReadWinCredState()
+	if !ok || strings.TrimSpace(wc.Email) == "" {
+		return false
+	}
+	wcEmail := strings.ToLower(strings.TrimSpace(wc.Email))
+	baseTok := stripWinCredLeaseSuffix(wc.AccessToken)
+	if baseTok == "" {
+		baseTok = "ya29.agy-placeholder"
+	}
+
+	e.leaseMu.Lock()
+	e.leaseNonceSeq++
+	seq := e.leaseNonceSeq
+	leaseExp := time.Now().Add(90 * time.Minute)
+	if !wc.Expiry.IsZero() && wc.Expiry.Add(30*time.Minute).After(leaseExp) {
+		leaseExp = wc.Expiry.Add(30 * time.Minute)
+	}
+	if strings.EqualFold(e.lastLeaseEmail, wcEmail) && !e.lastLeaseCommittedExp.IsZero() && e.lastLeaseCommittedExp.Add(30*time.Minute).After(leaseExp) {
+		leaseExp = e.lastLeaseCommittedExp.Add(30 * time.Minute)
+	}
+	e.leaseMu.Unlock()
+
+	leaseTok := fmt.Sprintf("%s.agy-lease-%d", baseTok, seq)
+	if err := e.deps.ExtendWinCredLease(wcEmail, leaseTok, leaseExp); err != nil {
+		return false
+	}
+	if e.deps.SyncSameAccountSessionLS != nil {
+		e.deps.SyncSameAccountSessionLS(ctx)
+	}
+	e.leaseMu.Lock()
+	e.lastLeaseEmail = wcEmail
+	e.lastLeaseRefreshAt = time.Now()
+	e.lastLeaseCommittedExp = leaseExp
+	e.leaseMu.Unlock()
+
+	e.logTimeline(time.Now(), 0, "WINCRED_LEASE_KEEPALIVE", fmt.Sprintf("Gia hạn giữ chỗ UpdateSession cho %s tới %s (0 CancelAllActive khi Agent đang bận)", wcEmail, leaseExp.Format("15:04:05")))
+	return true
+}
+
+// MaintainWinCredSessionLease proactively refreshes or extends the currently WinCred-resident account's OAuth lease
+// 10+ minutes BEFORE language_server.exe's 5-minute expiryDelta triggers an in-memory doRefresh().
+// - If the WinCred account's refresh_token is healthy: refreshes via Google OAuth and updates language_server.exe in-place
+//   via UpdateSession (0 CancelAllActive) so language_server.exe never hits expiryDelta.
+// - If the WinCred account's refresh_token is revoked (invalid_grant): immediately switches Per-Step Proxy to a healthy
+//   backup account in 0ms and extends the placeholder WinCred lease via UpdateSession while Agents/Subagents are busy.
+func (e *Engine) MaintainWinCredSessionLease(ctx context.Context) bool {
+	if e == nil || e.deps.ReadWinCredState == nil || e.deps.ExtendWinCredLease == nil || e.deps.Store == nil {
+		return false
+	}
+	if !e.leaseRunMu.TryLock() {
+		return false
+	}
+	defer e.leaseRunMu.Unlock()
+
+	wc, ok := e.deps.ReadWinCredState()
+	if !ok || strings.TrimSpace(wc.Email) == "" {
+		return false
+	}
+	wcEmail := strings.ToLower(strings.TrimSpace(wc.Email))
+
+	e.leaseMu.Lock()
+	sameEmail := strings.EqualFold(e.lastLeaseEmail, wcEmail)
+	lastRefAt := e.lastLeaseRefreshAt
+	lastExp := e.lastLeaseCommittedExp
+	e.leaseMu.Unlock()
+
+	cred, credErr := e.deps.Store.GetAccountCredential(wcEmail)
+	isKnownRevoked := false
+	if e.deps.Health != nil {
+		if th, okH := e.deps.Health.Snapshot()[wcEmail]; okH && strings.EqualFold(th.Status, "revoked") {
+			isKnownRevoked = true
+		}
+	}
+
+	effectiveExp := wc.Expiry
+	if sameEmail && !lastExp.IsZero() && (effectiveExp.IsZero() || lastExp.After(effectiveExp)) {
+		effectiveExp = lastExp
+	}
+	if credErr == nil && !cred.Expiry.IsZero() && !sameEmail && (effectiveExp.IsZero() || cred.Expiry.After(effectiveExp)) {
+		effectiveExp = cred.Expiry
+	}
+
+	needsLease := false
+	if isKnownRevoked {
+		needsLease = effectiveExp.IsZero() || time.Until(effectiveExp) < 25*time.Minute
+	} else if effectiveExp.IsZero() || time.Until(effectiveExp) < 16*time.Minute {
+		needsLease = true
+	} else if !sameEmail || lastRefAt.IsZero() || time.Since(lastRefAt) >= 38*time.Minute {
+		needsLease = true
+	}
+	if !needsLease {
+		return false
+	}
+
+	refreshTok := strings.TrimSpace(wc.RefreshToken)
+	if credErr == nil && strings.TrimSpace(cred.RefreshToken) != "" {
+		refreshTok = strings.TrimSpace(cred.RefreshToken)
+	}
+
+	var refAcc oauthflow.AuthorizedAccount
+	var refErr error
+	if isKnownRevoked {
+		refErr = &oauthflow.TokenRefreshError{
+			Revoked: true,
+			Err:     errors.New(`oauth2: "invalid_grant" "Bad Request"`),
+		}
+	} else if e.deps.Refresher != nil && refreshTok != "" {
+		rCtx, cancelR := context.WithTimeout(ctx, 10*time.Second)
+		refAcc, refErr = e.deps.Refresher(rCtx, refreshTok)
+		cancelR()
+		if e.deps.Health != nil {
+			e.deps.Health.RecordOutcome(wcEmail, refAcc.Expiry, true, refErr)
+		}
+	} else {
+		return false
+	}
+
+	if refErr == nil && strings.TrimSpace(refAcc.AccessToken) != "" {
+		newTok := strings.TrimSpace(refAcc.AccessToken)
+		newExp := refAcc.Expiry
+		if newExp.IsZero() {
+			newExp = time.Now().Add(58 * time.Minute)
+		}
+		if credErr == nil {
+			rtSave := cred.RefreshToken
+			if strings.TrimSpace(refAcc.RefreshToken) != "" {
+				rtSave = strings.TrimSpace(refAcc.RefreshToken)
+			}
+			_ = e.deps.Store.SaveAuthenticatedAccount(vault.AccountInput{
+				Email:        cred.Email,
+				AccessToken:  newTok,
+				RefreshToken: rtSave,
+				Expiry:       newExp,
+				Tier:         cred.Tier,
+				ProjectID:    cred.ProjectID,
+				Status:       cred.Status,
+			})
+		}
+		e.proxyMu.Lock()
+		p := e.cloudCodeProxy
+		e.proxyMu.Unlock()
+		if p != nil {
+			if curT, hasT := p.CurrentTarget(); hasT && strings.EqualFold(curT.Email, wcEmail) {
+				curT.AccessToken = newTok
+				curT.Expiry = newExp
+				p.SetTarget(curT)
+			}
+		}
+
+		winCredExp := newExp
+		if !wc.Expiry.IsZero() && !winCredExp.After(wc.Expiry) {
+			winCredExp = wc.Expiry.Add(time.Minute)
+		}
+		if sameEmail && !lastExp.IsZero() && !winCredExp.After(lastExp) {
+			winCredExp = lastExp.Add(time.Minute)
+		}
+		if err := e.deps.ExtendWinCredLease(wcEmail, newTok, winCredExp); err != nil {
+			return false
+		}
+		if e.deps.SyncSameAccountSessionLS != nil {
+			e.deps.SyncSameAccountSessionLS(ctx)
+		}
+		e.leaseMu.Lock()
+		e.lastLeaseEmail = wcEmail
+		e.lastLeaseRefreshAt = time.Now()
+		e.lastLeaseCommittedExp = winCredExp
+		e.leaseMu.Unlock()
+		return true
+	}
+
+	if isOAuthRevokedError(refErr) && e.canUsePerStepProxy(ctx) {
+		activeEm, _ := e.currentActiveContext()
+		e.stateMu.RLock()
+		proxyEm := e.proxyActiveEmail
+		deferred := e.pendingWinCredCommit
+		e.stateMu.RUnlock()
+		currentServed := activeEm
+		if deferred && proxyEm != "" {
+			currentServed = proxyEm
+		}
+		if currentServed == "" || strings.EqualFold(currentServed, wcEmail) {
+			_, _ = e.handleProxyStepFailover(ctx, wcEmail, http.StatusUnauthorized, "pre_expiry_invalid_grant")
+		}
+		if e.isBusyForWinCredCommit() {
+			return e.healBusyWinCredPlaceholderLease(ctx)
+		}
+		return e.CommitDeferredWinCredIfSafe(ctx)
+	}
+	return false
+}
+
+// DetachCloudCodeProxy commits any safe idle WinCred state and restores Google's direct upstream CloudCode URL
+// across all live language_server hubs before the daemon exits on intentional user quit.
+func (e *Engine) DetachCloudCodeProxy(ctx context.Context) {
+	if e == nil {
+		return
+	}
+	cCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	e.CommitDeferredWinCredIfSafe(cCtx)
+	if e.deps.BindCloudCodeURL != nil {
+		_, _ = e.deps.BindCloudCodeURL(cCtx, ccpaproxy.DefaultUpstreamBaseURL)
+	}
+	e.proxyMu.Lock()
+	e.proxyEndpointURL = ""
+	e.boundHubPIDs = make(map[uint32]string)
+	e.proxyMu.Unlock()
 }

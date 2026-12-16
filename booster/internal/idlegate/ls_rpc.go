@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -189,6 +190,7 @@ type NotFullyIdleSummaryRow struct {
 	NestingDepth         int
 	Status               string
 	LastModifiedTime     string
+	Title                string
 }
 
 // IsSubagentTrajectory returns true when traj belongs to a child subagent spawned by another conversation.
@@ -268,6 +270,13 @@ func postConnectRPCWithClient(ctx context.Context, client *http.Client, baseURL 
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
+		errPreview := strings.TrimSpace(string(body))
+		if len(errPreview) > 280 {
+			errPreview = errPreview[:280]
+		}
+		if errPreview != "" {
+			return fmt.Errorf("%s HTTP %d: %s", filepath.Base(path), resp.StatusCode, errPreview)
+		}
 		return fmt.Errorf("%s HTTP %d", filepath.Base(path), resp.StatusCode)
 	}
 	if respOut != nil && len(bytes.TrimSpace(body)) > 0 {
@@ -651,6 +660,28 @@ func QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB(
 	sqliteFreshSince time.Time,
 	sqliteFallback func(time.Time) (int, error),
 ) (int, int, int, string, error) {
+	roots, subs, steps, _, src, err := QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB(daemonDir, summaryDBPath, isAlive, now, sqliteFreshSince, sqliteFallback)
+	return roots, subs, steps, src, err
+}
+
+func cleanUTF8Title(raw string) string {
+	s := strings.TrimSpace(raw)
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return strings.TrimSpace(s)
+}
+
+// QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB returns active root agent count, subagent count, summed live step count,
+// sorted deduplicated UTF-8 human-readable titles of active root conversations, and telemetry source identifier.
+func QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB(
+	daemonDir string,
+	summaryDBPath string,
+	isAlive func(uint32) bool,
+	now time.Time,
+	sqliteFreshSince time.Time,
+	sqliteFallback func(time.Time) (int, error),
+) (int, int, int, []string, string, error) {
 	hubs := ParseLiveDaemonHubs(daemonDir, isAlive)
 	if len(hubs) > 0 {
 		if now.IsZero() {
@@ -706,6 +737,7 @@ func QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB(
 				}
 			}
 
+			titleByID := make(map[string]string, len(nfiRows))
 			if len(nfiRows) > 0 {
 				activeAncestors := make(map[string]bool, (len(seenSubs)+len(seenRoots))*2)
 				markTransitiveAncestors(seenSubs, parentOf, rootOf, activeAncestors)
@@ -715,6 +747,9 @@ func QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB(
 					id := strings.TrimSpace(row.ConversationID)
 					if id == "" {
 						continue
+					}
+					if t := cleanUTF8Title(row.Title); t != "" {
+						titleByID[id] = t
 					}
 					traj, exists := allLiveTrajs[id]
 					if !exists || traj.Killed {
@@ -747,14 +782,35 @@ func QueryDetailedLiveTurnsAndStepsFromDirWithSummaryDB(
 					stepSum += t.StepCount
 				}
 			}
-			return len(seenRoots), len(seenSubs), stepSum, TurnSourceLanguageServerRPC, nil
+
+			var titles []string
+			if len(titleByID) > 0 {
+				candidateIDs := make(map[string]bool, len(seenRoots)+len(seenSubs))
+				for id := range seenRoots {
+					candidateIDs[id] = true
+				}
+				markTransitiveAncestors(seenSubs, parentOf, rootOf, candidateIDs)
+				seenTitle := make(map[string]bool, len(candidateIDs))
+				for id := range candidateIDs {
+					t := titleByID[id]
+					if t != "" && !seenTitle[t] {
+						seenTitle[t] = true
+						titles = append(titles, t)
+					}
+				}
+				sort.Strings(titles)
+				if len(titles) > 6 {
+					titles = titles[:6]
+				}
+			}
+			return len(seenRoots), len(seenSubs), stepSum, titles, TurnSourceLanguageServerRPC, nil
 		}
 	}
 	if sqliteFallback == nil {
-		return 0, 0, 0, TurnSourceSQLiteFallback, nil
+		return 0, 0, 0, nil, TurnSourceSQLiteFallback, nil
 	}
 	turns, err := sqliteFallback(sqliteFreshSince)
-	return turns, 0, 0, TurnSourceSQLiteFallback, err
+	return turns, 0, 0, nil, TurnSourceSQLiteFallback, err
 }
 
 // ClassifyQuotaResetWindow classifies a GetUserStatus quotaInfo.resetTime timestamp relative to now into:
@@ -1115,6 +1171,32 @@ func HasAuthTokenRPC(ctx context.Context, baseURL string, csrfToken string) (boo
 // GetAuthStatusRPC validates/refreshes auth status cache inside a running language_server.
 func GetAuthStatusRPC(ctx context.Context, baseURL string, csrfToken string) error {
 	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/GetAuthStatus", csrfToken, struct{}{}, nil)
+}
+
+// QueryAuthValidStatusRPC queries GetAuthStatus on a live language_server and returns whether AuthClient holds valid auth.
+func QueryAuthValidStatusRPC(ctx context.Context, baseURL string, csrfToken string) (bool, error) {
+	var parsed struct {
+		AuthResult struct {
+			HasValidAuth    bool `json:"hasValidAuth"`
+			HasValidAuthAlt bool `json:"has_valid_auth"`
+		} `json:"authResult"`
+	}
+	if err := postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/GetAuthStatus", csrfToken, struct{}{}, &parsed); err != nil {
+		return false, err
+	}
+	return parsed.AuthResult.HasValidAuth || parsed.AuthResult.HasValidAuthAlt, nil
+}
+
+// SetCloudCodeURLRPC dynamically redirects CodeAssistClient's Cloud Code PA endpoint on a live consumer language_server
+// without touching AuthClient, incrementing sessionGeneration, resetting MCP sessions, or canceling active Cascades.
+func SetCloudCodeURLRPC(ctx context.Context, baseURL string, csrfToken string, cloudCodeURL string) error {
+	target := strings.TrimRight(strings.TrimSpace(cloudCodeURL), "/")
+	if target == "" {
+		return fmt.Errorf("cloudCodeURL không được để trống")
+	}
+	return postConnectRPC(ctx, baseURL, "/exa.language_server_pb.LanguageServerService/SetCloudCodeURL", csrfToken, map[string]string{
+		"url": target,
+	}, nil)
 }
 
 // RefreshModelConfigDataRPC triggers GetCascadeModelConfigData on a live language_server so CodeAssistClient

@@ -15,6 +15,7 @@ import (
 
 	"as-oauth-booster/internal/autostart"
 	"as-oauth-booster/internal/browserscan"
+	"as-oauth-booster/internal/ccpaproxy"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
@@ -48,6 +49,7 @@ type Server struct {
 	uiSyncHub         *uisync.Hub
 	uiBridgeMgr       *uisync.BridgeManager
 	uiActivatePending atomic.Bool
+	cloudCodeProxy    *ccpaproxy.Proxy
 	autostartMgr      *autostart.Manager
 	systrayCtrl    systray.Controller
 	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
@@ -105,6 +107,11 @@ func (s *Server) SetUISync(hub *uisync.Hub, mgr *uisync.BridgeManager) {
 	s.uiBridgeMgr = mgr
 }
 
+// SetCloudCodeProxy mounts the local loopback CCPA per-step account proxy at /cloudcode-pa/.
+func (s *Server) SetCloudCodeProxy(p *ccpaproxy.Proxy) {
+	s.cloudCodeProxy = p
+}
+
 // SetAutostartManager attaches the Windows Startup manager for live Control Center toggling.
 func (s *Server) SetAutostartManager(mgr *autostart.Manager) {
 	s.autostartMgr = mgr
@@ -126,6 +133,11 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 // Handler returns the HTTP handler routing UI and API endpoints.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+
+	if s.cloudCodeProxy != nil {
+		mux.Handle(ccpaproxy.DefaultMountPrefix+"/", s.cloudCodeProxy)
+		mux.Handle(ccpaproxy.DefaultMountPrefix, s.cloudCodeProxy)
+	}
 
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
 		if len(systray.EmbeddedIconICO) == 0 {
@@ -188,6 +200,7 @@ func (s *Server) Handler() http.Handler {
 			"last_message":      bSt.LastMessage,
 			"seq":               curEv.Seq,
 			"email":             curEmail,
+			"proxy_override":    curEv.ProxyOverride,
 			"bridge_marker":     uisync.BridgeMarker,
 		}
 	}
@@ -475,13 +488,41 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		var req struct {
-			Email string `json:"email"`
-			Force bool   `json:"force"`
+			Email         string `json:"email"`
+			Force         bool   `json:"force"`
+			AsyncWhenBusy bool   `json:"async_when_busy"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Minute)
+		target := strings.TrimSpace(req.Email)
+		if req.AsyncWhenBusy && !req.Force {
+			res, queued, err := s.switcherEngine.QueueOrExecuteManualSwitch(r.Context(), target, switcher.ManualSwitchOptions{
+				Force: req.Force,
+			}, 100*time.Millisecond)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			if queued {
+				st := s.switcherEngine.Status()
+				writeJSON(w, http.StatusOK, map[string]any{
+					"queued":               true,
+					"from_email":           res.FromEmail,
+					"to_email":             res.ToEmail,
+					"mode":                 res.Mode,
+					"reason":               res.Reason,
+					"state":                st.State,
+					"status_message":       st.StatusMessage,
+					"pending_target_email": st.PendingTargetEmail,
+					"pending_mode":         st.PendingMode,
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), switcher.MaxBusyActiveTurnHardCap)
 		defer cancel()
-		res, err := s.switcherEngine.SwitchManualWithOptions(ctx, strings.TrimSpace(req.Email), switcher.ManualSwitchOptions{
+		res, err := s.switcherEngine.SwitchManualWithOptions(ctx, target, switcher.ManualSwitchOptions{
 			Force: req.Force,
 		})
 		if err != nil {
@@ -489,6 +530,24 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("/api/switcher/cancel-wait", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.switcherEngine == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Switcher Engine chưa được khởi tạo"})
+			return
+		}
+		canceled := s.switcherEngine.CancelPendingManualSwitch()
+		st := s.switcherEngine.Status()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"canceled":       canceled,
+			"state":          st.State,
+			"status_message": st.StatusMessage,
+		})
 	})
 
 	mux.HandleFunc("/api/switcher/toggle-account", func(w http.ResponseWriter, r *http.Request) {

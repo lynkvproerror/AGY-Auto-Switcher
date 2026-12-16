@@ -1034,3 +1034,131 @@ func TestIsLanguageServerProcessAlive_RejectsReusedPIDAndMarkQuotaStallHandled(t
 		t.Fatal("expected newer post-switch 429 error to raise QuotaStalled=true")
 	}
 }
+
+func TestQueryDetailedLiveTurnsStepsAndTitles_ResolvesActiveRootVietnameseTitles(t *testing.T) {
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python required to seed test SQLite database")
+	}
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "conversation_summaries.db")
+	nowUTC := time.Date(2026, 12, 16, 5, 20, 0, 0, time.UTC)
+	freshSQLiteTS := nowUTC.Add(-15 * time.Second).Format("2006-01-02 15:04:05.000000+00:00")
+	oldRootSQLiteTS := nowUTC.Add(-3 * time.Hour).Format("2006-01-02 15:04:05.000000+00:00")
+	freshRPCTS := nowUTC.Add(-15 * time.Second).Format(time.RFC3339Nano)
+	oldRootRPCTS := nowUTC.Add(-3 * time.Hour).Format(time.RFC3339Nano)
+
+	script := fmt.Sprintf(`
+import sqlite3
+conn = sqlite3.connect(%q)
+conn.execute("""CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    parent_conversation_id TEXT NOT NULL DEFAULT '',
+    nesting_depth INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT '',
+    not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+    killed NUMERIC NOT NULL DEFAULT 0,
+    last_modified_time DATETIME NOT NULL
+)""")
+conn.executemany(
+    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+        ("root-meditation", "Phối khí Thiền định & Cân bằng Âm thanh", "", 0, "CASCADE_RUN_STATUS_RUNNING", 1, 0, %q),
+        ("root-teamwork", "Hoàn thiện Bản Hòa tấu Jazz Ballad", "", 0, "CASCADE_RUN_STATUS_IDLE", 1, 0, %q),
+        ("sub-teamwork-1", "", "root-teamwork", 1, "CASCADE_RUN_STATUS_RUNNING", 1, 0, %q),
+        ("root-idle-done", "Phiên đã xong hoàn toàn", "", 0, "CASCADE_RUN_STATUS_IDLE", 0, 0, %q),
+    ],
+)
+conn.commit()
+conn.close()
+`, dbPath, freshSQLiteTS, oldRootSQLiteTS, freshSQLiteTS, freshSQLiteTS)
+	if out, err := exec.Command("python", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("seed sqlite db: %v\n%s", err, string(out))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					"root-meditation": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_RUNNING",
+						"stepCount":          120,
+						"lastModifiedTime":   freshRPCTS,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "root-meditation"},
+					},
+					"root-teamwork": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_IDLE",
+						"stepCount":          40,
+						"lastModifiedTime":   oldRootRPCTS,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "root-teamwork"},
+					},
+					"sub-teamwork-1": map[string]any{
+						"status":           "CASCADE_RUN_STATUS_RUNNING",
+						"stepCount":        18,
+						"lastModifiedTime": freshRPCTS,
+						"trajectoryMetadata": map[string]any{
+							"parentConversationId": "root-teamwork",
+							"rootConversationId":   "root-teamwork",
+							"nestingDepth":         1,
+						},
+					},
+					"root-idle-done": map[string]any{
+						"status":             "CASCADE_RUN_STATUS_IDLE",
+						"stepCount":          10,
+						"lastModifiedTime":   freshRPCTS,
+						"trajectoryMetadata": map[string]any{"rootConversationId": "root-idle-done"},
+					},
+				},
+			})
+		case "/exa.language_server_pb.LanguageServerService/ListBackgroundTasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var port int
+	if _, err := fmt.Sscanf(srv.URL, "http://127.0.0.1:%d", &port); err != nil {
+		t.Fatalf("parse port: %v", err)
+	}
+	daemonDir := t.TempDir()
+	hubRaw := fmt.Sprintf(`{"pid":9991,"httpPort":%d,"csrfToken":"csrf-title"}`, port)
+	if err := os.WriteFile(filepath.Join(daemonDir, "hub_9991.json"), []byte(hubRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	roots, subs, steps, titles, src, err := QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB(
+		daemonDir, dbPath, func(pid uint32) bool { return pid == 9991 }, nowUTC, nowUTC.Add(-90*time.Second), nil,
+	)
+	if err != nil || src != TurnSourceLanguageServerRPC || roots != 2 || subs != 1 || steps != 178 {
+		t.Fatalf("expected roots=2 subs=1 steps=178, got roots=%d subs=%d steps=%d src=%q err=%v", roots, subs, steps, src, err)
+	}
+	if len(titles) != 2 || titles[0] != "Hoàn thiện Bản Hòa tấu Jazz Ballad" || titles[1] != "Phối khí Thiền định & Cân bằng Âm thanh" {
+		t.Fatalf("expected 2 Vietnamese root titles sorted cleanly, got %#v", titles)
+	}
+
+	det := NewDetector(
+		WithProcessScanner(func() ([]ProcessInfo, error) { return nil, nil }),
+		WithDetailedTurnStepTitleQuerier(func(cutoff time.Time) (int, int, int, []string, string, error) {
+			return QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB(
+				daemonDir, dbPath, func(pid uint32) bool { return pid == 9991 }, nowUTC, cutoff, nil,
+			)
+		}),
+	)
+	gate, err := NewGate(det, GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASTitles_%d`, time.Now().UnixNano()),
+		Enabled:         true,
+		ReleaseDebounce: 25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce()
+	gst := gate.Status()
+	if len(gst.ActiveTitles) != 2 || gst.ActiveTitles[0] != "Hoàn thiện Bản Hòa tấu Jazz Ballad" {
+		t.Fatalf("expected GateStatus.ActiveTitles populated, got %#v", gst.ActiveTitles)
+	}
+}

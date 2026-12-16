@@ -32,10 +32,14 @@
     .wrap { width: 100%; max-width: none; margin: 0; }
     header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 10px; margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--border);
+      gap: 8px; margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px solid var(--border);
     }
-    .brand h1 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -0.3px; line-height: 1.2; }
-    .brand p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+    .brand { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .brand h1 { margin: 0; font-size: 16.5px; font-weight: 800; letter-spacing: -0.3px; line-height: 1.2; white-space: nowrap; }
+    .hdr-chip {
+      padding: 3px 9px; font-size: 11.2px; font-weight: 700; border-radius: 999px;
+      line-height: 1.2; cursor: pointer;
+    }
     .badge {
       display: inline-flex; align-items: center; justify-content: center; gap: 5px;
       white-space: nowrap; line-height: 1.2;
@@ -149,66 +153,62 @@
       background: #080d19; border: 1px solid rgba(56, 189, 248, 0.24); font-size: 11.2px; color: #cbd5e1;
       font-variant-numeric: tabular-nums; white-space: nowrap;
     }
-    .sys-stack { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
-    .sys-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-      padding: 6px 10px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.8);
+    .sys-strip {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-top: 9px; padding: 5px 9px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.8);
     }
-    .sys-row-text { font-size: 12px; color: #cbd5e1; line-height: 1.35; flex: 1; min-width: 200px; }
-    .sys-btn { padding: 4px 10px; font-size: 11.5px; border-radius: 6px; flex-shrink: 0; }
+    .sys-inline { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .sys-row-text { font-size: 11.6px; color: #cbd5e1; line-height: 1.3; }
+    .sys-btn { padding: 2px 8px; font-size: 11px; border-radius: 5px; flex-shrink: 0; }
     .save-pill {
-      display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px;
-      font-size: 11px; font-weight: 700; background: rgba(148, 163, 184, 0.11);
-      border: 1px solid rgba(148, 163, 184, 0.26); color: #94a3b8; transition: all 0.18s; white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+      font-size: 10.8px; font-weight: 700; background: rgba(148, 163, 184, 0.11);
+      border: 1px solid rgba(148, 163, 184, 0.26); color: #94a3b8;
+      opacity: 0; pointer-events: none; transition: opacity 0.18s; white-space: nowrap;
     }
-    .save-pill.saving { background: rgba(56, 189, 248, 0.15); border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; }
-    .save-pill.saved { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.45); color: #4ade80; }
-    .cfg-switch-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
-    @media (max-width: 620px) { .cfg-switch-grid { grid-template-columns: 1fr; } }
+    .save-pill.saving { opacity: 1; background: rgba(56, 189, 248, 0.15); border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; }
+    .save-pill.saved { opacity: 1; background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.45); color: #4ade80; }
+    .save-pill.err { opacity: 1; background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.45); color: #fbbf24; }
+    .cfg-switch-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    @media (max-width: 680px) { .cfg-switch-grid { grid-template-columns: 1fr; } }
     .switch-tile {
-      position: relative; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 7px 10px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.82);
+      position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 5px 10px; min-height: 32px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.82);
       cursor: pointer; user-select: none; transition: background 0.15s, border-color 0.15s;
     }
     .switch-tile:hover { border-color: #3b5170; background: #0d1629; }
     .switch-tile.is-on { background: rgba(14, 165, 233, 0.09); border-color: rgba(56, 189, 248, 0.42); }
     .switch-tile.ultra-tile.is-on { background: rgba(168, 85, 247, 0.12); border-color: rgba(192, 132, 252, 0.52); }
     .switch-tile input[type="checkbox"] { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
-    .st-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-    .st-title { font-size: 12.4px; font-weight: 700; color: #f1f5f9; line-height: 1.25; }
+    .st-title { font-size: 12.2px; font-weight: 700; color: #f1f5f9; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .switch-tile.ultra-tile .st-title { color: #f3e8ff; }
-    .st-sub { font-size: 11px; color: #94a3b8; line-height: 1.25; }
     .switch-slider {
-      position: relative; width: 34px; height: 19px; border-radius: 999px; background: #1e293b;
+      position: relative; width: 32px; height: 18px; border-radius: 999px; background: #1e293b;
       border: 1px solid #334155; flex-shrink: 0; transition: background 0.18s, border-color 0.18s;
     }
     .switch-slider::after {
-      content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px;
+      content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px;
       border-radius: 50%; background: #cbd5e1; transition: transform 0.18s, background 0.18s;
     }
     .switch-tile input:checked + .switch-slider { background: #0284c7; border-color: #38bdf8; }
     .switch-tile.ultra-tile input:checked + .switch-slider { background: #9333ea; border-color: #c084fc; }
-    .switch-tile input:checked + .switch-slider::after { transform: translateX(15px); background: #ffffff; }
+    .switch-tile input:checked + .switch-slider::after { transform: translateX(14px); background: #ffffff; }
     .cfg-tier-bar {
       display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-      margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.82);
+      margin-top: 6px; padding: 5px 9px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.82);
     }
-    .cfg-tier-label { font-size: 12px; font-weight: 700; color: #cbd5e1; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-    .cfg-tier-chips { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .cfg-tier-label { font-size: 11.8px; font-weight: 700; color: #cbd5e1; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .cfg-tier-chips { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
     .tier-toggle-chip {
-      position: relative; display: inline-flex; align-items: center; gap: 6px;
-      height: 27px; padding: 0 9px; border-radius: 7px; font-size: 11.3px; font-weight: 800;
-      letter-spacing: 0.3px; background: #0d1526; border: 1px solid rgba(71, 85, 105, 0.55);
-      color: #64748b; cursor: pointer; user-select: none; opacity: 0.56;
+      position: relative; display: inline-flex; align-items: center; gap: 5px;
+      height: 25px; padding: 0 8px; border-radius: 6px; font-size: 11px; font-weight: 800;
+      letter-spacing: 0.25px; background: #0d1526; border: 1px solid rgba(71, 85, 105, 0.55);
+      color: #64748b; cursor: pointer; user-select: none; opacity: 0.52;
       transition: all 0.15s; white-space: nowrap; font-variant-numeric: tabular-nums;
     }
     .tier-toggle-chip:hover { opacity: 0.85; border-color: #64748b; }
     .tier-toggle-chip input[type="checkbox"] { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
-    .tier-toggle-chip .tt-state {
-      display: inline-flex; align-items: center; justify-content: center;
-      width: 14px; height: 14px; border-radius: 4px; font-size: 10px; font-weight: 900;
-      background: rgba(51, 65, 85, 0.65); color: #94a3b8;
-    }
+    .tier-toggle-chip .tt-state { display: none; }
     .tier-toggle-chip .tt-cnt {
       display: inline-flex; align-items: center; justify-content: center;
       min-width: 18px; height: 16px; padding: 0 5px; border-radius: 999px;
@@ -243,38 +243,30 @@
     }
     .tier-off-warn.visible { display: block; }
     .cfg-param-bar {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-      margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.8);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-top: 6px; padding: 5px 9px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.8);
     }
-    .param-group { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: #cbd5e1; }
+    .param-group { display: inline-flex; align-items: center; gap: 5px; flex-wrap: nowrap; font-size: 11.8px; color: #cbd5e1; }
     .param-group.dimmed { opacity: 0.62; }
     .stepper-box {
       display: inline-flex; align-items: center; background: #050912; border: 1px solid var(--border);
-      border-radius: 7px; overflow: hidden; height: 28px;
+      border-radius: 6px; overflow: hidden; height: 26px;
     }
     .stepper-box.weekly-stepper { border-color: rgba(52, 211, 153, 0.45); }
     .step-btn {
-      background: transparent; color: #cbd5e1; border: none; border-radius: 0; padding: 0 8px;
-      height: 100%; font-size: 14px; font-weight: 700; justify-content: center;
+      background: transparent; color: #cbd5e1; border: none; border-radius: 0; padding: 0 7px;
+      height: 100%; font-size: 13.5px; font-weight: 700; justify-content: center;
     }
     .step-btn:hover:not(:disabled) { background: rgba(56, 189, 248, 0.16); color: #fff; }
     .weekly-stepper .step-btn:hover:not(:disabled) { background: rgba(16, 185, 129, 0.22); color: #fff; }
     #cfgThresholdPct, #cfgWeeklyThresholdPct {
-      width: 42px; border: none; background: transparent; text-align: center; padding: 0 2px;
-      font-size: 12.5px; font-weight: 700; color: #f8fafc; -moz-appearance: textfield;
+      width: 38px; border: none; background: transparent; text-align: center; padding: 0 1px;
+      font-size: 12px; font-weight: 700; color: #f8fafc; -moz-appearance: textfield;
     }
     #cfgWeeklyThresholdPct { color: #d1fae5; }
     #cfgThresholdPct::-webkit-outer-spin-button, #cfgThresholdPct::-webkit-inner-spin-button,
     #cfgWeeklyThresholdPct::-webkit-outer-spin-button, #cfgWeeklyThresholdPct::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
-    .step-unit { font-size: 11.5px; color: #94a3b8; padding-right: 6px; font-weight: 700; }
-    .preset-chips { display: inline-flex; align-items: center; gap: 4px; }
-    .preset-chip {
-      padding: 3px 7px; font-size: 11px; font-weight: 700; border-radius: 6px;
-      background: rgba(30, 41, 59, 0.7); border: 1px solid rgba(51, 65, 85, 0.85); color: #94a3b8;
-    }
-    .preset-chip:hover:not(:disabled) { color: #e2e8f0; border-color: #475569; }
-    .preset-chip.active { background: rgba(14, 165, 233, 0.18); border-color: rgba(56, 189, 248, 0.6); color: #7dd3fc; }
-    .preset-chip.weekly-chip.active { background: rgba(16, 185, 129, 0.22); border-color: rgba(52, 211, 153, 0.65); color: #a7f3d0; }
+    .step-unit { font-size: 11px; color: #94a3b8; padding-right: 5px; font-weight: 700; }
     .stat-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .pill {
       background: #080d19; border: 1px solid var(--border); border-radius: 8px;
@@ -284,15 +276,15 @@
     .acc-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; background: #080d19; }
     table.acc-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     table.acc-table th {
-      text-align: left; padding: 7px 10px; color: var(--muted); font-weight: 600;
-      border-bottom: 1px solid var(--border); background: rgba(30, 41, 59, 0.55); font-size: 11.5px;
+      text-align: left; padding: 7px 8px; color: var(--muted); font-weight: 600;
+      border-bottom: 1px solid var(--border); background: rgba(30, 41, 59, 0.55); font-size: 11.4px;
       white-space: nowrap;
     }
-    table.acc-table td { padding: 6px 10px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
+    table.acc-table td { padding: 6px 8px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
     table.acc-table tr:last-child td { border-bottom: none; }
     table.acc-table tr.active-row { background: rgba(14, 165, 233, 0.10); }
     table.acc-table tr.disabled-row { opacity: 0.58; }
-    .qbar-wrap { width: 100%; min-width: 136px; max-width: 260px; }
+    .qbar-wrap { width: 100%; min-width: 118px; max-width: 205px; }
     .qbar-row + .qbar-row { margin-top: 4px; }
     .qbar-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.2px; font-weight: 700; margin-bottom: 2px; white-space: nowrap; }
     .q-rst { font-size: 10.6px; font-weight: 600; color: #94a3b8; font-variant-numeric: tabular-nums; }
@@ -310,15 +302,18 @@
       background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35); display: none;
     }
     .pending-box.active { display: block; }
-    .toolbar-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    .btn-tab {
-      padding: 7px 12px; font-size: 12.5px; border-radius: 9px;
-      background: #131d31; border: 1px solid var(--border); color: #cbd5e1;
+    .toolbar-tabs { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .drawer-seg {
+      display: inline-flex; align-items: center; gap: 4px; padding: 3px;
+      background: #0d1526; border: 1px solid var(--border); border-radius: 8px; flex-wrap: wrap;
     }
-    .btn-tab:hover:not(:disabled) { background: #1d2b45; color: #f8fafc; border-color: #3b5170; }
+    .btn-tab {
+      padding: 5px 10px; font-size: 12px; border-radius: 6px;
+      background: transparent; border: 1px solid transparent; color: #94a3b8;
+    }
+    .btn-tab:hover:not(:disabled) { background: rgba(30, 41, 59, 0.65); color: #f8fafc; }
     .btn-tab.active {
-      background: rgba(14, 165, 233, 0.16); border-color: rgba(56, 189, 248, 0.65); color: #7dd3fc;
-      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.18);
+      background: rgba(14, 165, 233, 0.18); border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc;
     }
     .tab-pill {
       display: inline-flex; align-items: center; justify-content: center;
@@ -349,21 +344,18 @@
 <body>
   <div class="wrap">
     <header>
-      <div class="brand" style="display:flex;align-items:center;gap:10px;">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="36" height="36" style="flex-shrink:0;border-radius:9px;">
+      <div class="brand">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="30" height="30" style="flex-shrink:0;border-radius:8px;">
           <rect x="8" y="8" width="240" height="240" rx="54" fill="#0B1226" stroke="#38BDF8" stroke-width="10"/>
           <text x="128" y="152" text-anchor="middle" font-family="Segoe UI, sans-serif" font-weight="900" font-size="68" fill="#F8FAFC">AGY</text>
         </svg>
-        <div>
-          <h1>⚡ AGY Auto Switcher</h1>
-          <p>Điều phối tài khoản Antigravity tự động · Đổi mượt không ngắt phiên làm việc</p>
-        </div>
+        <h1>⚡ AGY Auto Switcher</h1>
+        <span class="badge badge-ok" style="padding:2px 8px;font-size:11px;" id="engineStateBadge">🟢 Đang trực</span>
+        <span class="badge" style="padding:2px 9px;font-size:11px;" id="summaryBadge">Đang tải...</span>
       </div>
-      <div class="row">
-        <button type="button" class="badge" style="padding:4px 10px;font-size:11.5px;font-weight:700;cursor:pointer;display:none;" id="btnHideToTray" onclick="hideToTray()" title="Ẩn cửa sổ Bảng điều khiển xuống biểu tượng AGY ở khay hệ thống (dưới thanh Taskbar). Nhấp lại biểu tượng AGY dưới khay Taskbar để hiện lên tức thì!">📥 Thu xuống khay</button>
-        <button type="button" class="badge badge-muted" style="padding:4px 10px;font-size:11.5px;font-weight:700;" id="btnToggleAutostart" onclick="toggleAutostart()" title="Tự động khởi chạy ngầm AGY Auto Switcher (cổng 18990) ngay khi mở máy tính, không hiện cửa sổ đen">⚪ Khởi động cùng Windows: TẮT</button>
-        <span class="badge badge-ok" id="engineStateBadge">🟢 Đang trực</span>
-        <span class="badge" id="summaryBadge">Đang tải...</span>
+      <div class="row" style="gap:6px;">
+        <button type="button" class="badge badge-muted hdr-chip" id="btnToggleAutostart" onclick="toggleAutostart()" title="Tự động khởi chạy ngầm AGY Auto Switcher (cổng 18990) ngay khi mở máy tính">⚪ Cùng Win</button>
+        <button type="button" class="badge hdr-chip" style="display:none;" id="btnHideToTray" onclick="hideToTray()" title="Thu xuống khay hệ thống (Taskbar) — nhấp lại biểu tượng AGY dưới khay để mở">📥 Khay</button>
       </div>
     </header>
 
@@ -373,10 +365,10 @@
       <div class="card">
         <div>
           <div class="card-head-between">
-            <h2>🎯 Tài khoản Antigravity đang dùng</h2>
+            <h2>🎯 Tài khoản đang dùng</h2>
             <div class="row" style="gap:6px;">
-              <button class="btn-primary" style="padding:5px 11px;font-size:12px;" id="btnSmartSwitch" onclick="switchAccount('')" title="Chọn và chuyển ngay sang tài khoản tối ưu nhất theo cấu hình bên phải">⚡ Chuyển thông minh ngay</button>
-              <button class="btn-secondary" style="padding:5px 10px;font-size:12px;" id="btnRefreshAllQuota" onclick="refreshQuota('')" title="Đồng bộ kho, kiểm tra Token và cập nhật toàn bộ Quota &amp; AI Credits">🔄 Cập nhật toàn bộ</button>
+              <button class="btn-primary" style="padding:4px 10px;font-size:11.8px;" id="btnSmartSwitch" onclick="switchAccount('')" title="Chọn và chuyển ngay sang tài khoản tối ưu nhất theo cấu hình bên phải">⚡ Đổi ngay</button>
+              <button class="btn-secondary" style="padding:4px 9px;font-size:11.8px;" id="btnRefreshAllQuota" onclick="refreshQuota('')" title="Đồng bộ kho, kiểm tra Token và cập nhật toàn bộ Quota &amp; AI Credits">🔄 Làm mới</button>
             </div>
           </div>
           <div class="active-id-line">
@@ -384,65 +376,56 @@
             <span id="activeTierBadge"></span>
             <span style="font-size:11.8px;color:var(--muted);" id="engineStatusMsg">✓ Sẵn sàng tự động luân chuyển</span>
           </div>
+          <div id="pendingSwitchBar" style="display:none;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px;padding:5px 9px;border-radius:8px;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.28);font-size:11.4px;color:#fde68a;">
+            <span id="pendingSwitchText" style="flex:1;min-width:160px;line-height:1.35;"></span>
+            <button type="button" class="btn-primary sys-btn" id="btnForcePendingSwitch" style="background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="forcePendingSwitchNow()" title="Ép đổi nóng ngay lập tức (có hộp thoại cảnh báo nếu đang có Agent chạy)">⚡ Ép đổi ngay</button>
+            <button type="button" class="btn-secondary sys-btn" id="btnCancelPendingSwitch" onclick="cancelPendingSwitch(this)" title="Hủy hàng đợi chờ đổi tài khoản và giữ nguyên tài khoản đang dùng">✕ Hủy chờ</button>
+          </div>
           <div class="active-quota-strip" id="activeQuotaPills"></div>
         </div>
-        <div class="sys-stack">
-          <div class="sys-row" id="idleGateRow">
-            <span class="sys-row-text" id="idleGateReasonText">🟢 <b>Bảo vệ phiên đang làm</b> · Đang kiểm tra trạng thái...</span>
-            <button class="btn-secondary sys-btn" id="btnToggleIdleGate" onclick="toggleIdleGate()" title="Giữ an toàn khi có Agent đang chạy; chỉ tạm tắt nếu bạn muốn ép đổi tài khoản ngay lập tức">⏸️ Tạm tắt bảo vệ</button>
+        <div class="sys-strip">
+          <div class="sys-inline" id="idleGateRow">
+            <span class="sys-row-text" id="idleGateReasonText">🟢 <b>Bảo vệ phiên</b> · Đang kiểm tra...</span>
+            <button class="btn-secondary sys-btn" id="btnToggleIdleGate" onclick="toggleIdleGate()" title="Giữ an toàn khi có Agent đang chạy; chỉ tạm tắt nếu bạn muốn ép đổi tài khoản ngay lập tức">Tạm tắt</button>
           </div>
-          <div class="sys-row" id="uiSyncRow">
-            <span class="sys-row-text" id="uiSyncStatusText">⏳ <b>Đồng bộ nhãn IDE</b> · Đang kiểm tra...</span>
-            <div class="row" style="gap:6px;">
-              <span class="badge badge-ok" id="uiSyncDoneBadge" style="display:none;padding:3px 9px;font-size:11px;">✓ Đang bật</span>
-              <button class="btn-secondary sys-btn" style="display:none;" id="btnActivateUiSync" onclick="activateUiSyncNow()" title="Khởi động lại nhẹ cửa sổ giao diện 1 lần khi toàn bộ Agent đã rảnh để đồng bộ tức thì tên tài khoản">🔒 Đợi phiên rảnh</button>
-            </div>
+          <div class="sys-inline" id="uiSyncRow" style="margin-left:auto;">
+            <span class="sys-row-text" id="uiSyncStatusText" style="display:none;"></span>
+            <span class="badge badge-ok" id="uiSyncDoneBadge" style="display:none;padding:2px 8px;font-size:10.8px;" title="Đồng bộ nhãn IDE tức thì — tự cập nhật tên &amp; model sau &lt;0.3s không tải lại giao diện">⚡ IDE Sync ✓</span>
+            <button class="btn-secondary sys-btn" style="display:none;" id="btnActivateUiSync" onclick="activateUiSyncNow()" title="Khởi động lại nhẹ cửa sổ giao diện 1 lần khi toàn bộ Agent đã rảnh để áp dụng cầu nối hoặc bản cập nhật chờ">🔒 Chờ rảnh</button>
           </div>
         </div>
       </div>
 
       <div class="card">
         <div>
-          <div class="card-head-between">
-            <h2>⚙️ Tự động Luân chuyển Tài khoản</h2>
-            <span class="save-pill" id="cfgSaveStateBadge">✓ Tự động lưu &amp; áp dụng</span>
+          <div class="card-head-between" style="margin-bottom:6px;">
+            <h2>⚙️ Tự động Luân chuyển</h2>
+            <span class="save-pill" id="cfgSaveStateBadge">✓ Đã lưu</span>
           </div>
           <div class="cfg-switch-grid">
-            <label class="switch-tile" id="tileAutoSwitch">
-              <span class="st-copy">
-                <span class="st-title">⚡ Tự động đổi tài khoản</span>
-                <span class="st-sub">Chuyển ngầm khi Quota Giờ (5h) hoặc Quota Tuần chạm ngưỡng riêng bên dưới</span>
-              </span>
+            <label class="switch-tile" id="tileAutoSwitch" title="Tự động chuyển ngầm khi Quota Giờ (5h) hoặc Quota Tuần chạm ngưỡng riêng bên dưới">
+              <span class="st-title">⚡ Tự động đổi</span>
               <input type="checkbox" id="cfgAutoSwitch" onchange="onConfigControlChange()">
               <span class="switch-slider"></span>
             </label>
             <label class="switch-tile ultra-tile" id="tilePreferUltra" title="BẬT: Dùng hết tài khoản gói ULTRA trước mọi gói PRO. TẮT: Xếp ULTRA ngang hàng với PRO để luân chuyển theo hạn Reset.">
-              <span class="st-copy">
-                <span class="st-title">💎 Ưu tiên gói Ultra</span>
-                <span class="st-sub">Dùng hết gói Ultra trước khi chuyển sang gói Pro</span>
-              </span>
+              <span class="st-title">💎 Ưu tiên gói Ultra</span>
               <input type="checkbox" id="cfgPreferUltra" onchange="onConfigControlChange()">
               <span class="switch-slider"></span>
             </label>
-            <label class="switch-tile" id="tileLastMileDrain" title="Hạ ngưỡng cắt xuống ~6% khi tài khoản còn < 6h trước giờ Reset Tuần hoặc < 45p trước giờ Reset 5h">
-              <span class="st-copy">
-                <span class="st-title">🔥 Vét cạn trước giờ Reset</span>
-                <span class="st-sub">Dùng nốt tới ~6% khi còn &lt;6h Tuần hoặc &lt;45p bình 5h</span>
-              </span>
+            <label class="switch-tile" id="tileLastMileDrain" title="Hạ ngưỡng cắt xuống ~6% khi tài khoản còn &lt; 6h trước giờ Reset Tuần hoặc &lt; 45p trước giờ Reset 5h">
+              <span class="st-title">🔥 Vét cạn Reset</span>
               <input type="checkbox" id="cfgLastMileDrain" onchange="onConfigControlChange()">
               <span class="switch-slider"></span>
             </label>
-            <label class="switch-tile" id="tileAutoResume">
-              <span class="st-copy">
-                <span class="st-title">🔄 Tự gỡ nghẽn khi hết Quota</span>
-                <span class="st-sub">Đổi tài khoản &amp; chạy tiếp nếu phiên làm việc bị chặn</span>
-              </span>
+            <label class="switch-tile" id="tileAutoResume" style="display:none;" aria-hidden="true" title="Tùy chọn cũ tự chèn câu nhắc tiếp tục vào khung chat (đã ẩn vì cơ chế HotSwap trên RAM không ngắt phiên)">
+              <span class="st-title">💬 Tự nhắc chạy tiếp</span>
               <input type="checkbox" id="cfgAutoResume" onchange="onConfigControlChange()">
               <span class="switch-slider"></span>
             </label>
           </div>
           <div class="cfg-tier-bar" id="tierAllowBar">
-            <span class="cfg-tier-label" title="Bật hoặc Tắt độc lập từng loại gói đăng ký. Các gói đang BẬT được xếp ưu tiên tự động ULTRA → PRO → TRIAL → FREE; gói bị TẮT sẽ không tham gia luân chuyển.">🎟️ Cho phép dùng gói:</span>
+            <span class="cfg-tier-label" title="Bật hoặc Tắt độc lập từng loại gói đăng ký (thứ tự ưu tiên: ULTRA → PRO → TRIAL → FREE)">🎟️ Gói:</span>
             <div class="cfg-tier-chips">
               <label class="tier-toggle-chip tt-ultra is-on" id="tileAllowUltra" title="Bật/Tắt sử dụng tài khoản gói Google AI Ultra">
                 <input type="checkbox" id="cfgAllowUltra" checked onchange="onConfigControlChange()">
@@ -462,7 +445,7 @@
                 <span>◐ TRIAL</span>
                 <span class="tt-cnt" id="tierCntTrial">0</span>
               </label>
-              <label class="tier-toggle-chip tt-free is-on" id="tileAllowFree" title="Bật/Tắt sử dụng tài khoản gói Miễn phí (Antigravity Starter Quota — tự động dùng dự phòng sau gói trả phí hoặc dùng riêng khi tắt gói trả phí)">
+              <label class="tier-toggle-chip tt-free is-on" id="tileAllowFree" title="Bật/Tắt sử dụng tài khoản gói Miễn phí (Antigravity Starter Quota)">
                 <input type="checkbox" id="cfgAllowFree" checked onchange="onConfigControlChange()">
                 <span class="tt-state" id="ttStateFree">✓</span>
                 <span>○ FREE</span>
@@ -475,40 +458,28 @@
         <div class="cfg-param-bar">
           <label class="param-group">
             <span>Ưu tiên:</span>
-            <select id="cfgRankStrategy" onchange="onConfigControlChange()" style="padding:4px 8px;font-size:12px;">
-              <option value="smart_burn">🔥 Sắp Reset dùng trước (Tối ưu)</option>
-              <option value="weekly_first">📊 Nhiều Quota Tuần → 5h</option>
-              <option value="fiveh_first">⚡ Nhiều Quota 5h → Tuần</option>
+            <select id="cfgRankStrategy" onchange="onConfigControlChange()" style="padding:3px 7px;font-size:11.6px;">
+              <option value="smart_burn">🔥 Sắp Reset trước</option>
+              <option value="weekly_first">📊 Nhiều Tuần → 5h</option>
+              <option value="fiveh_first">⚡ Nhiều 5h → Tuần</option>
             </select>
           </label>
           <div class="param-group" id="thresholdControlGroup">
-            <span style="color:#7dd3fc;font-weight:700;" title="Ngưỡng tự động chuyển theo lượng Quota Giờ (chu kỳ 5h ngắn hạn, áp dụng cho mọi tài khoản): chuyển sang tài khoản khác chờ hồi khi bình 5h chạm mức này">⏱️ Giờ (5h) ≤</span>
+            <span style="color:#7dd3fc;font-weight:700;" title="Ngưỡng tự động chuyển theo lượng Quota Giờ (chu kỳ 5h ngắn hạn): chuyển sang tài khoản khác chờ hồi khi bình 5h chạm mức này">⏱️ Giờ (5h) ≤</span>
             <div class="stepper-box">
               <button type="button" class="step-btn" id="btnThrDec" onclick="stepThreshold(-2)" title="Giảm ngưỡng Quota Giờ (5h) 2%">−</button>
               <input type="number" id="cfgThresholdPct" min="2" max="95" step="0.5" value="20" aria-label="Ngưỡng phần trăm đổi tài khoản theo Quota Giờ 5h">
               <span class="step-unit">%</span>
               <button type="button" class="step-btn" id="btnThrInc" onclick="stepThreshold(2)" title="Tăng ngưỡng Quota Giờ (5h) 2%">+</button>
             </div>
-            <div class="preset-chips">
-              <button type="button" class="preset-chip" data-pct="10" onclick="setThresholdPreset(10)">10%</button>
-              <button type="button" class="preset-chip" data-pct="15" onclick="setThresholdPreset(15)">15%</button>
-              <button type="button" class="preset-chip" data-pct="20" onclick="setThresholdPreset(20)">20%</button>
-              <button type="button" class="preset-chip" data-pct="30" onclick="setThresholdPreset(30)">30%</button>
-            </div>
           </div>
           <div class="param-group" id="weeklyThresholdControlGroup">
-            <span style="color:#6ee7b7;font-weight:700;" title="Ngưỡng tự động chuyển theo tổng Quota Tuần (chu kỳ 7 ngày dài hạn, áp dụng cho mọi tài khoản): giữ phiên không bị đổi sớm khi Quota Giờ (5h) vẫn còn dồi dào, vét sâu Quota Tuần tới 1%–2%">📅 Tuần ≤</span>
+            <span style="color:#6ee7b7;font-weight:700;" title="Ngưỡng tự động chuyển theo tổng Quota Tuần (chu kỳ 7 ngày dài hạn): giữ phiên không bị đổi sớm khi bình 5h vẫn còn">📅 Tuần ≤</span>
             <div class="stepper-box weekly-stepper">
               <button type="button" class="step-btn" id="btnWeeklyThrDec" onclick="stepWeeklyThreshold(-1)" title="Giảm ngưỡng Quota Tuần 1%">−</button>
               <input type="number" id="cfgWeeklyThresholdPct" min="1" max="95" step="0.5" value="2" aria-label="Ngưỡng phần trăm đổi tài khoản theo Quota Tuần">
               <span class="step-unit">%</span>
               <button type="button" class="step-btn" id="btnWeeklyThrInc" onclick="stepWeeklyThreshold(1)" title="Tăng ngưỡng Quota Tuần 1%">+</button>
-            </div>
-            <div class="preset-chips">
-              <button type="button" class="preset-chip weekly-chip" data-weekly-pct="1" onclick="setWeeklyThresholdPreset(1)">1%</button>
-              <button type="button" class="preset-chip weekly-chip" data-weekly-pct="2" onclick="setWeeklyThresholdPreset(2)">2%</button>
-              <button type="button" class="preset-chip weekly-chip" data-weekly-pct="5" onclick="setWeeklyThresholdPreset(5)">5%</button>
-              <button type="button" class="preset-chip weekly-chip" data-weekly-pct="10" onclick="setWeeklyThresholdPreset(10)">10%</button>
             </div>
           </div>
         </div>
@@ -516,24 +487,17 @@
     </div>
 
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
         <div>
-          <h2 style="margin:0;">📊 Danh sách Tài khoản &amp; Xếp hạng Ưu tiên (<span id="authCount">0</span>)</h2>
-          <p class="desc" style="margin:4px 0 0;" id="rankingDescLabel">Tự động xếp hạng tối ưu: <b style="color:#7dd3fc;">Gói → Áp lực đốt trước giờ Reset Tuần (% / ngày) + Đệm thông thoáng bình 5h</b>.</p>
+          <h2 style="margin:0;">📊 Danh sách Tài khoản (<span id="authCount">0</span>)</h2>
+          <p class="desc" style="margin:2px 0 0;font-size:11.6px;" id="rankingDescLabel">Xếp hạng: <b style="color:#7dd3fc;">🔥 Sắp Reset trước (Đệm 5h)</b>.</p>
         </div>
         <div class="toolbar-tabs">
-          <button class="btn-tab" id="tabBtnOAuth" onclick="toggleToolDrawer('oauth')" title="Mở nhanh khung ủy quyền Google OAuth 1-Click">
-            <span>➕ Thêm OAuth</span>
-            <span id="oauthPendingBadge" class="tab-pill warn" style="display:none;">⏳ Chờ</span>
+          <button class="btn-primary" id="btnAddAccountDrawer" style="padding:5px 11px;font-size:12px;" onclick="toggleAddAccountDrawer()" title="Thêm tài khoản mới qua Google OAuth 1-Click, nạp Refresh Token hoặc quét Profile trình duyệt">
+            <span>➕ Thêm tài khoản</span>
+            <span id="addDrawerBadge" class="tab-pill warn" style="display:none;">0</span>
           </button>
-          <button class="btn-tab" id="tabBtnImport" onclick="toggleToolDrawer('import')" title="Nạp danh sách Refresh Token đa định dạng">
-            <span>📥 Nạp Token</span>
-          </button>
-          <button class="btn-tab" id="tabBtnScan" onclick="toggleToolDrawer('scan')" title="Quét &amp; kiểm tra Gmail nghi vấn gói Pro trên các Profile trình duyệt">
-            <span>🔍 Quét Trình duyệt</span>
-            <span id="scanCandidateCount" class="tab-pill muted">0</span>
-          </button>
-          <button class="btn-danger" id="btnCleanup" style="display:none;padding:7px 11px;font-size:12.5px;" onclick="cleanupDrafts()">🧹 Dọn nháp (<span id="draftCount">0</span>)</button>
+          <button class="btn-danger" id="btnCleanup" style="display:none;padding:5px 10px;font-size:11.8px;" onclick="cleanupDrafts()">🧹 Dọn nháp (<span id="draftCount">0</span>)</button>
         </div>
       </div>
 
@@ -547,10 +511,25 @@
 
       <div id="toolDrawer" class="tool-drawer">
         <div class="drawer-head">
-          <div style="font-size:14px;font-weight:700;color:#e2e8f0;" id="drawerTitle">🚀 Thêm Tài khoản OAuth 1-Click</div>
-          <div class="row" style="gap:8px;flex:1;justify-content:flex-end;">
-            <input type="text" id="proxyInput" placeholder="🌐 Proxy tùy chọn: http://127.0.0.1:7890 (trống nếu trực tiếp)" style="width:310px;max-width:100%;padding:6px 10px;font-size:12px;">
-            <button class="btn-secondary" style="padding:6px 11px;font-size:12px;" onclick="closeToolDrawer()">✕ Thu gọn</button>
+          <div class="row" style="gap:10px;flex-wrap:wrap;">
+            <div class="drawer-seg" role="tablist" aria-label="Phương thức thêm tài khoản">
+              <button type="button" class="btn-tab" id="tabBtnOAuth" onclick="openToolDrawer('oauth')" title="Ủy quyền Google OAuth 1-Click">
+                <span>🔑 OAuth 1-Click</span>
+                <span id="oauthPendingBadge" class="tab-pill warn" style="display:none;">⏳ Chờ</span>
+              </button>
+              <button type="button" class="btn-tab" id="tabBtnImport" onclick="openToolDrawer('import')" title="Nạp danh sách Refresh Token đa định dạng">
+                <span>📥 Nạp Token</span>
+              </button>
+              <button type="button" class="btn-tab" id="tabBtnScan" onclick="openToolDrawer('scan')" title="Quét &amp; kiểm tra Gmail trên các Profile trình duyệt">
+                <span>🔍 Quét Trình duyệt</span>
+                <span id="scanCandidateCount" class="tab-pill muted">0</span>
+              </button>
+            </div>
+            <span style="font-size:12px;color:#94a3b8;display:none;" id="drawerTitle"></span>
+          </div>
+          <div class="row" style="gap:8px;justify-content:flex-end;">
+            <input type="text" id="proxyInput" placeholder="🌐 Proxy tùy chọn: http://127.0.0.1:7890" style="width:240px;max-width:100%;padding:5px 9px;font-size:11.8px;">
+            <button class="btn-secondary" style="padding:5px 10px;font-size:11.8px;" onclick="closeToolDrawer()">✕ Đóng</button>
           </div>
         </div>
 
@@ -650,6 +629,11 @@
     let dismissedPendingAuthUrl = '';
     let currentProHintSig = '';
     let pointerDownUntil = 0;
+    let lastObservedSwitchedAt = '';
+    let hadQueuedSwitchWaiting = false;
+    let latestGateActiveTitles = [];
+    let latestGateCounts = { agents: 0, subs: 0 };
+    let latestPendingTargetEmail = '';
     const autoResetCooldownMap = {};
 
     document.addEventListener('pointerdown', (ev) => {
@@ -658,20 +642,36 @@
       }
     }, true);
 
+    function syncAddDrawerButtonState() {
+      const addBtn = document.getElementById('btnAddAccountDrawer');
+      if (!addBtn) return;
+      const isOpen = !!activeToolTab;
+      addBtn.className = isOpen ? 'btn-secondary' : 'btn-primary';
+    }
+
+    function toggleAddAccountDrawer() {
+      if (activeToolTab) {
+        closeToolDrawer();
+      } else {
+        openToolDrawer('oauth');
+      }
+    }
+
     function openToolDrawer(tab) {
       activeToolTab = tab || '';
       const drawer = document.getElementById('toolDrawer');
       const titles = {
         oauth: '🚀 Thêm Tài khoản OAuth 1-Click',
-        import: '📥 Nạp Hàng loạt Refresh Token (Đa định dạng)',
-        scan: '🔍 Quét & Nạp Gmail trong Trình duyệt (Theo loại gói đang BẬT)'
+        import: '📥 Nạp Hàng loạt Refresh Token',
+        scan: '🔍 Quét & Nạp Gmail trong Trình duyệt'
       };
       if (!activeToolTab || !titles[activeToolTab]) {
         closeToolDrawer();
         return;
       }
       drawer.classList.add('open');
-      document.getElementById('drawerTitle').textContent = titles[activeToolTab];
+      const titleEl = document.getElementById('drawerTitle');
+      if (titleEl) titleEl.textContent = titles[activeToolTab];
       document.getElementById('drawerOAuth').classList.toggle('active', activeToolTab === 'oauth');
       document.getElementById('drawerImport').classList.toggle('active', activeToolTab === 'import');
       document.getElementById('drawerScan').classList.toggle('active', activeToolTab === 'scan');
@@ -679,6 +679,7 @@
       document.getElementById('tabBtnImport').classList.toggle('active', activeToolTab === 'import');
       document.getElementById('tabBtnScan').classList.toggle('active', activeToolTab === 'scan');
       document.getElementById('smartScanHint').classList.remove('visible');
+      syncAddDrawerButtonState();
       if (activeToolTab === 'scan' && latestScanPayload) {
         lastScanSignature = '';
         renderBrowserScanSection(latestScanPayload);
@@ -694,6 +695,7 @@
       document.getElementById('toolDrawer').classList.remove('open');
       ['drawerOAuth', 'drawerImport', 'drawerScan'].forEach(id => document.getElementById(id).classList.remove('active'));
       ['tabBtnOAuth', 'tabBtnImport', 'tabBtnScan'].forEach(id => document.getElementById(id).classList.remove('active'));
+      syncAddDrawerButtonState();
       if (latestScanPayload) renderBrowserScanSection(latestScanPayload);
     }
 
@@ -828,16 +830,7 @@
       return v;
     }
 
-    function syncPresetChips() {
-      const cur = roundPctInput((thrInput && thrInput.value) || '20', 20);
-      document.querySelectorAll('.preset-chip[data-pct]').forEach(btn => {
-        btn.classList.toggle('active', Math.abs(parseFloat(btn.getAttribute('data-pct')) - cur) < 1e-6);
-      });
-      const curWk = roundPctInput((weeklyThrInput && weeklyThrInput.value) || '2', 2);
-      document.querySelectorAll('.preset-chip[data-weekly-pct]').forEach(btn => {
-        btn.classList.toggle('active', Math.abs(parseFloat(btn.getAttribute('data-weekly-pct')) - curWk) < 1e-6);
-      });
-    }
+    function syncPresetChips() {}
 
     function canonicalTierGroupJs(tierRaw) {
       const t = (tierRaw || 'PRO').toUpperCase();
@@ -914,13 +907,13 @@
         clearTimeout(saveBadgeResetTimer);
         saveBadgeResetTimer = null;
       }
-      el.className = 'save-pill' + (mode ? (' ' + mode) : '');
-      el.textContent = text;
+      const cls = mode || (text ? 'err' : '');
+      el.className = 'save-pill' + (cls ? (' ' + cls) : '');
+      if (text) el.textContent = text;
       if (mode === 'saved') {
         saveBadgeResetTimer = setTimeout(() => {
           el.className = 'save-pill';
-          el.textContent = '✓ Tự động lưu & áp dụng';
-        }, 2200);
+        }, 1600);
       }
     }
 
@@ -1224,33 +1217,49 @@
             autoBtn.style.display = 'none';
           } else {
             autoBtn.style.display = 'inline-flex';
-            autoBtn.className = 'badge ' + (window.autostartEnabled ? 'badge-ok' : 'badge-muted');
-            autoBtn.textContent = window.autostartEnabled ? '🚀 Khởi động cùng Windows: BẬT' : '⚪ Khởi động cùng Windows: TẮT';
+            autoBtn.className = 'badge hdr-chip ' + (window.autostartEnabled ? 'badge-ok' : 'badge-muted');
+            autoBtn.textContent = window.autostartEnabled ? '🚀 Cùng Win' : '⚪ Cùng Win';
+            autoBtn.title = window.autostartEnabled
+              ? 'Đang BẬT tự khởi động ngầm cùng Windows (cổng 18990) — bấm để tắt'
+              : 'Đang TẮT tự khởi động cùng Windows — bấm để bật';
           }
         }
 
         idleGateEnabled = !!g.enabled;
         const gateBtn = document.getElementById('btnToggleIdleGate');
         if (gateBtn) {
-          gateBtn.textContent = idleGateEnabled ? '⏸️ Tạm tắt bảo vệ' : '🛡️ Bật lại bảo vệ';
+          gateBtn.textContent = idleGateEnabled ? 'Tạm tắt' : 'Bật lại';
           gateBtn.className = (idleGateEnabled ? 'btn-secondary' : 'btn-success') + ' sys-btn';
         }
         const agCnt = g.active_agent_count || 0;
         const subCnt = g.active_subagent_count || 0;
         const ranCnt = g.active_ran_count || 0;
+        latestGateCounts = { agents: agCnt, subs: subCnt };
+        latestGateActiveTitles = Array.isArray(g.active_titles) ? g.active_titles.filter(Boolean) : [];
         const busyParts = [];
         if (agCnt > 0) busyParts.push(agCnt + ' Agent');
-        if (subCnt > 0) busyParts.push(subCnt + ' Subagent');
-        if (ranCnt > 0) busyParts.push(ranCnt + ' tiến trình con');
+        if (subCnt > 0) busyParts.push(subCnt + ' Sub');
+        if (ranCnt > 0) busyParts.push(ranCnt + ' tiến trình');
         const gateEl = document.getElementById('idleGateReasonText');
         if (gateEl) {
           if (!idleGateEnabled) {
-            gateEl.innerHTML = '⚠️ <b style="color:#fbbf24;">Đã tạm tắt bảo vệ phiên</b> · Cho phép ép đổi ngay cả khi đang chạy tác vụ';
+            gateEl.innerHTML = '⚠️ <b style="color:#fbbf24;">Tắt bảo vệ phiên</b>';
+            gateEl.title = 'Đang tạm tắt bảo vệ phiên — cho phép ép đổi ngay cả khi đang chạy tác vụ';
           } else if (g.gate_locked) {
-            const detail = busyParts.length > 0 ? ('Đang chạy ' + busyParts.join(', ')) : 'Phiên đang chuyển bước';
-            gateEl.innerHTML = '🔒 <b style="color:#f8fafc;">Bảo vệ phiên đang làm</b> · ' + detail + ' <span style="color:#64748b;">(chờ xong mới đổi)</span>';
+            const detail = busyParts.length > 0 ? busyParts.join(' · ') : 'Đang chuyển bước';
+            const titlesNote = latestGateActiveTitles.length > 0
+              ? ('\nPhiên đang chạy: ' + latestGateActiveTitles.join(' · '))
+              : '';
+            if (sw.per_step_proxy_active) {
+              gateEl.innerHTML = '⚡ <b style="color:#7dd3fc;">Tiếp nối từng bước</b> · ' + detail;
+              gateEl.title = 'Đổi tài khoản có hiệu lực ngay ở bước LLM kế tiếp của từng Agent/Subagent (0 hủy phiên, đồng bộ nền WinCred khi rảnh)' + titlesNote;
+            } else {
+              gateEl.innerHTML = '🔒 <b style="color:#f8fafc;">Đang bảo vệ</b> · ' + detail;
+              gateEl.title = 'Chờ toàn bộ Agent/Subagent hoàn tất lượt hiện tại mới chuyển tài khoản' + titlesNote;
+            }
           } else {
-            gateEl.innerHTML = '🟢 <b style="color:#86efac;">Bảo vệ phiên đang làm</b> · Đang rảnh — sẵn sàng đổi tài khoản tức thì';
+            gateEl.innerHTML = '🟢 <b style="color:#86efac;">Bảo vệ phiên</b> · Đang rảnh';
+            gateEl.title = 'Phiên đang rảnh — sẵn sàng chuyển tài khoản tức thì';
           }
         }
 
@@ -1262,22 +1271,25 @@
         const isCompletelyIdle = !g.busy && agCnt === 0 && subCnt === 0 && ranCnt === 0;
         if (usEl && usRow) {
           if (us.state === 'connected') {
-            usRow.style.display = 'flex';
-            usEl.innerHTML = '⚡ <b style="color:#4ade80;">Đồng bộ nhãn IDE tức thì</b> · Tự cập nhật tên &amp; model sau &lt;0.3s (không tải lại)';
+            usRow.style.display = 'inline-flex';
+            usEl.style.display = 'none';
+            usEl.textContent = '';
             if (usDone) usDone.style.display = 'inline-flex';
             if (actBtn) actBtn.style.display = 'none';
           } else if (us.state === 'staged_pending_restart' || us.state === 'patched_awaiting_window') {
-            usRow.style.display = 'flex';
-            usEl.innerHTML = '⏳ <b style="color:#fbbf24;">Đồng bộ nhãn IDE chờ áp dụng</b> · Tự có hiệu lực ở lần mở lại Antigravity tới';
+            usRow.style.display = 'inline-flex';
+            usEl.style.display = 'inline';
+            usEl.innerHTML = '⏳ <b style="color:#fbbf24;">IDE Sync chờ mở lại</b>';
             if (usDone) usDone.style.display = 'none';
             if (actBtn) {
               actBtn.style.display = 'inline-flex';
               actBtn.disabled = !isCompletelyIdle;
               actBtn.className = (isCompletelyIdle ? 'btn-primary' : 'btn-secondary') + ' sys-btn';
-              actBtn.textContent = isCompletelyIdle ? '⚡ Kích hoạt ngay' : '🔒 Đợi phiên rảnh';
+              actBtn.textContent = isCompletelyIdle ? '⚡ Áp dụng' : '🔒 Chờ rảnh';
             }
           } else {
             usRow.style.display = 'none';
+            usEl.style.display = 'none';
             usEl.textContent = '';
             if (usDone) usDone.style.display = 'none';
             if (actBtn) actBtn.style.display = 'none';
@@ -1296,9 +1308,56 @@
         if (tierBadgeWrap) {
           tierBadgeWrap.innerHTML = activeAcc ? renderTierBadgeHtml(activeAcc.tier, activeAcc) : '';
         }
+        const rawState = sw.state || 'IDLE';
+        const pendingTargetRaw = (sw.pending_target_email || '').trim();
+        const pendingModeRaw = (sw.pending_mode || '').trim();
+        latestPendingTargetEmail = pendingTargetRaw;
         const stMsgEl = document.getElementById('engineStatusMsg');
         if (stMsgEl) {
-          stMsgEl.textContent = '· ' + humanizeEngineStatus(sw.status_message);
+          stMsgEl.textContent = rawState === 'WAITING_IDLE'
+            ? '· ⏳ Đang xếp hàng chờ phiên rảnh'
+            : ('· ' + humanizeEngineStatus(sw.status_message));
+        }
+        const pendingBar = document.getElementById('pendingSwitchBar');
+        const pendingTxt = document.getElementById('pendingSwitchText');
+        const btnForcePending = document.getElementById('btnForcePendingSwitch');
+        const btnCancelPending = document.getElementById('btnCancelPendingSwitch');
+        if (pendingBar && pendingTxt) {
+          if (rawState === 'WAITING_IDLE') {
+            hadQueuedSwitchWaiting = true;
+            const turnParts = [];
+            if (agCnt > 0) turnParts.push(agCnt + ' Agent');
+            if (subCnt > 0) turnParts.push(subCnt + ' Subagent');
+            const waitWho = turnParts.length > 0 ? turnParts.join(', ') : 'lượt hiện tại';
+            const destLabel = pendingTargetRaw ? (' → <b>' + pendingTargetRaw.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</b>') : '';
+            const shortTitles = latestGateActiveTitles.length > 0
+              ? (' <span style="color:#fcd34d;opacity:0.88;">(' + latestGateActiveTitles.slice(0, 3).map(t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;')).join(' · ') + (latestGateActiveTitles.length > 3 ? '…' : '') + ')</span>')
+              : '';
+            pendingTxt.innerHTML = '⏳ Chờ ' + waitWho + ' xong' + destLabel + shortTitles;
+            pendingTxt.title = latestGateActiveTitles.length > 0
+              ? ('Các phiên đang chạy giữ khóa bảo vệ:\n• ' + latestGateActiveTitles.join('\n• '))
+              : (sw.status_message || '');
+            pendingBar.style.display = 'flex';
+            if (btnForcePending) {
+              btnForcePending.style.display = (pendingTargetRaw || pendingModeRaw === 'manual') ? 'inline-flex' : 'none';
+            }
+            if (btnCancelPending) {
+              btnCancelPending.style.display = pendingModeRaw === 'manual' ? 'inline-flex' : 'none';
+            }
+          } else {
+            pendingBar.style.display = 'none';
+            const swAt = sw.last_switched_at || '';
+            if (swAt && swAt !== '0001-01-01T00:00:00Z') {
+              if (lastObservedSwitchedAt && swAt !== lastObservedSwitchedAt && hadQueuedSwitchWaiting) {
+                hadQueuedSwitchWaiting = false;
+                showToast('✅ Phiên đã rảnh — tự động hoàn tất chuyển sang ' + activeEmail + '!', false);
+              }
+              lastObservedSwitchedAt = swAt;
+            }
+            if (rawState === 'IDLE') {
+              hadQueuedSwitchWaiting = false;
+            }
+          }
         }
         const rawFhThr = (sw.config && sw.config.quota_threshold) ? sw.config.quota_threshold : 0.20;
         const rawWkThr = (sw.config && sw.config.weekly_quota_threshold && sw.config.weekly_quota_threshold > 0)
@@ -1348,7 +1407,6 @@
         }
 
         const stBadge = document.getElementById('engineStateBadge');
-        const rawState = sw.state || 'IDLE';
         const stateLabelMap = {
           IDLE: '🟢 Đang trực',
           SWITCHING: '⚡ Đang đổi nick',
@@ -1366,16 +1424,18 @@
           if (rawState === 'REFRESHING_QUOTA') {
             const doneCnt = sw.refresh_done || 0;
             const totCnt = sw.refresh_total || 0;
-            btnRefAll.textContent = totCnt > 0 ? ('⏳ Đang cập nhật (' + doneCnt + '/' + totCnt + ')...') : '⏳ Đang cập nhật...';
+            btnRefAll.textContent = totCnt > 0 ? ('⏳ ' + doneCnt + '/' + totCnt + '...') : '⏳ Đang tải...';
           } else if (famSync.running) {
-            btnRefAll.textContent = '⏳ Đang đồng bộ Family...';
+            btnRefAll.textContent = '⏳ Family...';
           } else {
-            btnRefAll.textContent = '🔄 Cập nhật toàn bộ';
+            btnRefAll.textContent = '🔄 Làm mới';
           }
         }
         if (isRefreshing) {
           manualRefreshSawActive = true;
           ensureFastPoll();
+        } else if (rawState === 'WAITING_IDLE' || rawState === 'SWITCHING') {
+          ensureFastPoll(2500);
         } else if (manualRefreshStartedAt > 0) {
           const elapsedMs = Date.now() - manualRefreshStartedAt;
           if (manualRefreshSawActive || elapsedMs > 650) {
@@ -1445,15 +1505,14 @@
             if (ok) enTiers.push(nm); else disTiers.push(nm);
           });
           const tierChainTag = enTiers.length === 0
-            ? ' · <b style="color:#fbbf24;">⚠️ Đã tắt cả 4 gói</b>'
-            : (' · <span style="color:#a7f3d0;">Gói bật: <b>' + enTiers.join(' → ') + '</b></span>' +
-              (disTiers.length > 0 ? (' <span style="color:#64748b;">(Tắt: ' + disTiers.join(', ') + ')</span>') : ''));
+            ? ' · <b style="color:#fbbf24;">⚠️ Tắt cả 4 gói</b>'
+            : (' · <span style="color:#a7f3d0;">Bật: <b>' + enTiers.join(' → ') + '</b></span>');
           if (effCfg.smart_burn_rate) {
-            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#38bdf8;">🔥 Sắp đến hạn Reset dùng trước</b> (Đệm bình 5h' + (effCfg.last_mile_drain ? ' + Vét cạn ~6%' : '') + ')' + ultraTag + tierChainTag + '.';
+            descEl.innerHTML = '<b style="color:#38bdf8;">🔥 Sắp Reset trước</b>' + (effCfg.last_mile_drain ? ' (Vét ~6%)' : '') + ultraTag + tierChainTag;
           } else if (effCfg.prefer_high_weekly) {
-            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#7dd3fc;">📊 Gói → Nhiều Quota Tuần trước → 5h</b>' + ultraTag + tierChainTag + '.';
+            descEl.innerHTML = '<b style="color:#7dd3fc;">📊 Nhiều Tuần → 5h</b>' + ultraTag + tierChainTag;
           } else {
-            descEl.innerHTML = 'Đang xếp hạng: <b style="color:#7dd3fc;">⚡ Gói → Nhiều Quota 5h trước → Tuần</b>' + ultraTag + tierChainTag + '.';
+            descEl.innerHTML = '<b style="color:#7dd3fc;">⚡ Nhiều 5h → Tuần</b>' + ultraTag + tierChainTag;
           }
         }
 
@@ -1501,8 +1560,12 @@
 
         const tbody = document.getElementById('accountsTbody');
         const cfgSnap = effCfg;
+        const pendingTargetLower = pendingTargetRaw.toLowerCase();
         const sig = JSON.stringify({
           busy: switchingBusy,
+          st: rawState,
+          pTarget: pendingTargetLower,
+          pMode: pendingModeRaw,
           pool: effPool,
           smart: !!(cfgSnap.smart_burn_rate),
           tiers: [cfgSnap.allow_ultra !== false, cfgSnap.allow_pro !== false, cfgSnap.allow_trial !== false, cfgSnap.allow_free !== false],
@@ -1547,8 +1610,11 @@
               const isVerifyReq = a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required';
               const isForbiddenOrTos = !isVerifyReq && (!!a.is_forbidden || a.quota_status === 'Forbidden' || a.skip_reason === 'forbidden_or_tos');
               const isRevoked = th.status === 'revoked';
+              const isRowPendingTarget = !a.is_active && rawState === 'WAITING_IDLE' && pendingTargetLower !== '' && (a.email || '').toLowerCase() === pendingTargetLower;
               let stBadgeHtml = '';
-              if (a.is_active && a.status === 'off') {
+              if (isRowPendingTarget) {
+                stBadgeHtml = '<span class="badge badge-warn" title="Đang xếp hàng chờ các phiên Agent/Subagent hoàn tất lượt hiện tại để tự động đổi nóng">⏳ Chờ phiên rảnh</span>';
+              } else if (a.is_active && a.status === 'off') {
                 stBadgeHtml = '<span class="badge badge-warn">⏳ Đã tắt · Đang sơ tán...</span>';
               } else if (a.is_active && isRevoked) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-danger" style="margin-left:3px;cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
@@ -1605,11 +1671,15 @@
               const minUse = a.ai_credits_min_use || 50;
               const aiCrHtml = aiCr > 0
                 ? '<span class="badge badge-ok" title="Tối thiểu ' + minUse + ' credits để chạy vượt gói">' + aiCr.toLocaleString() + '</span>'
-                : '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">0 · Theo gói</span>';
+                : '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">—</span>';
 
               const nextStatus = a.status === 'off' ? 'on' : 'off';
-              const toggleLabel = a.status === 'off' ? '▶️ Bật' : '⏸️ Tắt';
-              const swBtn = (a.is_active && a.status === 'off')
+              const toggleLabel = a.status === 'off' ? '▶️' : '⏸️';
+              const toggleTip = a.status === 'off' ? 'Bật lại tài khoản vào danh sách luân chuyển' : 'Tạm tắt tài khoản khỏi danh sách luân chuyển';
+              const swBtn = isRowPendingTarget
+                ? ('<button class="btn-primary" style="padding:4px 8px;font-size:11.2px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="forceSwitchAccount(\'' + safeEmail + '\', this)" title="Ép đổi nóng ngay lập tức sang ' + safeEmail + ' (sẽ cảnh báo xác nhận nếu đang có Agent chạy)">⚡ Ép đổi</button>' +
+                   (pendingModeRaw === 'manual' ? ' <button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="cancelPendingSwitch(this)" title="Hủy chờ chuyển sang tài khoản này">✕</button>' : ''))
+                : ((a.is_active && a.status === 'off')
                 ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">Đang sơ tán</button>'
                 : (isRevoked
                     ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#ef4444,#dc2626);border-color:#ef4444;color:#fff;" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc để cấp lại quyền OAuth cho ' + safeEmail + '">🔑 Re-OAuth</button>'
@@ -1623,7 +1693,7 @@
                                     ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
                                     : (!isRowTierAllowed
                                         ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.75;" title="Loại gói ' + tierGroupLabel + ' đang TẮT — hãy bật lại gói ' + tierGroupLabel + ' trên thanh cấu hình để chuyển">Tắt gói</button>'
-                                        : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'))))));
+                                        : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>')))))));
 
               const baseTierHtml = isUltraTier
                 ? '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>'
@@ -1665,7 +1735,7 @@
                 '<td style="text-align:right;white-space:nowrap;">' +
                   '<div style="display:inline-flex;gap:4px;align-items:center;">' +
                     swBtn +
-                    '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\')">' + toggleLabel + '</button>' +
+                    '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" title="' + toggleTip + '" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\')">' + toggleLabel + '</button>' +
                     '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota">🔄</button>' +
                     '<button class="btn-danger" style="padding:4px 7px;font-size:11px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá">🗑️</button>' +
                   '</div>' +
@@ -1811,28 +1881,105 @@
       document.getElementById('btnSmartSwitch').disabled = true;
       if (btnEl) {
         btnEl.disabled = true;
-        btnEl.textContent = '⏳ Đang chuyển...';
+        btnEl.textContent = '⏳ Đang gửi...';
       }
-      showToast(email ? ('⚡ Đang chuyển ngay sang ' + email + '...') : '⚡ Đang chọn tài khoản tối ưu nhất theo Chiến lược ưu tiên để chuyển...', false);
+      showToast(email ? ('⚡ Đang yêu cầu chuyển sang ' + email + '...') : '⚡ Đang chọn tài khoản tối ưu nhất theo Chiến lược ưu tiên...', false);
       try {
         const res = await fetch('/api/switcher/switch', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ email: email || '' })
+          body: JSON.stringify({ email: email || '', async_when_busy: true })
         });
         const data = await res.json();
         if (!res.ok) {
           showToast('❌ ' + (data.error || 'Chuyển tài khoản thất bại'), true);
           return;
         }
+        if (data.queued) {
+          hadQueuedSwitchWaiting = true;
+          ensureFastPoll(4000);
+          const targetDesc = data.to_email || email || 'tài khoản tối ưu';
+          showToast('⏳ Đã xếp hàng đổi sang ' + targetDesc + ' — sẽ tự động đổi nóng ngay khi Agent xong lượt!', false);
+          return;
+        }
+        if (data.reason === 'per_step_proxy_handoff') {
+          showToast('⚡ Đã nối tiếp từng bước sang ' + data.to_email + ' (' + (data.duration_ms || 0) + 'ms) — các Agent/Subagent đang chạy tiếp tục mượt không ngắt!', false);
+          return;
+        }
         const snapNote = (data.snapshotted_threads || 0) > 0
           ? (' · đang tiếp tục ' + data.snapshotted_threads + ' phiên agent!')
           : '!';
-        showToast('✅ Đã chuyển thành công sang ' + data.to_email + ' (' + data.duration_ms + 'ms)' + snapNote, false);
+        showToast('✅ Đã chuyển thành công sang ' + data.to_email + ' (' + (data.duration_ms || 0) + 'ms)' + snapNote, false);
       } finally {
         switchingBusy = false;
         lastTbodySignature = '';
         document.getElementById('btnSmartSwitch').disabled = false;
+        refreshStatus();
+      }
+    }
+
+    async function forceSwitchAccount(email, btnEl) {
+      if (switchingBusy) return;
+      const ag = latestGateCounts.agents || 0;
+      const sb = latestGateCounts.subs || 0;
+      if (ag > 0 || sb > 0) {
+        const titleList = latestGateActiveTitles.length > 0
+          ? ('\n\nCác phiên đang chạy:\n• ' + latestGateActiveTitles.join('\n• '))
+          : '';
+        const ok = confirm(
+          '⚠️ Hiện đang có ' + ag + ' Agent và ' + sb + ' Subagent đang chạy.' +
+          titleList +
+          '\n\nNếu ép đổi tài khoản ngay lập tức, máy chủ Antigravity sẽ dừng lượt trả lời đang chạy dở của các phiên trên.\nBạn có chắc chắn muốn ÉP ĐỔI NGAY sang ' + (email || 'tài khoản mới') + ' không?'
+        );
+        if (!ok) return;
+      }
+      switchingBusy = true;
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '⚡ Đang ép...';
+      }
+      try {
+        const res = await fetch('/api/switcher/switch', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ email: email || '', force: true })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Ép đổi tài khoản thất bại'), true);
+          return;
+        }
+        hadQueuedSwitchWaiting = false;
+        showToast('✅ Đã ép đổi nóng thành công sang ' + data.to_email + ' (' + (data.duration_ms || 0) + 'ms)!', false);
+      } finally {
+        switchingBusy = false;
+        lastTbodySignature = '';
+        refreshStatus();
+      }
+    }
+
+    function forcePendingSwitchNow() {
+      forceSwitchAccount(latestPendingTargetEmail || '', document.getElementById('btnForcePendingSwitch'));
+    }
+
+    async function cancelPendingSwitch(btnEl) {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await fetch('/api/switcher/cancel-wait', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: '{}'
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Không thể hủy hàng đợi'), true);
+          return;
+        }
+        hadQueuedSwitchWaiting = false;
+        lastTbodySignature = '';
+        showToast('🛑 Đã hủy hàng đợi chuyển tài khoản — giữ nguyên tài khoản đang dùng.', false);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
         refreshStatus();
       }
     }
@@ -1878,7 +2025,7 @@
       if (!res.ok) {
         if (btn) {
           btn.disabled = false;
-          btn.textContent = '🔄 Cập nhật toàn bộ';
+          btn.textContent = '🔄 Làm mới';
         }
         showToast('❌ ' + (data.error || 'Cập nhật thất bại'), true);
         if (email) refreshStatus();
@@ -2127,6 +2274,11 @@
       if (candBadge) {
         candBadge.textContent = actionableProCnt;
         candBadge.className = 'tab-pill ' + (actionableProCnt > 0 ? 'warn' : 'muted');
+      }
+      const addBadge = document.getElementById('addDrawerBadge');
+      if (addBadge) {
+        addBadge.textContent = actionableProCnt;
+        addBadge.style.display = actionableProCnt > 0 ? 'inline-flex' : 'none';
       }
       currentProHintSig = actionableCands.map(c => (c.email || '').toLowerCase()).sort().join(',');
       let dismissedSig = '';

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -134,5 +135,41 @@ func TestWatchdogEnsureOnce_RespectsUserQuitAndSpawnsWhenMissing(t *testing.T) {
 	)
 	if len(spawned) != 2 {
 		t.Fatalf("expected 2 spawns (daemon + watchdog), got %d: %v", len(spawned), spawned)
+	}
+}
+
+func TestSubsecondWatchdogPolicyAndGracefulDrainOrder(t *testing.T) {
+	detectionBudget := defaultWatchdogPollInterval * time.Duration(defaultWatchdogDeadConfirms)
+	if detectionBudget > 800*time.Millisecond {
+		t.Fatalf("expected watchdog crash detection <= 800ms, got %v (interval=%v confirms=%d)", detectionBudget, defaultWatchdogPollInterval, defaultWatchdogDeadConfirms)
+	}
+	if defaultWatchdogDeadConfirms < 2 {
+		t.Fatalf("expected DeadConfirms >= 2 to absorb UIPI ShellExecuteExW handoff gap, got %d", defaultWatchdogDeadConfirms)
+	}
+	wedgedPatience := defaultWatchdogPollInterval * time.Duration(defaultWedgedTCPProbeThreshold)
+	if wedgedPatience < 25*time.Second {
+		t.Fatalf("expected wedged TCP probe patience >= 25s, got %v", wedgedPatience)
+	}
+
+	var steps []string
+	gracefulDrainProxyAndServer(
+		time.Second,
+		time.Second,
+		time.Second,
+		func(_ context.Context) { steps = append(steps, "detach_proxy") },
+		func(_ context.Context) bool {
+			steps = append(steps, "wait_inflight")
+			return true
+		},
+		func() { steps = append(steps, "cancel_watch") },
+		func(_ context.Context) error {
+			steps = append(steps, "shutdown_http")
+			return nil
+		},
+	)
+	gotOrder := strings.Join(steps, "->")
+	wantOrder := "detach_proxy->wait_inflight->cancel_watch->shutdown_http"
+	if gotOrder != wantOrder {
+		t.Fatalf("unexpected graceful drain order: got %q, want %q", gotOrder, wantOrder)
 	}
 }

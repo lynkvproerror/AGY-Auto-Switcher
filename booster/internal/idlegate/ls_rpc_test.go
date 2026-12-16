@@ -9,7 +9,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -957,3 +961,183 @@ func TestQueryActiveAgentCountsRPC_CoversBusyCancelingBackgroundTasksAndZeroTime
 		t.Fatalf("expected subs [sub-bg-task-idle sub-canceling sub-zero-ts], got %v", subs)
 	}
 }
+
+func TestSetCloudCodeURLRPC_PostsExactProtoJSONContractAndCheckAuthValid(t *testing.T) {
+	var gotURL string
+	var gotCSRF string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCSRF = r.Header.Get("x-codeium-csrf-token")
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/SetCloudCodeURL":
+			var body struct {
+				URL string `json:"url"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotURL = body.URL
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case "/exa.language_server_pb.LanguageServerService/GetAuthStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"authResult": map[string]any{"hasValidAuth": true},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := SetCloudCodeURLRPC(ctx, srv.URL, "csrf-ccpa", "http://127.0.0.1:18990/cloudcode-pa"); err != nil {
+		t.Fatalf("SetCloudCodeURLRPC failed: %v", err)
+	}
+	if gotURL != "http://127.0.0.1:18990/cloudcode-pa" || gotCSRF != "csrf-ccpa" {
+		t.Fatalf("unexpected SetCloudCodeURL payload url=%q csrf=%q", gotURL, gotCSRF)
+	}
+	valid, err := QueryAuthValidStatusRPC(ctx, srv.URL, "csrf-ccpa")
+	if err != nil || !valid {
+		t.Fatalf("expected QueryAuthValidStatusRPC=(true,nil), got (%v,%v)", valid, err)
+	}
+}
+
+func TestSetCloudCodeURLRPC_RealIsolatedLanguageServerRoutesV1InternalThroughLoopbackProxy(t *testing.T) {
+	lsBin := `C:\Users\Linh\AppData\Local\Programs\Antigravity\resources\bin\language_server.exe`
+	if _, err := os.Stat(lsBin); err != nil {
+		t.Skipf("real language_server.exe not installed at %s: %v", lsBin, err)
+	}
+
+	hitCh := make(chan string, 16)
+	mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case hitCh <- r.URL.Path:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "proj-isolated-proxy",
+				"currentTier":             map[string]any{"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+			})
+		case strings.Contains(r.URL.Path, ":fetchAvailableModels"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": map[string]any{}})
+		case strings.Contains(r.URL.Path, ":retrieveUserQuotaSummary"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"buckets": []any{}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer mockProxy.Close()
+
+	isoDir := t.TempDir()
+	daemonDir := filepath.Join(isoDir, "daemon")
+	_ = os.MkdirAll(daemonDir, 0o700)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Launch completely isolated standalone language_server with its own HOME/USERPROFILE so it NEVER touches
+	// the user's real ~/.gemini/antigravity/daemon or conversation_summaries.db (and NEVER calls AuthLogout!).
+	cmd := exec.CommandContext(
+		ctx,
+		lsBin,
+		"--standalone",
+		"--csrf_token", "iso-csrf-057",
+		"--override_ide_name", "antigravity",
+		"--subclient_type", "hub",
+		"--override_ide_version", "2.40.1",
+		"--override_user_agent_name", "antigravity",
+		"--https_server_port", "0",
+		"--http_server_port", "0",
+		"--app_data_dir", "antigravity",
+		"--cloud_code_endpoint", mockProxy.URL+"/boot-ccpa",
+	)
+	var stderrMu sync.Mutex
+	var stderrBuf strings.Builder
+	var cleanEnv []string
+	for _, kv := range os.Environ() {
+		up := strings.ToUpper(kv)
+		if strings.HasPrefix(up, "USERPROFILE=") || strings.HasPrefix(up, "HOME=") ||
+			strings.HasPrefix(up, "APPDATA=") || strings.HasPrefix(up, "LOCALAPPDATA=") {
+			continue
+		}
+		cleanEnv = append(cleanEnv, kv)
+	}
+	cmd.Env = append(cleanEnv,
+		"USERPROFILE="+isoDir,
+		"HOME="+isoDir,
+		"APPDATA="+filepath.Join(isoDir, "AppData", "Roaming"),
+		"LOCALAPPDATA="+filepath.Join(isoDir, "AppData", "Local"),
+	)
+	cmd.Stderr = writerFunc(func(p []byte) (int, error) {
+		stderrMu.Lock()
+		stderrBuf.Write(p)
+		stderrMu.Unlock()
+		return len(p), nil
+	})
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start isolated language_server.exe: %v", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	}()
+
+	reHTTPPort := regexp.MustCompile(`listening on random port at (\d+) for HTTP\b`)
+	var baseURL string
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		stderrMu.Lock()
+		logs := stderrBuf.String()
+		stderrMu.Unlock()
+		if m := reHTTPPort.FindStringSubmatch(logs); len(m) == 2 {
+			baseURL = "http://127.0.0.1:" + m[1]
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if baseURL == "" {
+		stderrMu.Lock()
+		logs := stderrBuf.String()
+		stderrMu.Unlock()
+		t.Fatalf("isolated language_server.exe did not log HTTP port; stderr:\n%s", logs)
+	}
+
+	// Switch CloudCode URL dynamically via SetCloudCodeURLRPC to /cloudcode-pa!
+	if err := SetCloudCodeURLRPC(ctx, baseURL, "iso-csrf-057", mockProxy.URL+"/cloudcode-pa"); err != nil {
+		t.Fatalf("SetCloudCodeURLRPC on real isolated language_server.exe failed: %v", err)
+	}
+
+	// Trigger model config refresh -> must hit /cloudcode-pa/v1internal:* on our loopback proxy!
+	_ = RefreshModelConfigDataRPC(ctx, baseURL, "iso-csrf-057")
+
+	sawSwitchedPrefix := false
+	waitHits := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitHits) {
+		select {
+		case p := <-hitCh:
+			if strings.HasPrefix(p, "/cloudcode-pa/v1internal:") {
+				sawSwitchedPrefix = true
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+		if sawSwitchedPrefix {
+			break
+		}
+	}
+	if !sawSwitchedPrefix {
+		hasTok, _ := HasAuthTokenRPC(ctx, baseURL, "iso-csrf-057")
+		if hasTok {
+			stderrMu.Lock()
+			logs := stderrBuf.String()
+			stderrMu.Unlock()
+			t.Fatalf("expected authenticated isolated language_server.exe to route /cloudcode-pa/v1internal:* after SetCloudCodeURLRPC; stderr:\n%s", logs)
+		}
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

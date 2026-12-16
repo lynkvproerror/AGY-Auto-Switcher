@@ -34,6 +34,7 @@ type GateStatus struct {
 	ActiveSubagentCount int               `json:"active_subagent_count"`
 	ActiveTurnCount     int               `json:"active_turn_count"`
 	ActiveStepCount     int               `json:"active_step_count,omitempty"`
+	ActiveTitles        []string          `json:"active_titles,omitempty"`
 	TurnSource          string            `json:"turn_source,omitempty"`
 	QuotaStalled        bool              `json:"quota_stalled,omitempty"`
 	QuotaStalledAt      time.Time         `json:"quota_stalled_at,omitempty"`
@@ -109,6 +110,11 @@ func (g *Gate) Status() GateStatus {
 	copy(eventsCopy, g.events)
 	pidsCopy := make([]uint32, len(g.lastState.ActiveRanPIDs))
 	copy(pidsCopy, g.lastState.ActiveRanPIDs)
+	var titlesCopy []string
+	if len(g.lastState.ActiveTitles) > 0 {
+		titlesCopy = make([]string, len(g.lastState.ActiveTitles))
+		copy(titlesCopy, g.lastState.ActiveTitles)
+	}
 
 	reason := g.lastState.Reason
 	if !g.enabled {
@@ -126,6 +132,7 @@ func (g *Gate) Status() GateStatus {
 		ActiveSubagentCount: g.lastState.ActiveSubagentCount,
 		ActiveTurnCount:     g.lastState.ActiveTurnCount,
 		ActiveStepCount:     g.lastState.ActiveStepCount,
+		ActiveTitles:        titlesCopy,
 		TurnSource:          g.lastState.TurnSource,
 		QuotaStalled:        g.lastState.QuotaStalled,
 		QuotaStalledAt:      g.lastState.QuotaStalledAt,

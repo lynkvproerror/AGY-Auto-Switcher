@@ -601,7 +601,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		return accessToken, nil
 	}
 
-	if (accessToken == "" || cred.Expiry.IsZero() || time.Until(cred.Expiry) < 5*time.Minute) && refresher != nil && cred.RefreshToken != "" {
+	if (accessToken == "" || cred.Expiry.IsZero() || time.Until(cred.Expiry) < 12*time.Minute) && refresher != nil && cred.RefreshToken != "" {
 		if _, err := tryRefresh(); err != nil {
 			return AccountQuota{}, err
 		}

@@ -19,6 +19,7 @@ import (
 
 	"as-oauth-booster/internal/autostart"
 	"as-oauth-booster/internal/browserscan"
+	"as-oauth-booster/internal/ccpaproxy"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/lifecycle"
@@ -473,12 +474,13 @@ func main() {
 	var trayMgr *systray.Manager
 
 	swEngine = switcher.NewEngine(switcher.EngineDeps{
-		Store:        vStore,
-		Config:       cfgStore,
-		Quotas:       quotaStore,
-		IdleGate:     idleGate,
-		Health:       healthMon,
-		TimelineDirs: timelineDirs,
+		Store:          vStore,
+		Config:         cfgStore,
+		Quotas:         quotaStore,
+		IdleGate:       idleGate,
+		Health:         healthMon,
+		TimelineDirs:   timelineDirs,
+		ProxyStatePath: filepath.Join(*repoRoot, "logs", "proxy_active_target.json"),
 		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 			return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
 		},
@@ -500,7 +502,14 @@ func main() {
 				trayMgr.RefreshTooltip()
 			}
 		},
+		OnUISyncWithOverride: func(email string, override bool) {
+			uiSyncHub.NotifyWithOverride(email, override)
+			if trayMgr != nil {
+				trayMgr.RefreshTooltip()
+			}
+		},
 	})
+	ccpaProxy := swEngine.AttachNewCloudCodeProxy("")
 	uiSyncHub.SeedEmail(swEngine.InitialActiveEmail())
 	go swEngine.Run(watchCtx)
 
@@ -540,6 +549,7 @@ func main() {
 	appSrv.SetSwitcherEngine(swEngine, cfgStore)
 	appSrv.SetBrowserScanner(browserScanner)
 	appSrv.SetUISync(uiSyncHub, uiBridgeMgr)
+	appSrv.SetCloudCodeProxy(ccpaProxy)
 	appSrv.SetAutostartManager(autostartMgr)
 	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 
@@ -688,13 +698,27 @@ func main() {
 			lifeLog.Logf("daemon stopping: UIPI handoff -> relaunch elevated")
 		}
 		fmt.Println("[INFO] AGY Auto Switcher Pure-Go đang dừng...")
-		cancelWatch()
 		if trayMgr != nil {
 			_ = trayMgr.Close()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(ctx)
+		gracefulDrainProxyAndServer(
+			3*time.Second,
+			15*time.Second,
+			2*time.Second,
+			func(dCtx context.Context) {
+				if swEngine != nil {
+					swEngine.DetachCloudCodeProxy(dCtx)
+				}
+			},
+			func(wCtx context.Context) bool {
+				if ccpaProxy != nil {
+					return ccpaProxy.WaitInFlight(wCtx)
+				}
+				return true
+			},
+			cancelWatch,
+			httpSrv.Shutdown,
+		)
 		if relaunchElevated {
 			if releaseSingleton != nil {
 				releaseSingleton()
@@ -711,8 +735,56 @@ func main() {
 		}
 	}()
 
+	go func() {
+		// Activate SetCloudCodeURL binding on live language_server hubs strictly after httpSrv begins serving /cloudcode-pa.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, pErr := http.Get(uiURL + "/api/ui-sync/status")
+			if pErr == nil {
+				_ = resp.Body.Close()
+				break
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		if watchCtx.Err() == nil && swEngine != nil {
+			swEngine.SetProxyEndpointURL(uiURL + ccpaproxy.DefaultMountPrefix)
+		}
+	}()
+
 	if serveErr := httpSrv.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {
 		fatalExit("[LỖI] Máy chủ HTTP dừng bất ngờ: %v", serveErr)
+	}
+}
+
+// gracefulDrainProxyAndServer detaches live language_server SetCloudCodeURL routing back to Google upstream first
+// so zero new steps arrive on the dying loopback socket, drains any in-flight CCPA SSE stream cleanly, and only then
+// cancels background SSE listeners and shuts down http.Server.
+func gracefulDrainProxyAndServer(
+	detachTimeout time.Duration,
+	drainTimeout time.Duration,
+	httpShutdownTimeout time.Duration,
+	detachProxy func(context.Context),
+	waitInFlight func(context.Context) bool,
+	cancelBackground func(),
+	shutdownHTTP func(context.Context) error,
+) {
+	if detachProxy != nil {
+		dCtx, cancelD := context.WithTimeout(context.Background(), detachTimeout)
+		detachProxy(dCtx)
+		cancelD()
+	}
+	if waitInFlight != nil {
+		wCtx, cancelW := context.WithTimeout(context.Background(), drainTimeout)
+		_ = waitInFlight(wCtx)
+		cancelW()
+	}
+	if cancelBackground != nil {
+		cancelBackground()
+	}
+	if shutdownHTTP != nil {
+		sCtx, cancelS := context.WithTimeout(context.Background(), httpShutdownTimeout)
+		_ = shutdownHTTP(sCtx)
+		cancelS()
 	}
 }
 

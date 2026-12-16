@@ -5,7 +5,9 @@ package systray
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -370,5 +372,44 @@ func TestWin32ExternalWMClose_GracefullyQuitsDaemonAndCleansHiddenOrphan(t *test
 	}
 	if isWindowValid(targetHWND) {
 		t.Fatal("expected hidden SW_HIDE app window to close on external WM_CLOSE so no invisible window leaks")
+	}
+}
+
+func TestGetWindowTextAndStatus_NeverBlocksOnHungCrossProcessTopLevelWindow(t *testing.T) {
+	// Spawn a separate process that creates a top-level HWND and immediately freezes its UI thread without pumping messages.
+	psScript := `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class HungWin { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr CreateWindowExW(int ex, string cls, string title, int style, int x, int y, int w, int h, IntPtr p, IntPtr m, IntPtr i, IntPtr l); }'; $h = [HungWin]::CreateWindowExW(0, 'STATIC', 'AGY_HUNG_FOREIGN_WINDOW_TEST', 0x10CF0000, 0, 0, 120, 60, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero); Write-Output $h.ToInt64(); [Console]::Out.Flush(); Start-Sleep -Seconds 15`
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Skipf("powershell unavailable: %v", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	}()
+
+	var hwndInt int64
+	if _, err := fmt.Fscan(stdout, &hwndInt); err != nil || hwndInt == 0 {
+		t.Fatalf("failed reading hung child HWND: err=%v hwnd=%d", err, hwndInt)
+	}
+	hungHWND := uintptr(hwndInt)
+
+	// Wait slightly so Windows marks the non-pumping cross-process UI thread hung, then verify getWindowText & Status() return in <250ms!
+	time.Sleep(250 * time.Millisecond)
+	t0 := time.Now()
+	gotTitle := getWindowTextNonBlocking(hungHWND)
+	elapsed := time.Since(t0)
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("getWindowTextNonBlocking blocked for %v on hung cross-process HWND", elapsed)
+	}
+	if !strings.Contains(gotTitle, "AGY_HUNG_FOREIGN_WINDOW_TEST") {
+		t.Fatalf("expected kernel window title read via InternalGetWindowText, got %q", gotTitle)
 	}
 }

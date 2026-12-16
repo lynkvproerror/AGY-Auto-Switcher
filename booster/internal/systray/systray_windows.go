@@ -68,9 +68,11 @@ var (
 	procAllowSetForegroundWindow   = user32.NewProc("AllowSetForegroundWindow")
 	procSetProcessDpiAwarenessCtx  = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware         = user32.NewProc("SetProcessDPIAware")
-	procGetWindowTextW             = user32.NewProc("GetWindowTextW")
-	procGetWindowTextLengthW       = user32.NewProc("GetWindowTextLengthW")
-	procGetClassNameW              = user32.NewProc("GetClassNameW")
+	procGetWindowTextW              = user32.NewProc("GetWindowTextW")
+	procGetWindowTextLengthW        = user32.NewProc("GetWindowTextLengthW")
+	procInternalGetWindowText       = user32.NewProc("InternalGetWindowText")
+	procIsHungAppWindow             = user32.NewProc("IsHungAppWindow")
+	procGetClassNameW               = user32.NewProc("GetClassNameW")
 	procChangeWindowMessageFilterEx = user32.NewProc("ChangeWindowMessageFilterEx")
 
 	shell32              = system32DLL("shell32.dll")
@@ -274,7 +276,24 @@ func enumWindowsProc(hwnd, _ uintptr) uintptr {
 	return 1
 }
 
-func getWindowText(hwnd uintptr) string {
+func getWindowTextNonBlocking(hwnd uintptr) string {
+	if hwnd == 0 {
+		return ""
+	}
+	// InternalGetWindowText copies tagWND.strName directly from the Win32 kernel window object without
+	// sending cross-process WM_GETTEXT messages, so it never deadlocks on hung/suspended foreign HWNDs.
+	if procInternalGetWindowText.Find() == nil {
+		var kbuf [512]uint16
+		n, _, _ := procInternalGetWindowText.Call(hwnd, uintptr(unsafe.Pointer(&kbuf[0])), uintptr(len(kbuf)))
+		if n > 0 && int(n) < len(kbuf) {
+			return syscall.UTF16ToString(kbuf[:n])
+		}
+	}
+	if procIsHungAppWindow.Find() == nil {
+		if hung, _, _ := procIsHungAppWindow.Call(hwnd); hung != 0 {
+			return ""
+		}
+	}
 	length, _, _ := procGetWindowTextLengthW.Call(hwnd)
 	if length == 0 || length > 4096 {
 		return ""
@@ -285,6 +304,10 @@ func getWindowText(hwnd uintptr) string {
 		return ""
 	}
 	return syscall.UTF16ToString(buf[:n])
+}
+
+func getWindowText(hwnd uintptr) string {
+	return getWindowTextNonBlocking(hwnd)
 }
 
 func getWindowClassName(hwnd uintptr) string {

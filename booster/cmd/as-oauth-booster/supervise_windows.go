@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -33,6 +35,8 @@ const (
 	defaultWatchdogDeadConfirms    = 2
 	defaultWatchdogMinBackoff      = 400 * time.Millisecond
 	defaultWedgedTCPProbeThreshold = 85 // ~30s total wedged-socket tolerance at 350ms probes
+	defaultWedgedHTTPProbeEvery    = 8  // probe HTTP /api/status every ~2.8s while checking kernel mutex every 350ms
+	defaultWedgedHTTPMaxFailures   = 10 // ~28s sustained HTTP /api/status hang triggers automatic wedged-daemon recycle
 )
 
 var (
@@ -122,6 +126,25 @@ func probeLocalTCPPort(port int, timeout time.Duration) bool {
 	}
 	_ = conn.Close()
 	return true
+}
+
+func probeLocalDaemonHTTP(port int, timeout time.Duration) bool {
+	if port <= 0 {
+		return true
+	}
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status", port))
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 func terminateWedgedPeerProcesses(selfExe string, selfPID uint32) int {
@@ -288,7 +311,8 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 
 	daemonMutex := idlegate.DefaultBoosterSingletonMutexName()
 	selfPID := uint32(os.Getpid())
-	tcpUnreachableStreak := 0
+	httpUnreachableStreak := 0
+	probeTick := 0
 	res := watchdog.Run(ctx, watchdog.Config{
 		Interval:     defaultWatchdogPollInterval,
 		DeadConfirms: defaultWatchdogDeadConfirms,
@@ -297,27 +321,32 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 		HealthyReset: 120 * time.Second,
 		DaemonAlive: func() bool {
 			if !idlegate.SingletonMutexExists(daemonMutex) {
-				tcpUnreachableStreak = 0
+				httpUnreachableStreak = 0
+				probeTick = 0
 				return false
 			}
 			if port > 0 {
-				if probeLocalTCPPort(port, 500*time.Millisecond) {
-					tcpUnreachableStreak = 0
-					return true
-				}
-				tcpUnreachableStreak++
-				if tcpUnreachableStreak >= defaultWedgedTCPProbeThreshold {
-					killed := terminateWedgedPeerProcesses(selfExe, selfPID)
-					lg.Logf("daemon mutex held but TCP 127.0.0.1:%d unreachable for %d probes -> terminated %d wedged process(es)", port, tcpUnreachableStreak, killed)
-					tcpUnreachableStreak = 0
-					return false
+				probeTick++
+				if httpUnreachableStreak > 0 || probeTick%defaultWedgedHTTPProbeEvery == 0 {
+					if probeLocalDaemonHTTP(port, 2500*time.Millisecond) {
+						httpUnreachableStreak = 0
+						return true
+					}
+					httpUnreachableStreak++
+					if httpUnreachableStreak >= defaultWedgedHTTPMaxFailures {
+						killed := terminateWedgedPeerProcesses(selfExe, selfPID)
+						lg.Logf("daemon mutex held but HTTP http://127.0.0.1:%d/api/status hung for %d probes -> terminated %d wedged process(es)", port, httpUnreachableStreak, killed)
+						httpUnreachableStreak = 0
+						return false
+					}
 				}
 			}
 			return true
 		},
 		UserQuit: func() bool { return lifecycle.UserQuitRequested(logsDir) },
 		Launch: func() error {
-			tcpUnreachableStreak = 0
+			httpUnreachableStreak = 0
+			probeTick = 0
 			pid, lErr := spawnDetached(selfExe, daemonRelaunchArgs(repoRoot, port), repoRoot)
 			if lErr == nil {
 				lg.Logf("daemon relaunched pid=%d", pid)

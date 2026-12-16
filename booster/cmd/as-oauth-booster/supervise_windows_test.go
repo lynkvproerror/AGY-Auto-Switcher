@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,5 +172,33 @@ func TestSubsecondWatchdogPolicyAndGracefulDrainOrder(t *testing.T) {
 	wantOrder := "detach_proxy->wait_inflight->cancel_watch->shutdown_http"
 	if gotOrder != wantOrder {
 		t.Fatalf("unexpected graceful drain order: got %q, want %q", gotOrder, wantOrder)
+	}
+}
+
+func TestProbeLocalDaemonHTTP_DetectsWedgedStatusEndpointEvenWhenTCPAcceptSucceeds(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+		<-unblock
+		w.WriteHeader(http.StatusOK)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	// Raw TCP accept succeeds immediately even though /api/status is deadlocked!
+	if !probeLocalTCPPort(port, 200*time.Millisecond) {
+		t.Fatal("expected raw TCP connect to succeed on listening socket")
+	}
+	// HTTP /api/status liveness probe MUST return false within timeout so watchdog auto-recovers the wedged daemon!
+	if probeLocalDaemonHTTP(port, 150*time.Millisecond) {
+		t.Fatal("expected probeLocalDaemonHTTP to return false when /api/status hangs")
 	}
 }

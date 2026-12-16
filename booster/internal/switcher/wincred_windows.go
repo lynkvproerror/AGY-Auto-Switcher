@@ -509,6 +509,10 @@ func DefaultSyncSameAccountSessionLanguageServer(ctx context.Context) int {
 			synced++
 		}
 	}
+	if synced > 0 {
+		// AuthClient.updateSessionLocked calls UpdateEndpointURL() inside language_server.exe, resetting endpointURL!
+		InvalidateBoundCloudCodeURLCache()
+	}
 	return synced
 }
 
@@ -540,6 +544,7 @@ func DefaultPreSwapLogoutLanguageServer(ctx context.Context) {
 		_ = idlegate.AuthLogoutRPC(lCtx, baseURL, hub.CSRFToken)
 		cancel()
 	}
+	InvalidateBoundCloudCodeURLCache()
 }
 
 // DefaultTryHotSwapLanguageServer attempts in-memory OAuth token synchronization via HasAuthToken + GetAuthStatus
@@ -575,6 +580,8 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 	for _, hub := range hubs {
 		syncHubOnce(hub)
 	}
+	// AuthClient.hydrateStoredToken calls UpdateEndpointURL() inside language_server.exe, resetting endpointURL!
+	InvalidateBoundCloudCodeURLCache()
 
 	// Phase 2: Poll QueryUserStatusRPC with its own clean timeout up to 8.5s total before ever falling back to KILL_LS.
 	deadline := time.Now().Add(8500 * time.Millisecond)
@@ -598,6 +605,7 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 				if !reSynced {
 					reSynced = true
 					syncHubOnce(hub)
+					InvalidateBoundCloudCodeURLCache()
 				}
 				continue
 			}
@@ -623,6 +631,21 @@ var (
 	liveHubBoundMu   sync.Mutex
 	liveHubBoundURLs = map[uint32]string{}
 )
+
+// InvalidateBoundCloudCodeURLCache clears the per-PID SetCloudCodeURL cache whenever language_server.exe executes
+// an internal AuthClient hydration or session update that resets AntigravityHubAuthProvider.endpointURL to Google default.
+func InvalidateBoundCloudCodeURLCache() {
+	liveHubBoundMu.Lock()
+	clear(liveHubBoundURLs)
+	liveHubBoundMu.Unlock()
+}
+
+// DefaultForceBindCloudCodeURLAcrossHubs clears any cached per-PID binding state and unconditionally pushes
+// SetCloudCodeURLRPC across all live language_server hubs.
+func DefaultForceBindCloudCodeURLAcrossHubs(ctx context.Context, cloudCodeURL string) ([]uint32, error) {
+	InvalidateBoundCloudCodeURLCache()
+	return DefaultBindCloudCodeURLAcrossHubs(ctx, cloudCodeURL)
+}
 
 func DefaultBindCloudCodeURLAcrossHubs(ctx context.Context, cloudCodeURL string) ([]uint32, error) {
 	daemonDir := idlegate.DefaultDaemonDir()

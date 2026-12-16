@@ -179,8 +179,19 @@ func (s *Server) Handler() http.Handler {
 			curEv = s.uiSyncHub.Current()
 		}
 		curEmail := curEv.Email
-		if curEmail == "" && s.switcherEngine != nil {
-			curEmail = s.switcherEngine.Status().ActiveEmail
+		proxyOverride := curEv.ProxyOverride
+		displayName := curEv.DisplayName
+		avatarURL := curEv.AvatarURL
+		if s.switcherEngine != nil {
+			if curEmail == "" {
+				curEmail = s.switcherEngine.Status().ActiveEmail
+			}
+			if !proxyOverride && s.switcherEngine.IsDeferredWinCredPending() {
+				proxyOverride = true
+			}
+			if curEmail != "" && displayName == "" && avatarURL == "" {
+				displayName, avatarURL = s.switcherEngine.AccountProfile(curEmail)
+			}
 		}
 		mode := "unavailable"
 		switch {
@@ -200,7 +211,10 @@ func (s *Server) Handler() http.Handler {
 			"last_message":      bSt.LastMessage,
 			"seq":               curEv.Seq,
 			"email":             curEmail,
-			"proxy_override":    curEv.ProxyOverride,
+			"display_name":      displayName,
+			"avatar_url":        avatarURL,
+			"proxy_override":    proxyOverride,
+			"observer_ver":      uisync.ObserverVersion,
 			"bridge_marker":     uisync.BridgeMarker,
 		}
 	}
@@ -1091,8 +1105,16 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 		ev := s.uiSyncHub.Wait(r.Context(), since, timeout)
-		if ev.Email == "" && s.switcherEngine != nil {
-			ev.Email = s.switcherEngine.Status().ActiveEmail
+		if s.switcherEngine != nil {
+			if ev.Email == "" {
+				ev.Email = s.switcherEngine.Status().ActiveEmail
+			}
+			if !ev.ProxyOverride && s.switcherEngine.IsDeferredWinCredPending() {
+				ev.ProxyOverride = true
+			}
+			if ev.Email != "" && ev.DisplayName == "" && ev.AvatarURL == "" {
+				ev.DisplayName, ev.AvatarURL = s.switcherEngine.AccountProfile(ev.Email)
+			}
 		}
 		writeJSON(w, http.StatusOK, ev)
 	})

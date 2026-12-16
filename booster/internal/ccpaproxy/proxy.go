@@ -51,10 +51,11 @@ type Config struct {
 
 // Stats exposes live per-step proxy telemetry for /api/status observability.
 type Stats struct {
-	TargetEmail     string `json:"target_email,omitempty"`
-	TargetProjectID string `json:"target_project_id,omitempty"`
-	ForwardedSteps  uint64 `json:"forwarded_steps"`
-	FailoverRescues uint64 `json:"failover_rescues"`
+	TargetEmail     string    `json:"target_email,omitempty"`
+	TargetProjectID string    `json:"target_project_id,omitempty"`
+	ForwardedSteps  uint64    `json:"forwarded_steps"`
+	FailoverRescues uint64    `json:"failover_rescues"`
+	LastActivityAt  time.Time `json:"last_activity_at,omitempty"`
 }
 
 // Proxy intercepts loopback Cloud Code PA requests at per-step HTTP boundaries and stamps the active TargetAccount.
@@ -66,10 +67,11 @@ type Proxy struct {
 	resolveProject  func(ctx context.Context, email string, accessToken string) (string, error)
 	failoverAccount func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
 
-	target          atomic.Pointer[TargetAccount]
-	forwardedSteps  atomic.Uint64
-	failoverRescues atomic.Uint64
-	inFlightMu      sync.Mutex
+	target               atomic.Pointer[TargetAccount]
+	forwardedSteps       atomic.Uint64
+	failoverRescues      atomic.Uint64
+	lastActivityUnixNano atomic.Int64
+	inFlightMu           sync.Mutex
 	inFlightCount   int64
 	inFlightZeroCh  chan struct{}
 }
@@ -155,7 +157,20 @@ func (p *Proxy) SnapshotStats() Stats {
 	}
 	st.ForwardedSteps = p.forwardedSteps.Load()
 	st.FailoverRescues = p.failoverRescues.Load()
+	st.LastActivityAt = p.LastActivityAt()
 	return st
+}
+
+// LastActivityAt returns the timestamp of the most recent loopback request received on /cloudcode-pa.
+func (p *Proxy) LastActivityAt() time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	ns := p.lastActivityUnixNano.Load()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 // InFlightSteps returns the number of active loopback CCPA HTTP/SSE requests currently streaming or awaiting upstream.
@@ -396,6 +411,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden: loopback only", http.StatusForbidden)
 		return
 	}
+	p.lastActivityUnixNano.Store(time.Now().UnixNano())
 	p.beginInFlight()
 	defer p.endInFlight()
 

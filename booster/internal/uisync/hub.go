@@ -7,10 +7,18 @@ import (
 	"time"
 )
 
+// AccountProfile caches resolved Google UserInfo display metadata for an account email.
+type AccountProfile struct {
+	DisplayName string
+	AvatarURL   string
+}
+
 // SyncEvent represents the latest account switch notification sequence for live UI refresh.
 type SyncEvent struct {
 	Seq             uint64    `json:"seq"`
 	Email           string    `json:"email"`
+	DisplayName     string    `json:"display_name,omitempty"`
+	AvatarURL       string    `json:"avatar_url,omitempty"`
 	ProxyOverride   bool      `json:"proxy_override,omitempty"`
 	ObserverVersion int       `json:"observer_ver,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`
@@ -22,6 +30,7 @@ type Hub struct {
 	seq           uint64
 	lastEmail     string
 	proxyOverride bool
+	profiles      map[string]AccountProfile
 	updatedAt     time.Time
 	notifyCh      chan struct{}
 	activeWaiters int
@@ -38,6 +47,7 @@ func NewHub() *Hub {
 	}
 	return &Hub{
 		seq:       nowMs,
+		profiles:  make(map[string]AccountProfile),
 		updatedAt: now,
 		notifyCh:  make(chan struct{}),
 	}
@@ -53,9 +63,31 @@ func (h *Hub) advanceSeqLocked(now time.Time) {
 	h.updatedAt = now
 }
 
+func (h *Hub) currentEventLocked() SyncEvent {
+	var prof AccountProfile
+	if h.profiles != nil && h.lastEmail != "" {
+		prof = h.profiles[h.lastEmail]
+	}
+	return SyncEvent{
+		Seq:             h.seq,
+		Email:           h.lastEmail,
+		DisplayName:     prof.DisplayName,
+		AvatarURL:       prof.AvatarURL,
+		ProxyOverride:   h.proxyOverride,
+		ObserverVersion: ObserverVersion,
+		UpdatedAt:       h.updatedAt,
+	}
+}
+
 // SeedEmail populates the initial active/pinned email on daemon boot and wakes any already-parked
 // UI listeners if lastEmail changed after they connected.
 func (h *Hub) SeedEmail(email string) {
+	h.SeedEmailWithOverride(email, false)
+}
+
+// SeedEmailWithOverride populates the initial active/pinned email together with any restored deferred proxy
+// override flag on daemon boot so reconnecting IDE observers immediately apply proxy label override at boot.
+func (h *Hub) SeedEmailWithOverride(email string, proxyOverride bool) {
 	if h == nil {
 		return
 	}
@@ -65,13 +97,14 @@ func (h *Hub) SeedEmail(email string) {
 	}
 	now := time.Now().UTC()
 	h.mu.Lock()
-	if h.lastEmail == norm {
+	if h.lastEmail == norm && h.proxyOverride == proxyOverride {
 		h.mu.Unlock()
 		return
 	}
 	wasEmpty := h.lastEmail == ""
 	waiters := h.activeWaiters
 	h.lastEmail = norm
+	h.proxyOverride = proxyOverride
 	h.updatedAt = now
 	if !wasEmpty || waiters > 0 {
 		h.advanceSeqLocked(now)
@@ -82,6 +115,59 @@ func (h *Hub) SeedEmail(email string) {
 		return
 	}
 	h.mu.Unlock()
+}
+
+// SetProfile caches the resolved display name and avatar URL for email, waking connected UI observers
+// immediately when the profile of the currently active email changes.
+func (h *Hub) SetProfile(email, displayName, avatarURL string) {
+	if h == nil {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" {
+		return
+	}
+	name := strings.TrimSpace(displayName)
+	avatar := strings.TrimSpace(avatarURL)
+	now := time.Now().UTC()
+
+	h.mu.Lock()
+	if h.profiles == nil {
+		h.profiles = make(map[string]AccountProfile)
+	}
+	prev := h.profiles[norm]
+	if prev.DisplayName == name && prev.AvatarURL == avatar {
+		h.mu.Unlock()
+		return
+	}
+	h.profiles[norm] = AccountProfile{DisplayName: name, AvatarURL: avatar}
+	if h.lastEmail == norm {
+		h.advanceSeqLocked(now)
+		oldCh := h.notifyCh
+		h.notifyCh = make(chan struct{})
+		h.mu.Unlock()
+		close(oldCh)
+		return
+	}
+	h.mu.Unlock()
+}
+
+// Profile returns any cached display name and avatar URL for email.
+func (h *Hub) Profile(email string) (displayName, avatarURL string) {
+	if h == nil {
+		return "", ""
+	}
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" {
+		return "", ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.profiles == nil {
+		return "", ""
+	}
+	p := h.profiles[norm]
+	return p.DisplayName, p.AvatarURL
 }
 
 // Notify advances the monotonic sequence counter and immediately wakes all waiting UI listeners.
@@ -116,13 +202,7 @@ func (h *Hub) Current() SyncEvent {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return SyncEvent{
-		Seq:             h.seq,
-		Email:           h.lastEmail,
-		ProxyOverride:   h.proxyOverride,
-		ObserverVersion: ObserverVersion,
-		UpdatedAt:       h.updatedAt,
-	}
+	return h.currentEventLocked()
 }
 
 // ConnectedClients returns the count of currently parked long-poll requests.
@@ -162,7 +242,7 @@ func (h *Hub) Wait(ctx context.Context, sinceSeq uint64, timeout time.Duration) 
 	h.mu.Lock()
 	h.lastSeenAt = time.Now().UTC()
 	if h.seq > 0 && h.seq != sinceSeq && (sinceSeq > 0 || h.lastEmail != "") {
-		ev := SyncEvent{Seq: h.seq, Email: h.lastEmail, ProxyOverride: h.proxyOverride, ObserverVersion: ObserverVersion, UpdatedAt: h.updatedAt}
+		ev := h.currentEventLocked()
 		h.mu.Unlock()
 		return ev
 	}

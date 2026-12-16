@@ -819,3 +819,317 @@ func TestModel404Failover_RecordsUnsupportedModelInferredPoolAndSkipsIncompatibl
 		t.Fatalf("expected acc-a@example.com recorded with UnsupportedModels=[claude-sonnet-5-5-high], got %+v", qA.UnsupportedModels)
 	}
 }
+
+func TestPerStepProxy_ForceRebindsEndpointAfterHotSwapUpdateSessionAndDrift(t *testing.T) {
+	var mu sync.Mutex
+	lsAuthEmail := "acc-a@example.com"
+	lsEndpointURL := ccpaproxy.DefaultUpstreamBaseURL
+	cachedBoundURL := ""
+	liveAgents := 0
+	liveSubs := 0
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"acc-a@example.com", "acc-b@example.com", "acc-c@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + strings.Split(em, "@")[0], RefreshToken: "rt-" + em,
+			Expiry: time.Now().Add(10 * time.Minute), ProjectID: "proj-" + string(em[4]), Tier: "ULTRA", Status: "on",
+		})
+	}
+
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			mu.Lock()
+			a, s := liveAgents, liveSubs
+			mu.Unlock()
+			return a, s, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASProxyRebind_%d`, time.Now().UnixNano()),
+		Enabled:         true,
+		ReleaseDebounce: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	for _, em := range []string{"acc-a@example.com", "acc-b@example.com", "acc-c@example.com"} {
+		qs.Set(switcher.AccountQuota{
+			Email: em, Tier: "ULTRA", TierVerified: true, ProjectID: "proj-" + string(em[4]),
+			WeeklyFraction: 0.90, FiveHourFraction: 0.95, ClaudeWeeklyFraction: 1.0, ClaudeFiveHourFraction: 1.0, HasClaudeQuota: true,
+		})
+	}
+
+	wcState := switcher.WinCredLeaseState{
+		Email: "acc-a@example.com", AccessToken: "tok-acc-a", RefreshToken: "rt-acc-a@example.com", Expiry: time.Now().Add(10 * time.Minute),
+	}
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:          vStore,
+		Config:         cfgStore,
+		Quotas:         qs,
+		IdleGate:       gate,
+		ProxyStatePath: filepath.Join(tmp, "proxy_active_target.json"),
+		Refresher: func(_ context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+			em := strings.TrimPrefix(rt, "rt-")
+			return oauthflow.AuthorizedAccount{
+				Email: em, AccessToken: "tok-fresh-" + strings.Split(em, "@")[0], RefreshToken: rt, Expiry: time.Now().Add(time.Hour),
+			}, nil
+		},
+		ReadWinCredState: func() (switcher.WinCredLeaseState, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			return wcState, true
+		},
+		ExtendWinCredLease: func(email string, newTok string, newExp time.Time) error {
+			mu.Lock()
+			wcState.Email = email
+			wcState.AccessToken = newTok
+			wcState.Expiry = newExp
+			mu.Unlock()
+			return nil
+		},
+		SyncSameAccountSessionLS: func(_ context.Context) int {
+			// Real language_server.exe: AuthClient.updateSessionLocked calls UpdateEndpointURL(), resetting endpointURL!
+			mu.Lock()
+			lsEndpointURL = ccpaproxy.DefaultUpstreamBaseURL
+			mu.Unlock()
+			return 1
+		},
+		WriteCredentials: func(c vault.StoredCredential) error {
+			mu.Lock()
+			wcState = switcher.WinCredLeaseState{Email: c.Email, AccessToken: c.AccessToken, RefreshToken: c.RefreshToken, Expiry: c.Expiry}
+			mu.Unlock()
+			return nil
+		},
+		HotSwapLS: func(_ context.Context, target string) (string, bool, error) {
+			// Real language_server.exe: AuthClient.hydrateStoredToken calls UpdateEndpointURL(), resetting endpointURL!
+			mu.Lock()
+			lsAuthEmail = target
+			lsEndpointURL = ccpaproxy.DefaultUpstreamBaseURL
+			mu.Unlock()
+			return target, true, nil
+		},
+		// Cached BindCloudCodeURL (models DefaultBindCloudCodeURLAcrossHubs per-PID cache)
+		BindCloudCodeURL: func(_ context.Context, url string) ([]uint32, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if cachedBoundURL != url {
+				cachedBoundURL = url
+				lsEndpointURL = url
+			}
+			return []uint32{53188}, nil
+		},
+		// ForceBindCloudCodeURL bypasses the per-PID cache and always calls SetCloudCodeURLRPC!
+		ForceBindCloudCodeURL: func(_ context.Context, url string) ([]uint32, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			cachedBoundURL = url
+			lsEndpointURL = url
+			return []uint32{53188}, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			mu.Lock()
+			em := lsAuthEmail
+			mu.Unlock()
+			return &idlegate.UserQuotaCreditsSummary{Email: em, ActiveModelPool: "gemini"}
+		},
+	})
+
+	ccpaProxy := eng.AttachNewCloudCodeProxy("http://127.0.0.1:1")
+	wantProxyURL := "http://127.0.0.1:18990/cloudcode-pa"
+	eng.SetProxyEndpointURL(wantProxyURL)
+
+	// 1. MaintainWinCredSessionLease triggers SyncSameAccountSessionLS (which resets lsEndpointURL in LS RAM) -> Engine MUST immediately rebind!
+	if !eng.MaintainWinCredSessionLease(context.Background()) {
+		t.Fatal("expected MaintainWinCredSessionLease to refresh expiring WinCred token")
+	}
+	mu.Lock()
+	gotAfterLease := lsEndpointURL
+	mu.Unlock()
+	if gotAfterLease != wantProxyURL {
+		t.Fatalf("expected lsEndpointURL rebound to %q right after SyncSameAccountSessionLS reset, got %q", wantProxyURL, gotAfterLease)
+	}
+
+	// 2. Idle manual/auto switch runs HotSwapLS (like 00:37:20 switch to hoanguyengptbusiness) -> resets lsEndpointURL -> Engine MUST immediately rebind!
+	gate.EvaluateOnce()
+	if _, err := eng.SwitchManualWithOptions(context.Background(), "acc-b@example.com", switcher.ManualSwitchOptions{}); err != nil {
+		t.Fatalf("idle switch to acc-b failed: %v", err)
+	}
+	mu.Lock()
+	gotAfterHotSwap := lsEndpointURL
+	mu.Unlock()
+	if gotAfterHotSwap != wantProxyURL {
+		t.Fatalf("expected lsEndpointURL rebound to %q right after HotSwapLS reset, got %q", wantProxyURL, gotAfterHotSwap)
+	}
+	if curT, okT := ccpaProxy.CurrentTarget(); !okT || curT.Email != "acc-b@example.com" {
+		t.Fatalf("expected proxy target synced to acc-b@example.com after idle HotSwapLS, got %+v ok=%v", curT, okT)
+	}
+
+	// 3. Even if language_server.exe internally reset lsEndpointURL on a background timer while 5 Agents + 6 Subagents are busy,
+	// triggering a Per-Step Proxy switch (like 02:01:21 switch to kiemay.kma) MUST force-rebind lsEndpointURL immediately!
+	mu.Lock()
+	lsEndpointURL = ccpaproxy.DefaultUpstreamBaseURL
+	liveAgents = 5
+	liveSubs = 6
+	mu.Unlock()
+	gate.EvaluateOnce()
+
+	res, queued, err := eng.QueueOrExecuteManualSwitch(context.Background(), "acc-c@example.com", switcher.ManualSwitchOptions{}, 50*time.Millisecond)
+	if err != nil || queued || res.ToEmail != "acc-c@example.com" {
+		t.Fatalf("expected instant per-step switch to acc-c, got res=%+v queued=%v err=%v", res, queued, err)
+	}
+	mu.Lock()
+	gotAfterPerStep := lsEndpointURL
+	mu.Unlock()
+	if gotAfterPerStep != wantProxyURL {
+		t.Fatalf("CRITICAL: Per-Step switch MUST force-rebind lsEndpointURL to %q so traffic actually hits acc-c instead of old RAM account! got %q", wantProxyURL, gotAfterPerStep)
+	}
+	_ = ccpaProxy
+}
+
+func TestPerStepProxy_RestoresDeferredOverrideAndProfileOnRestart(t *testing.T) {
+	userInfoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer tok-kiemay" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"email":"kiemay.kma@gmail.com","name":"Kiếm Ấy","picture":"https://lh3.googleusercontent.com/kiemay"}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer userInfoSrv.Close()
+
+	tmp := t.TempDir()
+	proxyStateFile := filepath.Join(tmp, "proxy_active_target.json")
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "hoanguyengptbusiness@gmail.com", AccessToken: "tok-hoa", RefreshToken: "rt-hoa",
+		Expiry: time.Now().Add(time.Hour), ProjectID: "proj-hoa", Tier: "ULTRA", Status: "on",
+	})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "kiemay.kma@gmail.com", AccessToken: "tok-kiemay", RefreshToken: "rt-kiemay",
+		Expiry: time.Now().Add(time.Hour), ProjectID: "proj-kiemay", Tier: "ULTRA", Status: "on",
+	})
+
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			return 3, 4, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASProxyProfile_%d`, time.Now().UnixNano()),
+		Enabled:         true,
+		ReleaseDebounce: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{
+		Email: "kiemay.kma@gmail.com", Tier: "ULTRA", TierVerified: true, ProjectID: "proj-kiemay",
+		WeeklyFraction: 0.96, FiveHourFraction: 0.97, ClaudeWeeklyFraction: 1.0, ClaudeFiveHourFraction: 1.0, HasClaudeQuota: true,
+	})
+
+	var profMu sync.Mutex
+	var gotName, gotAvatar string
+	eng1 := switcher.NewEngine(switcher.EngineDeps{
+		Store:          vStore,
+		Config:         cfgStore,
+		Quotas:         qs,
+		IdleGate:       gate,
+		ProxyStatePath: proxyStateFile,
+		UserInfoURL:    userInfoSrv.URL,
+		OnUIProfile: func(email, displayName, avatarURL string) {
+			if email == "kiemay.kma@gmail.com" {
+				profMu.Lock()
+				gotName = displayName
+				gotAvatar = avatarURL
+				profMu.Unlock()
+			}
+		},
+		WriteCredentials: func(_ vault.StoredCredential) error { return nil },
+		HotSwapLS:        func(_ context.Context, target string) (string, bool, error) { return target, true, nil },
+		BindCloudCodeURL: func(_ context.Context, _ string) ([]uint32, error) { return []uint32{53188}, nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "hoanguyengptbusiness@gmail.com", ActiveModelPool: "gemini"}
+		},
+	})
+	_ = eng1.AttachNewCloudCodeProxy("http://127.0.0.1:1")
+	eng1.SetProxyEndpointURL("http://127.0.0.1:18990/cloudcode-pa")
+
+	res, queued, sErr := eng1.QueueOrExecuteManualSwitch(context.Background(), "kiemay.kma@gmail.com", switcher.ManualSwitchOptions{}, 40*time.Millisecond)
+	if sErr != nil || queued || res.ToEmail != "kiemay.kma@gmail.com" {
+		t.Fatalf("expected busy per-step switch to kiemay.kma@gmail.com, got res=%+v queued=%v err=%v", res, queued, sErr)
+	}
+	if !eng1.IsDeferredWinCredPending() {
+		t.Fatal("expected IsDeferredWinCredPending() == true after busy per-step switch")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		profMu.Lock()
+		n, a := gotName, gotAvatar
+		profMu.Unlock()
+		if n == "Kiếm Ấy" && a == "https://lh3.googleusercontent.com/kiemay" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	n1, a1 := eng1.AccountProfile("kiemay.kma@gmail.com")
+	if n1 != "Kiếm Ấy" || a1 != "https://lh3.googleusercontent.com/kiemay" {
+		t.Fatalf("expected cached AccountProfile for kiemay, got name=%q avatar=%q", n1, a1)
+	}
+
+	// Simulate daemon restart while DeferredWinCredPending is still active on disk
+	var bootProfileName, bootProfileAvatar string
+	eng2 := switcher.NewEngine(switcher.EngineDeps{
+		Store:          vStore,
+		Config:         cfgStore,
+		Quotas:         qs,
+		IdleGate:       gate,
+		ProxyStatePath: proxyStateFile,
+		UserInfoURL:    userInfoSrv.URL,
+		OnUIProfile: func(email, displayName, avatarURL string) {
+			if email == "kiemay.kma@gmail.com" {
+				profMu.Lock()
+				bootProfileName = displayName
+				bootProfileAvatar = avatarURL
+				profMu.Unlock()
+			}
+		},
+		BindCloudCodeURL: func(_ context.Context, _ string) ([]uint32, error) { return []uint32{53188}, nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "hoanguyengptbusiness@gmail.com", ActiveModelPool: "gemini"}
+		},
+	})
+	if !eng2.IsDeferredWinCredPending() || eng2.InitialActiveEmail() != "kiemay.kma@gmail.com" {
+		t.Fatalf("expected restored deferred pending=true email=kiemay.kma@gmail.com on boot, got pending=%v email=%q", eng2.IsDeferredWinCredPending(), eng2.InitialActiveEmail())
+	}
+	_ = eng2.AttachNewCloudCodeProxy("http://127.0.0.1:1")
+	eng2.SetProxyEndpointURL("http://127.0.0.1:18990/cloudcode-pa")
+
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		profMu.Lock()
+		n, a := bootProfileName, bootProfileAvatar
+		profMu.Unlock()
+		if n == "Kiếm Ấy" && a == "https://lh3.googleusercontent.com/kiemay" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	n2, a2 := eng2.AccountProfile("kiemay.kma@gmail.com")
+	if n2 != "Kiếm Ấy" || a2 != "https://lh3.googleusercontent.com/kiemay" {
+		t.Fatalf("expected restored daemon to resolve kiemay profile on boot, got name=%q avatar=%q", n2, a2)
+	}
+}

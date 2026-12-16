@@ -508,9 +508,12 @@ func main() {
 				trayMgr.RefreshTooltip()
 			}
 		},
+		OnUIProfile: func(email string, displayName string, avatarURL string) {
+			uiSyncHub.SetProfile(email, displayName, avatarURL)
+		},
 	})
 	ccpaProxy := swEngine.AttachNewCloudCodeProxy("")
-	uiSyncHub.SeedEmail(swEngine.InitialActiveEmail())
+	uiSyncHub.SeedEmailWithOverride(swEngine.InitialActiveEmail(), swEngine.IsDeferredWinCredPending())
 	go swEngine.Run(watchCtx)
 
 	ln, err := listenDaemonTCP(*port, 5*time.Second)

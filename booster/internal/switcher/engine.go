@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -103,8 +104,11 @@ type EngineDeps struct {
 	OnHotSwitched         func(targetEmail string)
 	OnUISync              func(targetEmail string)
 	OnUISyncWithOverride  func(targetEmail string, proxyOverride bool)
-	CloudCodeProxy        *ccpaproxy.Proxy
+	OnUIProfile           func(email string, displayName string, avatarURL string)
+	UserInfoURL           string
+	CloudCodeProxy           *ccpaproxy.Proxy
 	BindCloudCodeURL         func(ctx context.Context, cloudCodeURL string) ([]uint32, error)
+	ForceBindCloudCodeURL    func(ctx context.Context, cloudCodeURL string) ([]uint32, error)
 	RefreshHubModels         func(ctx context.Context)
 	CheckHubsAuthValid       func(ctx context.Context) (allValid bool, checked int)
 	ReadWinCredState         func() (WinCredLeaseState, bool)
@@ -177,6 +181,15 @@ type Engine struct {
 	lastLeaseRefreshAt    time.Time
 	lastLeaseCommittedExp time.Time
 	leaseNonceSeq         uint64
+	profileMu             sync.RWMutex
+	profileCache          map[string]cachedAccountProfile
+	profileInFlight       map[string]bool
+}
+
+type cachedAccountProfile struct {
+	DisplayName string
+	AvatarURL   string
+	FetchedAt   time.Time
 }
 
 // NewEngine constructs a Pure-Go Switcher Engine with production defaults for any omitted OS callbacks.
@@ -235,6 +248,9 @@ func NewEngine(deps EngineDeps) *Engine {
 	if !hasMockedOS && deps.BindCloudCodeURL == nil {
 		deps.BindCloudCodeURL = DefaultBindCloudCodeURLAcrossHubs
 	}
+	if !hasMockedOS && deps.ForceBindCloudCodeURL == nil {
+		deps.ForceBindCloudCodeURL = DefaultForceBindCloudCodeURLAcrossHubs
+	}
 	if !hasMockedOS && deps.RefreshHubModels == nil {
 		deps.RefreshHubModels = DefaultRefreshModelCatalogAcrossHubs
 	}
@@ -261,6 +277,8 @@ func NewEngine(deps EngineDeps) *Engine {
 		observedPaidInSession: make(map[string]bool),
 		cloudCodeProxy:        deps.CloudCodeProxy,
 		boundHubPIDs:          make(map[uint32]string),
+		profileCache:          make(map[string]cachedAccountProfile),
+		profileInFlight:       make(map[string]bool),
 	}
 	eng.restoreProxyBreadcrumb()
 	if deps.Store != nil {
@@ -332,6 +350,139 @@ func (e *Engine) InitialActiveEmail() string {
 		return em
 	}
 	return ""
+}
+
+// IsDeferredWinCredPending reports whether an active per-step CloudCode proxy target is awaiting an idle boundary
+// to commit its credentials down to WinCred and language_server RAM.
+func (e *Engine) IsDeferredWinCredPending() bool {
+	if e == nil {
+		return false
+	}
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	return e.pendingWinCredCommit && strings.TrimSpace(e.proxyActiveEmail) != ""
+}
+
+// AccountProfile returns any cached Google UserInfo display name and avatar URL for email.
+func (e *Engine) AccountProfile(email string) (displayName, avatarURL string) {
+	if e == nil {
+		return "", ""
+	}
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" {
+		return "", ""
+	}
+	e.profileMu.RLock()
+	defer e.profileMu.RUnlock()
+	p := e.profileCache[norm]
+	return p.DisplayName, p.AvatarURL
+}
+
+func (e *Engine) resolveAccountProfileAsync(email string, accessToken string) {
+	if e == nil {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSpace(email))
+	tok := strings.TrimSpace(accessToken)
+	if norm == "" {
+		return
+	}
+	e.profileMu.Lock()
+	if cached, ok := e.profileCache[norm]; ok && !cached.FetchedAt.IsZero() && time.Since(cached.FetchedAt) < 12*time.Hour {
+		e.profileMu.Unlock()
+		if e.deps.OnUIProfile != nil && (cached.DisplayName != "" || cached.AvatarURL != "") {
+			e.deps.OnUIProfile(norm, cached.DisplayName, cached.AvatarURL)
+		}
+		return
+	}
+	if e.profileInFlight[norm] {
+		e.profileMu.Unlock()
+		return
+	}
+	e.profileInFlight[norm] = true
+	e.profileMu.Unlock()
+
+	go func() {
+		defer func() {
+			e.profileMu.Lock()
+			delete(e.profileInFlight, norm)
+			e.profileMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+		defer cancel()
+
+		useTok := tok
+		var cred vault.StoredCredential
+		var hasCred bool
+		if e.deps.Store != nil {
+			if c, err := e.deps.Store.GetAccountCredential(norm); err == nil {
+				cred = c
+				hasCred = true
+				if useTok == "" {
+					useTok = strings.TrimSpace(c.AccessToken)
+				}
+				if (useTok == "" || (!c.Expiry.IsZero() && time.Until(c.Expiry) < time.Minute)) && strings.TrimSpace(c.RefreshToken) != "" && e.deps.Refresher != nil {
+					if fresh, rErr := e.deps.Refresher(ctx, c.RefreshToken); rErr == nil && strings.TrimSpace(fresh.AccessToken) != "" {
+						useTok = strings.TrimSpace(fresh.AccessToken)
+					}
+				}
+			}
+		}
+		if useTok == "" {
+			return
+		}
+		endpoint := strings.TrimSpace(e.deps.UserInfoURL)
+		if endpoint == "" {
+			endpoint = oauthflow.DefaultUserInfoURL
+		}
+		fetchOnce := func(bearer string) (string, string, int, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+			if err != nil {
+				return "", "", 0, err
+			}
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			req.Header.Set("Accept", "application/json")
+			req.Header.Set("User-Agent", oauthflow.NativeOAuthUA)
+			client := &http.Client{Timeout: 3 * time.Second}
+			resp, err := client.Do(req)
+			if err != nil {
+				return "", "", 0, err
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			if resp.StatusCode != http.StatusOK {
+				return "", "", resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
+			var info struct {
+				Name    string `json:"name"`
+				Picture string `json:"picture"`
+			}
+			if jErr := json.Unmarshal(body, &info); jErr != nil {
+				return "", "", resp.StatusCode, jErr
+			}
+			return strings.TrimSpace(info.Name), strings.TrimSpace(info.Picture), http.StatusOK, nil
+		}
+
+		name, pic, code, fErr := fetchOnce(useTok)
+		if fErr != nil && code == http.StatusUnauthorized && hasCred && strings.TrimSpace(cred.RefreshToken) != "" && e.deps.Refresher != nil {
+			if fresh, rErr := e.deps.Refresher(ctx, cred.RefreshToken); rErr == nil && strings.TrimSpace(fresh.AccessToken) != "" {
+				name, pic, _, fErr = fetchOnce(strings.TrimSpace(fresh.AccessToken))
+			}
+		}
+		if fErr != nil {
+			return
+		}
+		e.profileMu.Lock()
+		e.profileCache[norm] = cachedAccountProfile{
+			DisplayName: name,
+			AvatarURL:   pic,
+			FetchedAt:   time.Now(),
+		}
+		e.profileMu.Unlock()
+		if e.deps.OnUIProfile != nil {
+			e.deps.OnUIProfile(norm, name, pic)
+		}
+	}()
 }
 
 // Status returns a complete live snapshot of the switcher engine and ranked account list.
@@ -1730,6 +1881,7 @@ func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fro
 		e.logTimeline(start, time.Since(start), "KILL_LS", "Language Server đã được khởi động lại sạch")
 	}
 	e.logTimeline(start, time.Since(start), "RAM_CHECK_DONE", fmt.Sprintf("Xác thực RAM thành công: %s", verifiedEmail))
+	e.syncProxyTargetAndForceRebind(ctx, cred)
 
 	// Auto-dismiss post-onboarding terms modal in background if in-memory UI cache triggered it during switch
 	if !uiSyncedEarly {
@@ -3221,6 +3373,7 @@ func (e *Engine) ReconcilePinnedAccount(ctx context.Context, liveRAMEmail string
 	em, ok, _ := e.deps.HotSwapLS(hCtx, pinned)
 	cancel()
 	if ok && strings.EqualFold(strings.TrimSpace(em), pinned) {
+		e.syncProxyTargetAndForceRebind(ctx, cred)
 		now := time.Now()
 		e.logTimeline(now, 0, "RAM_DRIFT_HEAL", fmt.Sprintf("Đã khôi phục phiên RAM bị trôi từ %s về %s", live, pinned))
 		e.syncOnboardingState(pinned, true)
@@ -3280,6 +3433,7 @@ func (e *Engine) Run(ctx context.Context) {
 	var lastActivePollEmail string
 	var lastExpiredBucketCheck time.Time
 	var lastLeaseMaintainCheck time.Time
+	var lastProxyDriftHealAt time.Time
 	var lastPreemptCheck time.Time
 	var lastUltraCheck time.Time
 	var busyDefer BusyDeferralState
@@ -3336,6 +3490,7 @@ func (e *Engine) Run(ctx context.Context) {
 				lastLeaseMaintainCheck = time.Now()
 				e.MaintainWinCredSessionLease(ctx)
 			}
+			e.maybeSelfHealProxyEndpointDrift(ctx, &lastProxyDriftHealAt)
 			if curEngineState == StateWaitingIdle {
 				if wSum := e.effectiveActiveSummary(); wSum != nil && strings.TrimSpace(wSum.Email) != "" {
 					e.ensureOnboardingForActiveEmail(wSum.Email)
@@ -4027,6 +4182,7 @@ func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string
 	if p != nil {
 		p.SetTarget(target)
 	}
+	_ = e.ForceRebindCloudCodeProxy(ctx)
 	now := time.Now()
 	busy := e.isBusyForWinCredCommit()
 
@@ -4040,6 +4196,7 @@ func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string
 	e.saveProxyBreadcrumb(targetEmail)
 	e.syncOnboardingState(targetEmail, true)
 	e.notifyUISync(targetEmail, true)
+	e.resolveAccountProfileAsync(targetEmail, target.AccessToken)
 
 	msg := fmt.Sprintf("🛡️ Tự cứu hộ ngầm (%d %s) từ %s sang %s · 0 đứt mạch Agent", statusCode, reason, nonEmptyEmail(failedNorm), targetEmail)
 	e.logTimeline(now, 0, "PROXY_FAILOVER", msg)
@@ -4074,7 +4231,11 @@ func (e *Engine) SetProxyEndpointURL(proxyURL string) {
 		seedEmail := e.InitialActiveEmail()
 		if seedEmail != "" {
 			if cred, err := e.deps.Store.GetAccountCredential(seedEmail); err == nil && strings.TrimSpace(cred.AccessToken) != "" {
-				p.SetTarget(e.buildProxyTarget(context.Background(), cred))
+				t := e.buildProxyTarget(context.Background(), cred)
+				p.SetTarget(t)
+				if e.IsDeferredWinCredPending() {
+					e.resolveAccountProfileAsync(seedEmail, t.AccessToken)
+				}
 			}
 		}
 	}
@@ -4087,7 +4248,24 @@ func (e *Engine) SetProxyEndpointURL(proxyURL string) {
 
 // EnsureCloudCodeProxyBound binds any newly discovered live language_server hub PIDs to proxyEndpointURL via SetCloudCodeURLRPC.
 func (e *Engine) EnsureCloudCodeProxyBound(ctx context.Context) bool {
-	if e == nil || e.deps.BindCloudCodeURL == nil {
+	return e.bindCloudCodeProxyInternal(ctx, false)
+}
+
+// ForceRebindCloudCodeProxy unconditionally re-sends SetCloudCodeURLRPC across all live language_server hubs,
+// defeating internal AntigravityHubAuthProvider.UpdateEndpointURL resets after HotSwapLS, UpdateSession, or background token refreshes.
+func (e *Engine) ForceRebindCloudCodeProxy(ctx context.Context) bool {
+	return e.bindCloudCodeProxyInternal(ctx, true)
+}
+
+func (e *Engine) bindCloudCodeProxyInternal(ctx context.Context, force bool) bool {
+	if e == nil {
+		return false
+	}
+	bindFn := e.deps.BindCloudCodeURL
+	if force && e.deps.ForceBindCloudCodeURL != nil {
+		bindFn = e.deps.ForceBindCloudCodeURL
+	}
+	if bindFn == nil {
 		return false
 	}
 	e.proxyMu.Lock()
@@ -4098,7 +4276,9 @@ func (e *Engine) EnsureCloudCodeProxyBound(ctx context.Context) bool {
 		return false
 	}
 
-	pids, _ := e.deps.BindCloudCodeURL(ctx, url)
+	bCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	pids, _ := bindFn(bCtx, url)
+	cancel()
 	if len(pids) == 0 {
 		return false
 	}
@@ -4110,6 +4290,52 @@ func (e *Engine) EnsureCloudCodeProxyBound(ctx context.Context) bool {
 	e.boundHubPIDs = alive
 	e.proxyMu.Unlock()
 	return true
+}
+
+func (e *Engine) syncProxyTargetAndForceRebind(ctx context.Context, cred vault.StoredCredential) {
+	if e == nil {
+		return
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	if p != nil && strings.TrimSpace(cred.Email) != "" && strings.TrimSpace(cred.AccessToken) != "" {
+		p.SetTarget(e.buildProxyTarget(ctx, cred))
+	}
+	_ = e.ForceRebindCloudCodeProxy(ctx)
+}
+
+func (e *Engine) maybeSelfHealProxyEndpointDrift(ctx context.Context, lastHealAt *time.Time) {
+	if e == nil || lastHealAt == nil {
+		return
+	}
+	if !lastHealAt.IsZero() && time.Since(*lastHealAt) < 45*time.Second {
+		return
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	url := e.proxyEndpointURL
+	e.proxyMu.Unlock()
+	if p == nil || url == "" {
+		return
+	}
+	e.stateMu.RLock()
+	deferred := e.pendingWinCredCommit
+	e.stateMu.RUnlock()
+	busy := false
+	if e.deps.IdleGate != nil {
+		gst := e.deps.IdleGate.Status()
+		busy = gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
+	}
+	if !busy && !deferred {
+		return
+	}
+	lastAct := p.LastActivityAt()
+	if !lastAct.IsZero() && time.Since(lastAct) < 35*time.Second {
+		return
+	}
+	*lastHealAt = time.Now()
+	_ = e.ForceRebindCloudCodeProxy(ctx)
 }
 
 func (e *Engine) canUsePerStepProxy(ctx context.Context) bool {
@@ -4218,6 +4444,7 @@ func (e *Engine) executePerStepProxySwitchLocked(ctx context.Context, fromEmail 
 
 	target := e.buildProxyTarget(ctx, cred)
 	p.SetTarget(target)
+	_ = e.ForceRebindCloudCodeProxy(ctx)
 
 	e.stateMu.Lock()
 	e.switchSeq++
@@ -4239,6 +4466,7 @@ func (e *Engine) executePerStepProxySwitchLocked(ctx context.Context, fromEmail 
 	e.saveProxyBreadcrumb(targetEmail)
 	e.syncOnboardingState(targetEmail, true)
 	e.notifyUISync(targetEmail, true)
+	e.resolveAccountProfileAsync(targetEmail, target.AccessToken)
 	if e.deps.RefreshHubModels != nil {
 		go func() {
 			mCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -4372,6 +4600,7 @@ func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
 	}
 	e.stateMu.Unlock()
 	e.clearProxyBreadcrumb()
+	e.syncProxyTargetAndForceRebind(ctx, cred)
 	e.syncOnboardingState(targetEmail, true)
 	e.notifyUISync(targetEmail, false)
 	e.logTimeline(start, time.Since(start), "DEFERRED_WINCRED_COMMIT", fmt.Sprintf("Hoàn tất đồng bộ nền WinCred & HotSwapLS cho %s lúc phiên rảnh (%dms)", targetEmail, time.Since(start).Milliseconds()))
@@ -4446,6 +4675,7 @@ func (e *Engine) healBusyWinCredPlaceholderLease(ctx context.Context) bool {
 	if e.deps.SyncSameAccountSessionLS != nil {
 		e.deps.SyncSameAccountSessionLS(ctx)
 	}
+	_ = e.ForceRebindCloudCodeProxy(ctx)
 	e.leaseMu.Lock()
 	e.lastLeaseEmail = wcEmail
 	e.lastLeaseRefreshAt = time.Now()
@@ -4579,6 +4809,7 @@ func (e *Engine) MaintainWinCredSessionLease(ctx context.Context) bool {
 		if e.deps.SyncSameAccountSessionLS != nil {
 			e.deps.SyncSameAccountSessionLS(ctx)
 		}
+		_ = e.ForceRebindCloudCodeProxy(ctx)
 		e.leaseMu.Lock()
 		e.lastLeaseEmail = wcEmail
 		e.lastLeaseRefreshAt = time.Now()
@@ -4617,8 +4848,12 @@ func (e *Engine) DetachCloudCodeProxy(ctx context.Context) {
 	cCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	e.CommitDeferredWinCredIfSafe(cCtx)
-	if e.deps.BindCloudCodeURL != nil {
-		_, _ = e.deps.BindCloudCodeURL(cCtx, ccpaproxy.DefaultUpstreamBaseURL)
+	bindFn := e.deps.ForceBindCloudCodeURL
+	if bindFn == nil {
+		bindFn = e.deps.BindCloudCodeURL
+	}
+	if bindFn != nil {
+		_, _ = bindFn(cCtx, ccpaproxy.DefaultUpstreamBaseURL)
 	}
 	e.proxyMu.Lock()
 	e.proxyEndpointURL = ""

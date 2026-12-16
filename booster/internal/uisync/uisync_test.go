@@ -2567,7 +2567,7 @@ globalThis.Response = Response;
 ` + obsJS + `
 
 (async () => {
-  assert.strictEqual(win.__agyUiSyncVer, 9);
+  assert.ok(win.__agyUiSyncVer >= 9);
   win.__agySetProxyEmail('proxy-b@example.com');
 
   // 1. Fetch /GetUserStatus JSON must rewrite userStatus.email to proxy-b@example.com
@@ -2592,10 +2592,214 @@ globalThis.Response = Response;
   assert.strictEqual(dataNative.userStatus.email, 'stale-authclient-a@example.com');
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
+	v9Path := filepath.Join(t.TempDir(), "verify_v9.js")
+	if err := os.WriteFile(v9Path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("node", v9Path)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("ObserverVersion=9 node VM verification failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestObserverV10_SelfSyncsProxyProfileOnLegacyPreloadV4AndCleansStaleDisplayNameAndAvatar(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	if uisync.ObserverVersion < 10 {
+		t.Fatalf("expected ObserverVersion >= 10, got %d", uisync.ObserverVersion)
+	}
+
+	// Verify Hub SeedEmailWithOverride & SetProfile metadata propagation
+	h := uisync.NewHub()
+	h.SeedEmailWithOverride("kiemay.kma@gmail.com", true)
+	ev0 := h.Current()
+	if ev0.Email != "kiemay.kma@gmail.com" || !ev0.ProxyOverride {
+		t.Fatalf("expected SeedEmailWithOverride to set email & proxy_override=true on boot, got %+v", ev0)
+	}
+	h.SetProfile("kiemay.kma@gmail.com", "Kiếm Ấy", "https://lh3.googleusercontent.com/kiemay")
+	ev1 := h.Current()
+	if ev1.DisplayName != "Kiếm Ấy" || ev1.AvatarURL != "https://lh3.googleusercontent.com/kiemay" || ev1.Seq <= ev0.Seq {
+		t.Fatalf("expected SetProfile to enrich SyncEvent & bump seq, got %+v (prev seq=%d)", ev1, ev0.Seq)
+	}
+
+	obsJS := uisync.RenderMainWorldObserverJS()
+	script := `
+const assert = require('assert');
+const synced = [];
+let statusPayload = {
+  email: 'kiemay.kma@gmail.com',
+  proxy_override: true,
+  display_name: '',
+  avatar_url: '',
+};
+
+const makeConnectFrame = (jsonStr) => {
+  const body = Buffer.from(jsonStr, 'utf8');
+  const out = Buffer.alloc(5 + body.length);
+  out[0] = 0;
+  out.writeUInt32BE(body.length, 1);
+  body.copy(out, 5);
+  return out;
+};
+
+let timerCb = null;
+let latestRenderedStatus = null;
+
+class MockWS {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this._msgHandlers = [];
+    this.onmessage = null;
+  }
+  addEventListener(type, fn) {
+    if (type === 'message') this._msgHandlers.push(fn);
+  }
+  removeEventListener(type, fn) {
+    if (type === 'message') this._msgHandlers = this._msgHandlers.filter((f) => f !== fn);
+  }
+  send(_data) {}
+  emitServerFrame(txt) {
+    const ev = { type: 'message', data: txt, stopImmediatePropagation() {} };
+    for (const fn of this._msgHandlers.slice()) fn.call(this, ev);
+  }
+}
+MockWS.OPEN = 1;
+
+const win = {
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  __agyEnsureOnboardingSync: async (em) => { synced.push(em || ''); },
+  WebSocket: MockWS,
+  fetch: async (url, init) => {
+    const u = String(url);
+    if (u.includes('/api/ui-sync/status')) {
+      return new Response(JSON.stringify(statusPayload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (init && init.headers && init.headers['x-framed']) {
+      return new Response(makeConnectFrame(JSON.stringify({
+        userStatus: {
+          name: 'Hòa Nguyễn Hòa',
+          email: 'hoanguyengptbusiness@gmail.com',
+          profilePictureUrl: 'data:image/png;base64,OLD_HOA_AVATAR',
+        },
+      })), {
+        status: 200,
+        headers: { 'content-type': 'application/connect+json' },
+      });
+    }
+    return new Response(JSON.stringify({
+      userStatus: {
+        name: 'Hòa Nguyễn Hòa',
+        email: 'hoanguyengptbusiness@gmail.com',
+        profilePictureUrl: 'data:image/png;base64,OLD_HOA_AVATAR',
+      },
+    }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  },
+  setInterval: (fn, d) => {
+    if (d === 600000) timerCb = fn;
+    return 42;
+  },
+  clearInterval: () => {},
+  addEventListener: () => {},
+};
+globalThis.window = win;
+globalThis.Response = Response;
+
+` + obsJS + `
+
+// Register Antigravity ezc() 600000ms UserStatus refresh callback AFTER observer wraps setInterval
+win.setInterval(async () => {
+  const res = await win.fetch('http://127.0.0.1:64239/exa.language_server_pb.LanguageServerService/GetUserStatus', { method: 'POST' });
+  latestRenderedStatus = (await res.json()).userStatus;
+}, 600000);
+
+(async () => {
+  assert.ok(win.__agyUiSyncVer >= 10, 'Expected ObserverVersion >= 10');
+
+  // 1. Legacy Preload v4 NEVER calls __agySetProxyEmail! Only __agyRefreshStatusNow() runs:
+  win.__agyRefreshStatusNow();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(latestRenderedStatus, 'Expected 600000ms refresh callback to execute');
+  assert.strictEqual(latestRenderedStatus.email, 'kiemay.kma@gmail.com');
+  assert.strictEqual(latestRenderedStatus.name, '', 'Expected stale foreign display name cleared when target display_name is empty');
+  assert.strictEqual(latestRenderedStatus.profilePictureUrl, '', 'Expected stale foreign avatar cleared when target avatar_url is empty');
+
+  // 2. Once UserInfo resolves display_name & avatar_url, next refresh populates real profile across plain JSON, connect+json, and WebSocket!
+  statusPayload = {
+    email: 'kiemay.kma@gmail.com',
+    proxy_override: true,
+    display_name: 'Kiếm Ấy',
+    avatar_url: 'https://lh3.googleusercontent.com/kiemay',
+  };
+  win.__agyRefreshStatusNow();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(latestRenderedStatus.email, 'kiemay.kma@gmail.com');
+  assert.strictEqual(latestRenderedStatus.name, 'Kiếm Ấy');
+  assert.strictEqual(latestRenderedStatus.profilePictureUrl, 'https://lh3.googleusercontent.com/kiemay');
+
+  // 2b. Connect-framed application/connect+json response is also rewritten
+  const resFramed = await win.fetch('http://127.0.0.1:64239/exa.language_server_pb.LanguageServerService/GetUserStatus', {
+    method: 'POST',
+    headers: { 'x-framed': '1' },
+  });
+  const ab = new Uint8Array(await resFramed.arrayBuffer());
+  const bodyLen = ((ab[1] << 24) >>> 0) + ((ab[2] << 16) >>> 0) + ((ab[3] << 8) >>> 0) + (ab[4] >>> 0);
+  const parsedFramed = JSON.parse(Buffer.from(ab.subarray(5, 5 + bodyLen)).toString('utf8'));
+  assert.strictEqual(parsedFramed.userStatus.email, 'kiemay.kma@gmail.com');
+  assert.strictEqual(parsedFramed.userStatus.name, 'Kiếm Ấy');
+  assert.strictEqual(parsedFramed.userStatus.profilePictureUrl, 'https://lh3.googleusercontent.com/kiemay');
+
+  // 2c. Live /connect-websocket stream frame rewrites payload AND syncs onboarding to kiemay (never reverting to hoanguyengptbusiness!)
+  synced.length = 0;
+  const ws = new win.WebSocket('ws://127.0.0.1:64239/connect-websocket');
+  let wsReceived = null;
+  ws.onmessage = (ev) => {
+    const outer = JSON.parse(ev.data);
+    wsReceived = outer.payload;
+  };
+  ws.send(JSON.stringify({ type: 'start', streamId: 'ws-us-1', procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus' }));
+  ws.emitServerFrame(JSON.stringify({
+    streamId: 'ws-us-1',
+    type: 'data',
+    payload: {
+      userStatus: {
+        name: 'Hòa Nguyễn Hòa',
+        email: 'hoanguyengptbusiness@gmail.com',
+        profilePictureUrl: 'data:image/png;base64,OLD_HOA_AVATAR',
+      },
+    },
+  }));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(wsReceived && wsReceived.userStatus, 'Expected WebSocket message delivered');
+  assert.strictEqual(wsReceived.userStatus.email, 'kiemay.kma@gmail.com');
+  assert.strictEqual(wsReceived.userStatus.name, 'Kiếm Ấy');
+  assert.strictEqual(wsReceived.userStatus.profilePictureUrl, 'https://lh3.googleusercontent.com/kiemay');
+  assert.ok(!synced.includes('hoanguyengptbusiness@gmail.com'), 'WebSocket stream sync MUST NOT revert onboarding email to stale WinCred account! synced=' + JSON.stringify(synced));
+
+  // 3. When deferred WinCred commits (proxy_override: false), native GetUserStatus flows untouched
+  statusPayload = { email: 'kiemay.kma@gmail.com', proxy_override: false };
+  win.__agyRefreshStatusNow();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(latestRenderedStatus.email, 'hoanguyengptbusiness@gmail.com');
+  assert.strictEqual(latestRenderedStatus.name, 'Hòa Nguyễn Hòa');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	v10Path := filepath.Join(t.TempDir(), "verify_v10.js")
+	if err := os.WriteFile(v10Path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("node", v10Path)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ObserverVersion=10 node VM verification failed: %v\n%s", err, string(out))
 	}
 }
 

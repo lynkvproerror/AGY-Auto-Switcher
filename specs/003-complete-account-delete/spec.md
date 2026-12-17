@@ -1,6 +1,5 @@
 # Spec: Complete Account Deletion & Cross-Store Sync
-
-- **Status:** `active`
+- **Status:** `completed`
 - **Profile:** `fullstack`
 - **Created:** `2026-11-29`
 

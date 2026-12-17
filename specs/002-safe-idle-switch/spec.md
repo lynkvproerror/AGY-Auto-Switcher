@@ -1,6 +1,5 @@
 # Spec: Safe Idle-Gate Switch (Option B)
-
-- **Status:** `active`
+- **Status:** `completed`
 - **Profile:** `fullstack`
 - **Created:** `2026-11-29`
 

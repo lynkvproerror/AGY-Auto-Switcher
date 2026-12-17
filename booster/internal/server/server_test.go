@@ -4170,6 +4170,264 @@ func TestServer_CloudCodeProxyMountedOnDaemonMuxAndInstantPerStepSwitch(t *testi
 	}
 }
 
+func TestServer_HeadlessChromiumDOM_DisabledAccountReEnableInSplitPane920(t *testing.T) {
+	browserBin := findHeadlessChromiumBinary()
+	if browserBin == "" {
+		t.Skip("headless Chromium/Edge binary not found on host; skipping split-pane re-enable DOM test")
+	}
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "hoanguyengptbusiness@gmail.com", AccessToken: "tok-hoa", RefreshToken: "rt-hoa",
+		Expiry: time.Now().Add(time.Hour), Tier: "ULTRA", Status: "on",
+	})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "kiemay.kma@gmail.com", AccessToken: "tok-km", RefreshToken: "rt-km",
+		Expiry: time.Now().Add(time.Hour), Tier: "ULTRA", Status: "on",
+	})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "thinkbigwithlinh@gmail.com", AccessToken: "tok-tb", RefreshToken: "rt-tb",
+		Expiry: time.Now().Add(time.Hour), Tier: "ULTRA", Status: "off",
+	})
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	for _, em := range []string{"hoanguyengptbusiness@gmail.com", "kiemay.kma@gmail.com", "thinkbigwithlinh@gmail.com"} {
+		qs.Set(switcher.AccountQuota{
+			Email: em, Tier: "ULTRA", TierVerified: true,
+			WeeklyFraction: 0.82, FiveHourFraction: 1.0, ClaudeWeeklyFraction: 1.0, ClaudeFiveHourFraction: 1.0, HasClaudeQuota: true,
+		})
+	}
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS:        func(_ context.Context, target string) (string, bool, error) { return target, true, nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "hoanguyengptbusiness@gmail.com", ActiveModelPool: "gemini"}
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "test-id",
+		ClientSecret: "test-secret",
+		AuthURL:      "http://127.0.0.1:1/auth",
+		TokenURL:     "http://127.0.0.1:1/token",
+		UserInfoURL:  "http://127.0.0.1:1/userinfo",
+	})
+	srv := server.New(vStore, flowMgr, nil)
+	srv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 22*time.Second)
+	defer cancel()
+
+	userDataDir, err := os.MkdirTemp("", "agy-headless-reenable-920-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cdp *miniCDPConn
+	cmd := exec.CommandContext(ctx, browserBin,
+		"--headless=new",
+		"--disable-gpu",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-extensions",
+		"--disable-background-networking",
+		"--disable-sync",
+		"--window-size=920,820",
+		"--remote-debugging-port=0",
+		"--user-data-dir="+userDataDir,
+		ts.URL+"/",
+	)
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(userDataDir)
+		t.Fatalf("launch headless chromium: %v", err)
+	}
+	defer func() {
+		if cdp != nil {
+			_, _ = cdp.call("Browser.close", map[string]any{})
+			cdp.close()
+		}
+		if cmd.Process != nil {
+			_ = exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid)).Run()
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		for i := 0; i < 15; i++ {
+			if os.RemoveAll(userDataDir) == nil {
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}()
+
+	dtPortFile := filepath.Join(userDataDir, "DevToolsActivePort")
+	var cdpPort int
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, rErr := os.ReadFile(dtPortFile); rErr == nil {
+			lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+			if len(lines) >= 1 {
+				if p, pErr := strconv.Atoi(strings.TrimSpace(lines[0])); pErr == nil && p > 0 {
+					cdpPort = p
+					break
+				}
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if cdpPort == 0 {
+		t.Fatalf("failed to read DevToolsActivePort from %s", dtPortFile)
+	}
+	var pageWS string
+	for time.Now().Before(deadline) {
+		resp, gErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", cdpPort))
+		if gErr == nil {
+			var targets []struct {
+				Type string `json:"type"`
+				URL  string `json:"url"`
+				WS   string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&targets)
+			_ = resp.Body.Close()
+			for _, tg := range targets {
+				if tg.Type == "page" && strings.HasPrefix(tg.URL, ts.URL) && tg.WS != "" {
+					pageWS = tg.WS
+					break
+				}
+			}
+			if pageWS != "" {
+				break
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if pageWS == "" {
+		t.Fatalf("timed out waiting for page target on port %d", cdpPort)
+	}
+	cdp, err = dialMiniCDP(ctx, pageWS)
+	if err != nil {
+		t.Fatalf("dialMiniCDP: %v", err)
+	}
+
+	// 1. Inspect thinkbigwithlinh@gmail.com row at 920px split-pane width
+	var snap struct {
+		Ready           bool    `json:"ready"`
+		InnerWidth      float64 `json:"innerWidth"`
+		HasStatusBtn    bool    `json:"hasStatusBtn"`
+		StatusBtnRight  float64 `json:"statusBtnRight"`
+		ActionLeft      float64 `json:"actionLeft"`
+		PrimaryBtnText  string  `json:"primaryBtnText"`
+		PrimaryDisabled bool    `json:"primaryDisabled"`
+		ActionRight     float64 `json:"actionRight"`
+		ActionPos       string  `json:"actionPos"`
+	}
+	for attempt := 0; attempt < 40; attempt++ {
+		_ = cdp.evalJSON(`
+			const rows = Array.from(document.querySelectorAll('#accountsTbody tr'));
+			const row = rows.find(r => r.innerText.includes('thinkbigwithlinh@gmail.com'));
+			if (!row) return { ready: false };
+			const statusTd = row.children[6];
+			const actionTd = row.children[7];
+			const statusBtn = statusTd ? statusTd.querySelector('.badge-enable-pill') : null;
+			const primaryBtn = actionTd ? actionTd.querySelector('button') : null;
+			const sRect = statusBtn ? statusBtn.getBoundingClientRect() : null;
+			const tdRect = actionTd ? actionTd.getBoundingClientRect() : null;
+			const aRect = primaryBtn ? primaryBtn.getBoundingClientRect() : null;
+			return {
+				ready: true,
+				innerWidth: window.innerWidth,
+				hasStatusBtn: !!statusBtn,
+				statusBtnRight: sRect ? sRect.right : 99999,
+				actionLeft: tdRect ? tdRect.left : 0,
+				primaryBtnText: primaryBtn ? primaryBtn.innerText.trim() : '',
+				primaryDisabled: primaryBtn ? primaryBtn.disabled : true,
+				actionRight: aRect ? aRect.right : 99999,
+				actionPos: actionTd ? getComputedStyle(actionTd).position : ''
+			};
+		`, &snap)
+		if snap.Ready {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !snap.Ready {
+		t.Fatal("thinkbigwithlinh@gmail.com row never rendered")
+	}
+	if !snap.HasStatusBtn {
+		t.Fatalf("expected clickable .badge-enable-pill in Status column for disabled account, got %+v", snap)
+	}
+	if snap.PrimaryDisabled || !strings.Contains(snap.PrimaryBtnText, "Bật lại") {
+		t.Fatalf("expected enabled primary '▶️ Bật lại' button in Action column instead of disabled 'Đã tắt', got %+v", snap)
+	}
+	if snap.ActionPos != "sticky" || snap.ActionRight > snap.InnerWidth+1 || snap.StatusBtnRight > snap.ActionLeft+1 {
+		t.Fatalf("expected both Status pill (right=%.1f <= actionLeft=%.1f) and sticky Action column (right=%.1f <= width=%.1f, pos=%q) simultaneously visible in 920px split-pane", snap.StatusBtnRight, snap.ActionLeft, snap.ActionRight, snap.InnerWidth, snap.ActionPos)
+	}
+
+	// 2. Click the Status badge (.badge-enable-pill) directly -> account must immediately turn back ON!
+	if err := cdp.evalJSON(`
+		const row = Array.from(document.querySelectorAll('#accountsTbody tr')).find(r => r.innerText.includes('thinkbigwithlinh@gmail.com'));
+		row.children[6].querySelector('.badge-enable-pill').click();
+		return true;
+	`, nil); err != nil {
+		t.Fatalf("click status badge-enable-pill: %v", err)
+	}
+	waitOn := func(stage string) {
+		t.Helper()
+		dl := time.Now().Add(4 * time.Second)
+		for time.Now().Before(dl) {
+			cred, gErr := vStore.GetAccountCredential("thinkbigwithlinh@gmail.com")
+			var rowTxt string
+			_ = cdp.evalJSON(`
+				const row = Array.from(document.querySelectorAll('#accountsTbody tr')).find(r => r.innerText.includes('thinkbigwithlinh@gmail.com'));
+				return row ? row.innerText : '';
+			`, &rowTxt)
+			if gErr == nil && cred.Status == "on" && strings.Contains(rowTxt, "Sẵn sàng") && strings.Contains(rowTxt, "Chuyển") {
+				return
+			}
+			time.Sleep(60 * time.Millisecond)
+		}
+		t.Fatalf("%s: expected thinkbigwithlinh@gmail.com re-enabled to status=on with '✓ Sẵn sàng' & '⚡ Chuyển'", stage)
+	}
+	waitOn("click-status-pill")
+
+	// 3. Turn it OFF via ⏸️ button, then click the primary '▶️ Bật lại' button in Action column -> must turn back ON!
+	if err := cdp.evalJSON(`
+		const row = Array.from(document.querySelectorAll('#accountsTbody tr')).find(r => r.innerText.includes('thinkbigwithlinh@gmail.com'));
+		const pauseBtn = Array.from(row.children[7].querySelectorAll('button')).find(b => b.innerText.includes('⏸'));
+		pauseBtn.click();
+		return true;
+	`, nil); err != nil {
+		t.Fatalf("click pause button: %v", err)
+	}
+	dlOff := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dlOff) {
+		cred, gErr := vStore.GetAccountCredential("thinkbigwithlinh@gmail.com")
+		var btnTxt string
+		_ = cdp.evalJSON(`
+			const row = Array.from(document.querySelectorAll('#accountsTbody tr')).find(r => r.innerText.includes('thinkbigwithlinh@gmail.com'));
+			const b = row && row.children[7] ? row.children[7].querySelector('button') : null;
+			return b ? b.innerText : '';
+		`, &btnTxt)
+		if gErr == nil && cred.Status == "off" && strings.Contains(btnTxt, "Bật lại") {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if err := cdp.evalJSON(`
+		const row = Array.from(document.querySelectorAll('#accountsTbody tr')).find(r => r.innerText.includes('thinkbigwithlinh@gmail.com'));
+		row.children[7].querySelector('button').click();
+		return true;
+	`, nil); err != nil {
+		t.Fatalf("click primary Bật lại button: %v", err)
+	}
+	waitOn("click-action-bat-lai")
+}
+
 
 
 

@@ -50,6 +50,22 @@
     .badge-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(245, 158, 11, 0.45); }
     .badge-danger { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-color: rgba(239, 68, 68, 0.42); }
     .badge-muted { background: rgba(148, 163, 184, 0.12); color: #94a3b8; border-color: rgba(148, 163, 184, 0.28); }
+    button.badge-enable-pill {
+      cursor: pointer;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.4px;
+      font-weight: 700;
+      border: 1px solid rgba(56, 189, 248, 0.38);
+      background: rgba(15, 23, 42, 0.92);
+      color: #cbd5e1;
+      transition: all 0.14s;
+    }
+    button.badge-enable-pill:hover:not(:disabled) {
+      background: rgba(34, 197, 94, 0.2);
+      border-color: rgba(34, 197, 94, 0.55);
+      color: #86efac;
+    }
     .tier-badge {
       display: inline-flex; align-items: center; justify-content: center; gap: 5px;
       min-width: 68px; height: 22px; padding: 0 9px; border-radius: 6px;
@@ -283,7 +299,33 @@
     table.acc-table td { padding: 6px 8px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
     table.acc-table tr:last-child td { border-bottom: none; }
     table.acc-table tr.active-row { background: rgba(14, 165, 233, 0.10); }
-    table.acc-table tr.disabled-row { opacity: 0.58; }
+    table.acc-table tr.disabled-row td:not(.col-actions):not(.col-status) { opacity: 0.58; }
+    table.acc-table th.col-actions,
+    table.acc-table td.col-actions {
+      position: sticky;
+      right: 0;
+      z-index: 2;
+      text-align: right;
+      white-space: nowrap;
+      border-left: 1px solid rgba(38, 52, 73, 0.72);
+      box-shadow: -6px 0 10px -5px rgba(0, 0, 0, 0.55);
+    }
+    table.acc-table th.col-actions { background: #131d31; z-index: 3; }
+    table.acc-table td.col-actions { background: #080d19; }
+    table.acc-table tr.active-row td.col-actions { background: #0b1b30; }
+    @media (max-width: 1180px) {
+      table.acc-table { font-size: 11.4px; }
+      table.acc-table th, table.acc-table td { padding: 5px 3.5px; }
+      table.acc-table td.col-email { max-width: 128px; overflow: hidden; text-overflow: ellipsis; }
+      .tier-badge { min-width: 50px; padding: 0 4px; font-size: 10px; }
+      .fam-badge { padding: 0 4px; font-size: 9.6px; }
+      .qbar-wrap { min-width: 82px; max-width: 114px; }
+      .qbar-top { font-size: 10.1px; gap: 3px; }
+      .q-rst { font-size: 9.5px; }
+      table.acc-table .badge, table.acc-table button.badge-enable-pill { padding: 3px 6px; font-size: 10.3px; }
+      table.acc-table.no-overage-credits th.col-credits,
+      table.acc-table.no-overage-credits td.col-credits { display: none; }
+    }
     .qbar-wrap { width: 100%; min-width: 118px; max-width: 205px; }
     .qbar-row + .qbar-row { margin-top: 4px; }
     .qbar-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.2px; font-weight: 700; margin-bottom: 2px; white-space: nowrap; }
@@ -593,7 +635,7 @@
       </div>
 
       <div class="acc-table-wrap">
-        <table class="acc-table">
+        <table class="acc-table" id="accountsTable">
           <thead>
             <tr>
               <th>#</th>
@@ -601,9 +643,9 @@
               <th>Gói</th>
               <th>Gemini (Tuần / 5h)</th>
               <th>Claude·GPT (Tuần / 5h)</th>
-              <th title="Số dư Google One AI Credits mua thêm (dùng khi vượt hạn mức gói)">AI Credits</th>
-              <th>Trạng thái</th>
-              <th style="text-align:right;">Thao tác</th>
+              <th class="col-credits" title="Số dư Google One AI Credits mua thêm (dùng khi vượt hạn mức gói)">AI Credits</th>
+              <th class="col-status">Trạng thái</th>
+              <th class="col-actions" style="text-align:right;">Thao tác</th>
             </tr>
           </thead>
           <tbody id="accountsTbody">
@@ -1593,6 +1635,11 @@
           const xth = healthMap[(x.email || '').toLowerCase()] || {};
           return xth.status !== 'revoked';
         });
+        const hasAnyOverageCredits = list.some(x => (x.ai_credits_amount || 0) > 0);
+        const accTblEl = document.getElementById('accountsTable');
+        if (accTblEl) {
+          accTblEl.classList.toggle('no-overage-credits', !hasAnyOverageCredits);
+        }
         if (sig !== lastTbodySignature && !switchingBusy && Date.now() >= pointerDownUntil) {
           lastTbodySignature = sig;
           if (list.length === 0) {
@@ -1611,6 +1658,7 @@
               const isForbiddenOrTos = !isVerifyReq && (!!a.is_forbidden || a.quota_status === 'Forbidden' || a.skip_reason === 'forbidden_or_tos');
               const isRevoked = th.status === 'revoked';
               const isRowPendingTarget = !a.is_active && rawState === 'WAITING_IDLE' && pendingTargetLower !== '' && (a.email || '').toLowerCase() === pendingTargetLower;
+              const enablePillHtml = '<button type="button" class="badge badge-muted badge-enable-pill" onclick="toggleAccount(\'' + safeEmail + '\', \'on\', this)" title="Tài khoản đang tắt — Nhấn để bật lại ngay vào danh sách luân chuyển">⏸️ Đã tắt · ▶️ Bật</button>';
               let stBadgeHtml = '';
               if (isRowPendingTarget) {
                 stBadgeHtml = '<span class="badge badge-warn" title="Đang xếp hàng chờ các phiên Agent/Subagent hoàn tất lượt hiện tại để tự động đổi nóng">⏳ Chờ phiên rảnh</span>';
@@ -1629,21 +1677,21 @@
               } else if (a.is_active) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
               } else if (isRevoked && a.status === 'off') {
-                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span> <span class="badge badge-danger" style="margin-left:3px;cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
+                stBadgeHtml = enablePillHtml + ' <span class="badge badge-danger" style="margin-left:3px;cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
               } else if (isRevoked) {
                 stBadgeHtml = '<span class="badge badge-danger" style="cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
               } else if (isVerifyReq && a.status === 'off') {
-                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span> <span class="badge badge-warn" style="margin-left:3px;">🔐 Cần Verify</span>';
+                stBadgeHtml = enablePillHtml + ' <span class="badge badge-warn" style="margin-left:3px;">🔐 Cần Verify</span>';
               } else if (isVerifyReq && !isRowTierAllowed) {
                 stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt gói ' + tierGroupLabel + '</span> <span class="badge badge-warn" style="margin-left:3px;" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
               } else if (isVerifyReq) {
                 stBadgeHtml = '<span class="badge badge-warn" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
               } else if (isForbiddenOrTos && a.status === 'off') {
-                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span> <span class="badge badge-danger" style="margin-left:3px;" title="Máy chủ Cloud Code trả về 403 Forbidden / ToS">🚫 Bị chặn (403)</span>';
+                stBadgeHtml = enablePillHtml + ' <span class="badge badge-danger" style="margin-left:3px;" title="Máy chủ Cloud Code trả về 403 Forbidden / ToS">🚫 Bị chặn (403)</span>';
               } else if (isForbiddenOrTos) {
                 stBadgeHtml = '<span class="badge badge-danger" title="Máy chủ Cloud Code trả về 403 Forbidden / ToS — không thể chuyển phiên vào tài khoản này">🚫 Bị chặn (403)</span>';
               } else if (a.status === 'off') {
-                stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt</span>';
+                stBadgeHtml = enablePillHtml;
               } else if (a.skip_reason === 'tier_disabled' && canApplyServerConfig) {
                 stBadgeHtml = '<span class="badge badge-muted" title="Loại gói ' + tierGroupLabel + ' đang TẮT trên thanh Cho phép dùng gói — bật lại gói ' + tierGroupLabel + ' để sử dụng">⏸️ Đã tắt gói ' + tierGroupLabel + '</span>';
               } else if (!isRowTierAllowed) {
@@ -1674,8 +1722,10 @@
                 : '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="0 overage credits (tối thiểu ' + minUse + ') — chạy bình thường bằng Quota gói">—</span>';
 
               const nextStatus = a.status === 'off' ? 'on' : 'off';
-              const toggleLabel = a.status === 'off' ? '▶️' : '⏸️';
+              const toggleLabel = a.status === 'off' ? '▶️ Bật' : '⏸️';
+              const toggleBtnClass = a.status === 'off' ? 'btn-success' : 'btn-secondary';
               const toggleTip = a.status === 'off' ? 'Bật lại tài khoản vào danh sách luân chuyển' : 'Tạm tắt tài khoản khỏi danh sách luân chuyển';
+              const isPrimaryReEnable = !isRowPendingTarget && !a.is_active && !isRevoked && !isVerifyReq && !isForbiddenOrTos && a.status === 'off';
               const swBtn = isRowPendingTarget
                 ? ('<button class="btn-primary" style="padding:4px 8px;font-size:11.2px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="forceSwitchAccount(\'' + safeEmail + '\', this)" title="Ép đổi nóng ngay lập tức sang ' + safeEmail + ' (sẽ cảnh báo xác nhận nếu đang có Agent chạy)">⚡ Ép đổi</button>' +
                    (pendingModeRaw === 'manual' ? ' <button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="cancelPendingSwitch(this)" title="Hủy chờ chuyển sang tài khoản này">✕</button>' : ''))
@@ -1690,10 +1740,13 @@
                             : (isForbiddenOrTos
                                 ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.65;" title="Tài khoản bị chặn 403 Forbidden / ToS">🚫 Bị chặn</button>'
                                 : (a.status === 'off'
-                                    ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;" title="Tài khoản đang Tắt — bấm Bật để sử dụng">Đã tắt</button>'
+                                    ? '<button type="button" class="btn-success" style="padding:4px 9px;font-size:11.5px;" onclick="toggleAccount(\'' + safeEmail + '\', \'on\', this)" title="Bật lại tài khoản vào danh sách luân chuyển">▶️ Bật lại</button>'
                                     : (!isRowTierAllowed
                                         ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.75;" title="Loại gói ' + tierGroupLabel + ' đang TẮT — hãy bật lại gói ' + tierGroupLabel + ' trên thanh cấu hình để chuyển">Tắt gói</button>'
                                         : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>')))))));
+              const secondaryToggleBtn = isPrimaryReEnable
+                ? ''
+                : '<button type="button" class="' + toggleBtnClass + '" style="padding:4px 7px;font-size:11px;" title="' + toggleTip + '" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\', this)">' + toggleLabel + '</button>';
 
               const baseTierHtml = isUltraTier
                 ? '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>'
@@ -1725,17 +1778,17 @@
                             : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status))));
               const rowClass = a.is_active ? 'active-row' : ((a.status === 'off' || !isRowTierAllowed) ? 'disabled-row' : '');
               return '<tr class="' + rowClass + '">' +
-                '<td style="color:#64748b;font-weight:700;white-space:nowrap;width:32px;">' + (idx + 1) + '</td>' +
-                '<td style="font-weight:600;white-space:nowrap;">' + safeEmail + '</td>' +
+                '<td style="color:#64748b;font-weight:700;white-space:nowrap;width:24px;">' + (idx + 1) + '</td>' +
+                '<td class="col-email" style="font-weight:600;white-space:nowrap;" title="' + safeEmail + '">' + safeEmail + '</td>' +
                 '<td style="white-space:nowrap;width:86px;">' + tierHtml + '</td>' +
                 '<td>' + gemCellHtml + '</td>' +
                 '<td>' + claudeCellHtml + '</td>' +
-                '<td style="white-space:nowrap;">' + aiCrHtml + '</td>' +
-                '<td style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
-                '<td style="text-align:right;white-space:nowrap;">' +
+                '<td class="col-credits" style="white-space:nowrap;">' + aiCrHtml + '</td>' +
+                '<td class="col-status" style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
+                '<td class="col-actions" style="text-align:right;white-space:nowrap;">' +
                   '<div style="display:inline-flex;gap:4px;align-items:center;">' +
                     swBtn +
-                    '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" title="' + toggleTip + '" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\')">' + toggleLabel + '</button>' +
+                    secondaryToggleBtn +
                     '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota">🔄</button>' +
                     '<button class="btn-danger" style="padding:4px 7px;font-size:11px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá">🗑️</button>' +
                   '</div>' +
@@ -1984,29 +2037,37 @@
       }
     }
 
-    async function toggleAccount(email, status) {
-      const res = await fetch('/api/switcher/toggle-account', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ email, status })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast('❌ ' + (data.error || 'Không thể đổi trạng thái tài khoản'), true);
-        return;
-      }
-      if (status === 'off') {
-        if (data.evacuating_active) {
-          showToast('⏸️ Đã tắt ' + email + ' và đang sơ tán phiên Antigravity sang tài khoản dự phòng...', false);
-          ensureFastPoll();
-          setTimeout(stopFastPoll, 6000);
-        } else {
-          showToast('⏸️ Đã tắt hoàn toàn tài khoản ' + email + ' (bảo lưu trạng thái trên mọi kho).', false);
+    async function toggleAccount(email, status, btnEl) {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await fetch('/api/switcher/toggle-account', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ email, status })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Không thể đổi trạng thái tài khoản'), true);
+          return;
         }
-      } else {
-        showToast('▶️ Đã bật lại tài khoản ' + email + ' vào danh sách luân chuyển.', false);
+        lastTbodySignature = '';
+        if (status === 'off') {
+          if (data.evacuating_active) {
+            showToast('⏸️ Đã tắt ' + email + ' và đang sơ tán phiên Antigravity sang tài khoản dự phòng...', false);
+            ensureFastPoll();
+            setTimeout(stopFastPoll, 6000);
+          } else {
+            showToast('⏸️ Đã tắt hoàn toàn tài khoản ' + email + ' (nhấn ▶️ Bật lại bất cứ lúc nào).', false);
+          }
+        } else {
+          showToast('▶️ Đã bật lại tài khoản ' + email + ' vào danh sách luân chuyển.', false);
+        }
+        await refreshStatus();
+      } catch (e) {
+        showToast('❌ Không thể kết nối dịch vụ để đổi trạng thái tài khoản', true);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
       }
-      refreshStatus();
     }
 
     async function refreshQuota(email) {

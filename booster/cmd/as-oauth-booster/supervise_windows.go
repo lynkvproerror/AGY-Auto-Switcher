@@ -128,6 +128,10 @@ func probeLocalTCPPort(port int, timeout time.Duration) bool {
 	return true
 }
 
+func shouldRunWedgedHTTPProbe(probeTick int) bool {
+	return probeTick > 0 && probeTick%defaultWedgedHTTPProbeEvery == 0
+}
+
 func probeLocalDaemonHTTP(port int, timeout time.Duration) bool {
 	if port <= 0 {
 		return true
@@ -138,13 +142,22 @@ func probeLocalDaemonHTTP(port int, timeout time.Duration) bool {
 		Transport: tr,
 		Timeout:   timeout,
 	}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status", port))
-	if err != nil {
+	for _, path := range []string{"/api/healthz", "/api/status"} {
+		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, path))
+		if err != nil {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return true
+		}
+		if path == "/api/healthz" && resp.StatusCode == http.StatusNotFound {
+			continue
+		}
 		return false
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	return false
 }
 
 func terminateWedgedPeerProcesses(selfExe string, selfPID uint32) int {
@@ -327,7 +340,7 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 			}
 			if port > 0 {
 				probeTick++
-				if httpUnreachableStreak > 0 || probeTick%defaultWedgedHTTPProbeEvery == 0 {
+				if shouldRunWedgedHTTPProbe(probeTick) {
 					if probeLocalDaemonHTTP(port, 2500*time.Millisecond) {
 						httpUnreachableStreak = 0
 						return true
@@ -335,7 +348,7 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 					httpUnreachableStreak++
 					if httpUnreachableStreak >= defaultWedgedHTTPMaxFailures {
 						killed := terminateWedgedPeerProcesses(selfExe, selfPID)
-						lg.Logf("daemon mutex held but HTTP http://127.0.0.1:%d/api/status hung for %d probes -> terminated %d wedged process(es)", port, httpUnreachableStreak, killed)
+						lg.Logf("daemon mutex held but HTTP http://127.0.0.1:%d/api/healthz hung for %d probes -> terminated %d wedged process(es)", port, httpUnreachableStreak, killed)
 						httpUnreachableStreak = 0
 						return false
 					}

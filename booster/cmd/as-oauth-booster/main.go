@@ -527,6 +527,7 @@ func main() {
 		Quotas:    quotaStore,
 		Config:    cfgStore,
 		CachePath: filepath.Join(*repoRoot, "logs", "browser_scan_verdicts.json"),
+		AuxDirs:   browserscan.DefaultAuxTokenDirs(*repoRoot),
 		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 			return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
 		},

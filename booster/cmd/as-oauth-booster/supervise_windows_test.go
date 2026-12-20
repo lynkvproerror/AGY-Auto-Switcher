@@ -202,3 +202,42 @@ func TestProbeLocalDaemonHTTP_DetectsWedgedStatusEndpointEvenWhenTCPAcceptSuccee
 		t.Fatal("expected probeLocalDaemonHTTP to return false when /api/status hangs")
 	}
 }
+
+func TestProbeLocalDaemonHTTP_PrefersFastHealthzAndMaintains25sWedgedPatience(t *testing.T) {
+	wedgedHTTPPatience := defaultWatchdogPollInterval * time.Duration(defaultWedgedHTTPProbeEvery*defaultWedgedHTTPMaxFailures)
+	if wedgedHTTPPatience < 25*time.Second {
+		t.Fatalf("expected wedged HTTP patience >= 25s, got %v", wedgedHTTPPatience)
+	}
+	if shouldRunWedgedHTTPProbe(1) {
+		t.Fatal("expected shouldRunWedgedHTTPProbe(1) == false so transient failures never collapse probe interval to 350ms")
+	}
+	if !shouldRunWedgedHTTPProbe(defaultWedgedHTTPProbeEvery) {
+		t.Fatalf("expected shouldRunWedgedHTTPProbe(%d) == true", defaultWedgedHTTPProbeEvery)
+	}
+
+	unblockStatus := make(chan struct{})
+	defer close(unblockStatus)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+		<-unblockStatus
+		w.WriteHeader(http.StatusOK)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	if !probeLocalDaemonHTTP(port, 150*time.Millisecond) {
+		t.Fatal("expected probeLocalDaemonHTTP to succeed in <150ms via /api/healthz even while /api/status is waiting on upstream")
+	}
+}
+

@@ -64,6 +64,34 @@ type cachedVerdict struct {
 	CheckedAt    time.Time `json:"checked_at"`
 }
 
+// ScanOptions customizes local browser profile scanning and auxiliary token auto-import.
+type ScanOptions struct {
+	// IncludeAllTiers bypasses the active rotation tier filter so FREE / disabled-tier / VerifyRequired profiles are onboarded into the vault.
+	IncludeAllTiers bool `json:"include_all_tiers"`
+}
+
+// ProbeOptions customizes interactive browser OAuth probing and account persistence.
+type ProbeOptions struct {
+	// IncludeAllTiers saves any Cloud Code eligible or VerifyRequired account regardless of which rotation tiers are currently enabled.
+	IncludeAllTiers bool `json:"include_all_tiers"`
+}
+
+// DefaultAuxTokenDirs returns standard local auxiliary refresh-token directories plus any repo-relative backup vault.
+func DefaultAuxTokenDirs(repoRoot string) []string {
+	var dirs []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dirs = append(dirs,
+			filepath.Join(home, ".antigravity_tools", "accounts"),
+			filepath.Join(home, ".cockpit_tools", "accounts"),
+			filepath.Join(home, ".cockpit_tools", "gemini_accounts"),
+		)
+	}
+	if strings.TrimSpace(repoRoot) != "" {
+		dirs = append(dirs, filepath.Join(repoRoot, "release_pkg", "accounts_store", "antigravity"))
+	}
+	return dirs
+}
+
 // ScannerConfig configures the local browser profile discovery and tier-filtered OAuth verifier.
 type ScannerConfig struct {
 	Store                 *vault.MultiStore
@@ -145,13 +173,7 @@ type Scanner struct {
 // NewScanner initializes a Scanner and loads any persisted check verdicts from disk.
 func NewScanner(cfg ScannerConfig) *Scanner {
 	if cfg.AuxDirs == nil && !testing.Testing() {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			cfg.AuxDirs = []string{
-				filepath.Join(home, ".antigravity_tools", "accounts"),
-				filepath.Join(home, ".cockpit_tools", "accounts"),
-				filepath.Join(home, ".cockpit_tools", "gemini_accounts"),
-			}
-		}
+		cfg.AuxDirs = DefaultAuxTokenDirs("")
 	}
 	hasCustomOpener := cfg.OpenProfileURL != nil
 	if cfg.OpenProfileURL == nil {
@@ -473,6 +495,16 @@ func (sc *Scanner) loadAuxRefreshTokens(skipEmails map[string]bool) map[string]s
 				rt, _ = tok["refresh_token"].(string)
 			}
 			if rt == "" {
+				if tokData, ok := obj["token_data"].(map[string]any); ok {
+					rt, _ = tokData["refresh_token"].(string)
+					if rt == "" {
+						if innerTok, okInner := tokData["token"].(map[string]any); okInner {
+							rt, _ = innerTok["refresh_token"].(string)
+						}
+					}
+				}
+			}
+			if rt == "" {
 				rt, _ = obj["refresh_token"].(string)
 			}
 			if strings.TrimSpace(rt) != "" {
@@ -531,6 +563,11 @@ func (sc *Scanner) Status() ScanSummary {
 
 // Scan inspects all browser profiles, checks uncached auxiliary refresh tokens, and ranks unconnected accounts.
 func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
+	return sc.ScanWithOptions(ctx, ScanOptions{})
+}
+
+// ScanWithOptions inspects all browser profiles, auto-importing eligible auxiliary refresh tokens according to opts.
+func (sc *Scanner) ScanWithOptions(ctx context.Context, opts ScanOptions) (ScanSummary, error) {
 	sc.mu.Lock()
 	sc.lastSnap.Scanning = true
 	sc.mu.Unlock()
@@ -660,7 +697,7 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 				continue
 			}
 			v, hasVerdict := sc.verdicts[em]
-			recheckAllowed := hasVerdict && (v.Verdict == "skipped_free" || v.Verdict == "skipped_tier") && sc.isTierAllowed(v.DetectedTier)
+			recheckAllowed := opts.IncludeAllTiers || (hasVerdict && (v.Verdict == "skipped_free" || v.Verdict == "skipped_tier") && sc.isTierAllowed(v.DetectedTier))
 			if !hasVerdict || recheckAllowed {
 				toCheck = append(toCheck, em)
 			}
@@ -691,7 +728,15 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 				}, sc.cfg.Refresher)
 
 				now := time.Now().UTC()
-				if qErr == nil && !q.IsForbidden && sc.isTierAllowed(q.Tier) {
+				isVerifyReq := errors.Is(qErr, switcher.ErrQuotaForbidden) && q.Status == "VerifyRequired"
+				tierOK := opts.IncludeAllTiers || sc.isTierAllowed(q.Tier)
+				canAutoImport := ((qErr == nil && !q.IsForbidden) || (opts.IncludeAllTiers && isVerifyReq)) && tierOK
+				if canAutoImport {
+					tierNorm := strings.ToUpper(strings.TrimSpace(q.Tier))
+					if tierNorm == "" {
+						tierNorm = "FREE"
+						q.Tier = "FREE"
+					}
 					if sc.cfg.Store != nil {
 						_ = sc.cfg.Store.SaveAuthenticatedAccount(vault.AccountInput{
 							Email:        email,
@@ -700,7 +745,7 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 							IDToken:      refreshed.IDToken,
 							ExpiresIn:    refreshed.ExpiresIn,
 							Expiry:       refreshed.Expiry,
-							Tier:         q.Tier,
+							Tier:         tierNorm,
 							ProjectID:    q.ProjectID,
 						})
 					}
@@ -711,11 +756,15 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 					connected[email] = true
 					muImp.Unlock()
 
+					note := "Đã tự động nạp từ token cục bộ có sẵn (" + tierNorm + ")"
+					if isVerifyReq {
+						note = "Đã tự động nạp từ token cục bộ có sẵn (" + tierNorm + " · Cần mở Verify 1 lần)"
+					}
 					sc.mu.Lock()
 					sc.verdicts[email] = cachedVerdict{
 						Verdict:      "auto_imported_pro",
-						DetectedTier: q.Tier,
-						Note:         "Đã tự động nạp từ token cục bộ có sẵn (" + q.Tier + ")",
+						DetectedTier: tierNorm,
+						Note:         note,
 						CheckedAt:    now,
 					}
 					sc.mu.Unlock()
@@ -725,7 +774,6 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 				if sc.cfg.Store == nil || !sc.cfg.Store.HasAuthenticatedAccount(email) {
 					sc.cfg.Quotas.Delete(email)
 				}
-				isVerifyReq := errors.Is(qErr, switcher.ErrQuotaForbidden) && q.Status == "VerifyRequired"
 				sc.mu.Lock()
 				if (qErr != nil || q.IsForbidden) && !isVerifyReq {
 					sc.verdicts[email] = cachedVerdict{
@@ -833,8 +881,14 @@ func (sc *Scanner) Scan(ctx context.Context) (ScanSummary, error) {
 }
 
 // ProbeEmails launches independent browser OAuth checks directly in each email's primary browser profile
-// and saves ONLY accounts whose live tier resolves to PRO or ULTRA.
+// and saves accounts matching the currently enabled rotation tiers.
 func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, error) {
+	return sc.ProbeEmailsWithOptions(emails, proxyURL, ProbeOptions{})
+}
+
+// ProbeEmailsWithOptions launches independent browser OAuth checks directly in each email's primary browser profile.
+// When opts.IncludeAllTiers is true, FREE and disabled-tier accounts (including VerifyRequired) are saved into the vault.
+func (sc *Scanner) ProbeEmailsWithOptions(emails []string, proxyURL string, opts ProbeOptions) ([]string, error) {
 	if sc.cfg.Flow == nil || sc.cfg.Quotas == nil {
 		return nil, errors.New("bộ kiểm tra OAuth / Quota chưa được khởi tạo")
 	}
@@ -843,7 +897,7 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 	needInitialScan := len(sc.specByEm) == 0
 	sc.mu.RUnlock()
 	if needInitialScan {
-		_, _ = sc.Scan(context.Background())
+		_, _ = sc.ScanWithOptions(context.Background(), ScanOptions{IncludeAllTiers: opts.IncludeAllTiers})
 	}
 
 	var launched []string
@@ -877,7 +931,12 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 
 			now := time.Now().UTC()
 			isVerifyReq := errors.Is(qErr, switcher.ErrQuotaForbidden) && q.Status == "VerifyRequired"
-			if ((qErr == nil && !q.IsForbidden) || isVerifyReq) && sc.isTierAllowed(q.Tier) {
+			if ((qErr == nil && !q.IsForbidden) || isVerifyReq) && (opts.IncludeAllTiers || sc.isTierAllowed(q.Tier)) {
+				tierNorm := strings.ToUpper(strings.TrimSpace(q.Tier))
+				if tierNorm == "" {
+					tierNorm = "FREE"
+					q.Tier = "FREE"
+				}
 				if sc.cfg.Store != nil {
 					if sErr := sc.cfg.Store.SaveAuthenticatedAccount(vault.AccountInput{
 						Email:        actualEm,
@@ -886,7 +945,7 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 						IDToken:      acc.IDToken,
 						ExpiresIn:    acc.ExpiresIn,
 						Expiry:       acc.Expiry,
-						Tier:         q.Tier,
+						Tier:         tierNorm,
 						ProjectID:    q.ProjectID,
 					}); sErr != nil {
 						return oauthflow.ProbeCallbackResult{}, sErr
@@ -898,19 +957,19 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 				sc.mu.Lock()
 				delete(sc.probing, targetEm)
 				delete(sc.probing, actualEm)
-				note := fmt.Sprintf("Đã nạp gói %s (Gemini %.0f%%)", q.Tier, q.WeeklyFraction*100)
-				cbTitle := "✅ Phát hiện gói " + q.Tier + " — Đã tự động nạp vào Switcher!"
-				cbMsg := fmt.Sprintf("%s (%s) đã được lưu và đồng bộ hạn mức thành công.", actualEm, q.Tier)
+				note := fmt.Sprintf("Đã nạp gói %s (Gemini %.0f%%)", tierNorm, q.WeeklyFraction*100)
+				cbTitle := "✅ Phát hiện gói " + tierNorm + " — Đã tự động nạp vào Switcher!"
+				cbMsg := fmt.Sprintf("%s (%s) đã được lưu và đồng bộ hạn mức thành công.", actualEm, tierNorm)
 				if isVerifyReq {
-					note = fmt.Sprintf("Đã nạp gói %s (Cần bấm Mở Verify 1 lần trên bảng điều khiển)", q.Tier)
-					cbTitle = "🔐 Đã nạp gói " + q.Tier + " — Hãy bấm \"Mở Verify\" trên bảng điều khiển để mở khóa!"
-					cbMsg = fmt.Sprintf("%s (%s) đã được lưu vào kho; vui lòng bấm nút Mở Verify trên giao diện để xác minh 1 lần với Google.", actualEm, q.Tier)
+					note = fmt.Sprintf("Đã nạp gói %s (Cần bấm Mở Verify 1 lần trên bảng điều khiển)", tierNorm)
+					cbTitle = "🔐 Đã nạp gói " + tierNorm + " — Hãy bấm \"Mở Verify\" trên bảng điều khiển để mở khóa!"
+					cbMsg = fmt.Sprintf("%s (%s) đã được lưu vào kho; vui lòng bấm nút Mở Verify trên giao diện để xác minh 1 lần với Google.", actualEm, tierNorm)
 				} else if q.HasClaudeQuota {
-					note = fmt.Sprintf("Đã nạp gói %s (Gemini %.0f%% · Claude %.0f%%)", q.Tier, q.WeeklyFraction*100, q.ClaudeWeeklyFraction*100)
+					note = fmt.Sprintf("Đã nạp gói %s (Gemini %.0f%% · Claude %.0f%%)", tierNorm, q.WeeklyFraction*100, q.ClaudeWeeklyFraction*100)
 				}
 				sc.verdicts[actualEm] = cachedVerdict{
 					Verdict:      "added_pro",
-					DetectedTier: q.Tier,
+					DetectedTier: tierNorm,
 					Note:         note,
 					CheckedAt:    now,
 				}
@@ -922,7 +981,7 @@ func (sc *Scanner) ProbeEmails(emails []string, proxyURL string) ([]string, erro
 
 				return oauthflow.ProbeCallbackResult{
 					Saved:   true,
-					Tier:    q.Tier,
+					Tier:    tierNorm,
 					Title:   cbTitle,
 					Message: cbMsg,
 				}, nil
@@ -1009,6 +1068,23 @@ func (sc *Scanner) CandidateEmailsBySignal(includeMedium bool) []string {
 		if c.SignalLevel == "high" || (includeMedium && c.SignalLevel == "medium") {
 			out = append(out, c.Email)
 		}
+	}
+	return out
+}
+
+// AllUnconnectedCandidateEmails returns all unconnected browser profile candidate emails (including low-signal and FREE/disabled-tier profiles),
+// excluding only profiles currently in flight or already onboarded.
+func (sc *Scanner) AllUnconnectedCandidateEmails() []string {
+	snap := sc.Status()
+	var out []string
+	for _, c := range snap.Candidates {
+		if c.Verdict == "added_pro" || c.Verdict == "auto_imported_pro" || c.Verdict == "probing" {
+			continue
+		}
+		if sc.cfg.Store != nil && sc.cfg.Store.HasAuthenticatedAccount(c.Email) {
+			continue
+		}
+		out = append(out, c.Email)
 	}
 	return out
 }

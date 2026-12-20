@@ -26,27 +26,30 @@ const DefaultMountPrefix = "/cloudcode-pa"
 const DefaultResponseHeaderTimeout = 5 * time.Minute
 
 // MaxFailoverAttempts bounds consecutive per-step account failovers across large multi-tier pools.
-const MaxFailoverAttempts = 8
+const MaxFailoverAttempts = 12
 
 const maxBufferedRequestBytes = 64 * 1024 * 1024 // 64 MiB cap for multi-file LLM context envelopes
 
 // TargetAccount represents the active OAuth identity and Cloud Code project stamped onto new LLM steps.
 type TargetAccount struct {
-	Email        string
-	AccessToken  string
-	RefreshToken string
-	ProjectID    string
-	Expiry       time.Time
+	Email             string
+	AccessToken       string
+	RefreshToken      string
+	ProjectID         string
+	Expiry            time.Time
+	SuppressAICredits bool
 }
 
 // Config configures the local loopback CCPA reverse proxy.
 type Config struct {
-	UpstreamBaseURL  string
-	MountPrefix      string
-	HTTPClient       *http.Client
-	RefreshAccount   func(ctx context.Context, email string, force bool) (TargetAccount, error)
-	ResolveProjectID func(ctx context.Context, email string, accessToken string) (string, error)
-	FailoverAccount  func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
+	UpstreamBaseURL          string
+	MountPrefix              string
+	HTTPClient               *http.Client
+	RefreshAccount           func(ctx context.Context, email string, force bool) (TargetAccount, error)
+	ResolveProjectID         func(ctx context.Context, email string, accessToken string) (string, error)
+	FailoverAccount          func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
+	ValidateGenerationTarget func(ctx context.Context, target TargetAccount, modelID string) (reason string, ok bool)
+	OnStepIdle               func()
 }
 
 // Stats exposes live per-step proxy telemetry for /api/status observability.
@@ -60,20 +63,22 @@ type Stats struct {
 
 // Proxy intercepts loopback Cloud Code PA requests at per-step HTTP boundaries and stamps the active TargetAccount.
 type Proxy struct {
-	upstreamBase    string
-	mountPrefix     string
-	client          *http.Client
-	refreshAccount  func(ctx context.Context, email string, force bool) (TargetAccount, error)
-	resolveProject  func(ctx context.Context, email string, accessToken string) (string, error)
-	failoverAccount func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
+	upstreamBase             string
+	mountPrefix              string
+	client                   *http.Client
+	refreshAccount           func(ctx context.Context, email string, force bool) (TargetAccount, error)
+	resolveProject           func(ctx context.Context, email string, accessToken string) (string, error)
+	failoverAccount          func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
+	validateGenerationTarget func(ctx context.Context, target TargetAccount, modelID string) (string, bool)
+	onStepIdle               atomic.Pointer[func()]
 
 	target               atomic.Pointer[TargetAccount]
 	forwardedSteps       atomic.Uint64
 	failoverRescues      atomic.Uint64
 	lastActivityUnixNano atomic.Int64
 	inFlightMu           sync.Mutex
-	inFlightCount   int64
-	inFlightZeroCh  chan struct{}
+	inFlightCount        int64
+	inFlightZeroCh       chan struct{}
 }
 
 // New constructs a loopback CCPA reverse proxy ready to mount on the daemon HTTP mux.
@@ -100,14 +105,32 @@ func New(cfg Config) *Proxy {
 			Timeout:   0, // Never kill multi-minute deep-thinking SSE streams mid-turn
 		}
 	}
-	return &Proxy{
-		upstreamBase:    up,
-		mountPrefix:     prefix,
-		client:          client,
-		refreshAccount:  cfg.RefreshAccount,
-		resolveProject:  cfg.ResolveProjectID,
-		failoverAccount: cfg.FailoverAccount,
+	p := &Proxy{
+		upstreamBase:             up,
+		mountPrefix:              prefix,
+		client:                   client,
+		refreshAccount:           cfg.RefreshAccount,
+		resolveProject:           cfg.ResolveProjectID,
+		failoverAccount:          cfg.FailoverAccount,
+		validateGenerationTarget: cfg.ValidateGenerationTarget,
 	}
+	if cfg.OnStepIdle != nil {
+		p.SetOnStepIdle(cfg.OnStepIdle)
+	}
+	return p
+}
+
+// SetOnStepIdle registers a non-blocking callback invoked whenever InFlightSteps transitions from >0 down to 0.
+func (p *Proxy) SetOnStepIdle(fn func()) {
+	if p == nil {
+		return
+	}
+	if fn == nil {
+		p.onStepIdle.Store(nil)
+		return
+	}
+	cb := fn
+	p.onStepIdle.Store(&cb)
 }
 
 // SetTarget atomically swaps the account stamped onto all subsequent CCPA HTTP steps (0ms, zero effect on in-flight SSE streams).
@@ -194,15 +217,24 @@ func (p *Proxy) beginInFlight() {
 }
 
 func (p *Proxy) endInFlight() {
+	becameIdle := false
 	p.inFlightMu.Lock()
 	if p.inFlightCount > 0 {
 		p.inFlightCount--
-		if p.inFlightCount == 0 && p.inFlightZeroCh != nil {
-			close(p.inFlightZeroCh)
-			p.inFlightZeroCh = nil
+		if p.inFlightCount == 0 {
+			becameIdle = true
+			if p.inFlightZeroCh != nil {
+				close(p.inFlightZeroCh)
+				p.inFlightZeroCh = nil
+			}
 		}
 	}
 	p.inFlightMu.Unlock()
+	if becameIdle {
+		if cb := p.onStepIdle.Load(); cb != nil && *cb != nil {
+			go (*cb)()
+		}
+	}
 }
 
 // WaitInFlight blocks until all active CCPA HTTP/SSE streams finish or ctx expires (returning immediately if idle).
@@ -291,6 +323,13 @@ var hopByHopHeaders = map[string]bool{
 // keeping nested "request" bytes (contents, thoughtSignature, signature, tools, numeric formatting) 100% untouched.
 // Transparently handles gzip-compressed request payloads (GzipRequestMinBytes = 1024 in language_server.exe).
 func RewriteProjectEnvelope(rawBody []byte, isGzip bool, targetProject string, isLoadCodeAssist bool) ([]byte, bool) {
+	return RewriteEnvelopeForTarget(rawBody, isGzip, targetProject, isLoadCodeAssist, false)
+}
+
+// RewriteEnvelopeForTarget rewrites top-level project fields and optionally strips top-level "enabledCreditTypes"
+// for targets with insufficient overage AI credits (< minimumCreditAmountForUsage) so Cloud Code evaluates standard
+// subscription quota cleanly instead of aborting with HTTP 429 INSUFFICIENT_G1_CREDITS_BALANCE (Error 2008).
+func RewriteEnvelopeForTarget(rawBody []byte, isGzip bool, targetProject string, isLoadCodeAssist bool, suppressAICredits bool) ([]byte, bool) {
 	if len(rawBody) == 0 {
 		return rawBody, isGzip
 	}
@@ -335,6 +374,14 @@ func RewriteProjectEnvelope(rawBody []byte, isGzip bool, targetProject string, i
 		} else if isLoadCodeAssist {
 			delete(top, "cloudaicompanionProject")
 			changed = true
+		}
+	}
+	if suppressAICredits {
+		for _, k := range []string{"enabledCreditTypes", "enabled_credit_types"} {
+			if _, hasCT := top[k]; hasCT {
+				delete(top, k)
+				changed = true
+			}
 		}
 	}
 	if !changed {
@@ -466,6 +513,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var resp *http.Response
 	for attempt := 0; attempt < MaxFailoverAttempts; attempt++ {
+		if isGeneration && hasTarget && curTarget.Email != "" && attempt+1 < MaxFailoverAttempts && p.validateGenerationTarget != nil && p.failoverAccount != nil {
+			if invalidReason, okValid := p.validateGenerationTarget(r.Context(), curTarget, reqModelID); !okValid {
+				if strings.TrimSpace(invalidReason) == "" {
+					invalidReason = withModelReason("pre_gen_exhausted")
+				}
+				if nextAcc, okNext := p.failoverAccount(r.Context(), curTarget.Email, http.StatusTooManyRequests, invalidReason); okNext && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
+					triedFailoverEmails[strings.ToLower(nextAcc.Email)] = true
+					curTarget = p.prepareFreshTarget(r.Context(), nextAcc, triedFailoverEmails)
+					p.SetTarget(curTarget)
+					refreshedCurrentOnce = false
+					p.failoverRescues.Add(1)
+					continue
+				}
+			}
+		}
+
 		bodyToSend := origBody
 		sendGzip := origIsGzip
 		authHeader := r.Header.Get("Authorization")
@@ -476,7 +539,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if proj == "" && !isLoadCA {
 				proj = "aicode-consumers"
 			}
-			bodyToSend, sendGzip = RewriteProjectEnvelope(origBody, origIsGzip, proj, isLoadCA)
+			bodyToSend, sendGzip = RewriteEnvelopeForTarget(origBody, origIsGzip, proj, isLoadCA, curTarget.SuppressAICredits)
 		}
 
 		buildUpReq := func() (*http.Request, error) {

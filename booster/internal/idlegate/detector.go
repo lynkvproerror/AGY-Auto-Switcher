@@ -294,10 +294,14 @@ func (d *Detector) Probe() State {
 			state.ActiveTurnCount = state.ActiveAgentCount + state.ActiveSubagentCount
 		}
 	}
-	if state.ActiveTurnCount == 0 && d.midTurnCheck != nil {
+	if (state.ActiveTurnCount == 0 || state.TurnSource == TurnSourceSQLiteFallback) && d.midTurnCheck != nil {
 		if mid, err := d.midTurnCheck(now); err == nil && mid > 0 {
-			state.ActiveAgentCount = mid
-			state.ActiveTurnCount = mid
+			if mid > state.ActiveAgentCount {
+				state.ActiveAgentCount = mid
+			}
+			if state.ActiveAgentCount+state.ActiveSubagentCount > state.ActiveTurnCount {
+				state.ActiveTurnCount = state.ActiveAgentCount + state.ActiveSubagentCount
+			}
 			if state.TurnSource == "" || state.TurnSource == TurnSourceLanguageServerRPC || state.TurnSource == TurnSourceSQLiteFallback {
 				state.TurnSource = TurnSourceTranscriptMidTurn
 			}

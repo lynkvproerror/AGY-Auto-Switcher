@@ -545,6 +545,7 @@ func DefaultPreSwapLogoutLanguageServer(ctx context.Context) {
 		cancel()
 	}
 	InvalidateBoundCloudCodeURLCache()
+	idlegate.InvalidateDefaultUserStatusSummaryCache()
 }
 
 // DefaultTryHotSwapLanguageServer attempts in-memory OAuth token synchronization via HasAuthToken + GetAuthStatus
@@ -582,6 +583,7 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 	}
 	// AuthClient.hydrateStoredToken calls UpdateEndpointURL() inside language_server.exe, resetting endpointURL!
 	InvalidateBoundCloudCodeURLCache()
+	idlegate.InvalidateDefaultUserStatusSummaryCache()
 
 	// Phase 2: Poll QueryUserStatusRPC with its own clean timeout up to 8.5s total before ever falling back to KILL_LS.
 	deadline := time.Now().Add(8500 * time.Millisecond)
@@ -625,11 +627,18 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 }
 
 // DefaultBindCloudCodeURLAcrossHubs dynamically binds SetCloudCodeURLRPC across all live language_server hubs
-// (calling SetCloudCodeURLRPC strictly once per live hub PID+URL pair so CodeAssistClient caches are never spammed),
-// returning the list of live hub PIDs currently bound to cloudCodeURL.
+// using a short 2s TTL per PID+URL so internal language_server.exe UpdateEndpointURL resets (from GetAuthStatus or storage_sync)
+// are continuously healed without spamming in-flight streams, returning the list of live hub PIDs bound to cloudCodeURL.
+const hubBoundURLCacheTTL = 2 * time.Second
+
+type hubBoundEntry struct {
+	url     string
+	boundAt time.Time
+}
+
 var (
 	liveHubBoundMu   sync.Mutex
-	liveHubBoundURLs = map[uint32]string{}
+	liveHubBoundURLs = map[uint32]hubBoundEntry{}
 )
 
 // InvalidateBoundCloudCodeURLCache clears the per-PID SetCloudCodeURL cache whenever language_server.exe executes
@@ -667,11 +676,13 @@ func DefaultBindCloudCodeURLAcrossHubs(ctx context.Context, cloudCodeURL string)
 	}
 	liveHubBoundMu.Unlock()
 
+	now := time.Now()
 	var bound []uint32
 	var lastErr error
 	for _, hub := range hubs {
 		liveHubBoundMu.Lock()
-		already := liveHubBoundURLs[hub.PID] == target
+		prev, hasPrev := liveHubBoundURLs[hub.PID]
+		already := hasPrev && prev.url == target && now.Sub(prev.boundAt) < hubBoundURLCacheTTL
 		liveHubBoundMu.Unlock()
 		if already {
 			bound = append(bound, hub.PID)
@@ -686,7 +697,7 @@ func DefaultBindCloudCodeURLAcrossHubs(ctx context.Context, cloudCodeURL string)
 			continue
 		}
 		liveHubBoundMu.Lock()
-		liveHubBoundURLs[hub.PID] = target
+		liveHubBoundURLs[hub.PID] = hubBoundEntry{url: target, boundAt: time.Now()}
 		liveHubBoundMu.Unlock()
 		bound = append(bound, hub.PID)
 	}
@@ -705,11 +716,14 @@ func DefaultRefreshModelCatalogAcrossHubs(ctx context.Context) {
 }
 
 // DefaultCheckHubsAuthValid reports whether all live language_server hubs currently hold valid AuthClient state.
+// Because GetAuthStatus triggers AuthClient.evaluateCurrentAuthWithCause -> AntigravityHubAuthProvider.UpdateEndpointURL()
+// inside language_server.exe (resetting endpointURL to Google default), we always invalidate the bound-URL cache immediately afterward.
 func DefaultCheckHubsAuthValid(ctx context.Context) (bool, int) {
 	hubs := idlegate.ParseLiveDaemonHubs(idlegate.DefaultDaemonDir(), idlegate.IsLanguageServerProcessAlive)
 	if len(hubs) == 0 {
 		return true, 0
 	}
+	defer InvalidateBoundCloudCodeURLCache()
 	checked := 0
 	for _, hub := range hubs {
 		qCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
@@ -739,6 +753,8 @@ func DefaultRecycleLanguageServerWithReassert(ctx context.Context, targetEmail s
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	InvalidateBoundCloudCodeURLCache()
+	idlegate.InvalidateDefaultUserStatusSummaryCache()
 	desktopAlive, _ := idlegate.HasAntigravityDesktopRunning()
 	daemonDir := idlegate.DefaultDaemonDir()
 

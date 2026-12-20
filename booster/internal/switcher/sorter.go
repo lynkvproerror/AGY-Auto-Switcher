@@ -728,6 +728,25 @@ func RankCandidatesForPoolAndModels(
 			fallback = append(fallback, c)
 		}
 	}
+	// When PreferUltra ("Ưu tiên gói Ultra: Dùng hết gói Ultra trước khi chuyển sang gói Pro") is active with
+	// AllowUltra=true and AllowPro=false, automatically unlock PRO backup accounts once zero ULTRA accounts remain
+	// above threshold so the session seamlessly steps down from exhausted ULTRA to healthy PRO instead of stalling!
+	if len(eligible) == 0 && cfg.PreferUltra && cfg.IsTierEnabled(TierGroupUltra) && !cfg.IsTierEnabled(TierGroupPro) {
+		proFallbackCfg := cfg
+		proFallbackCfg.AllowPro = true
+		proViews := BuildAccountViewsForPool(creds, quotas, health, activeEmail, proFallbackCfg, activeModelPool)
+		for _, c := range proViews {
+			if CanonicalTierGroup(c.Tier) != TierGroupPro {
+				continue
+			}
+			if c.Eligible {
+				eligible = append(eligible, c)
+			} else if c.SkipReason == "below_threshold" && isAboveFallbackFloor(c, pool) {
+				c.Eligible = true
+				fallback = append(fallback, c)
+			}
+		}
+	}
 	isCompat := func(email string) bool {
 		if len(requiredModels) == 0 || quotas == nil {
 			return true

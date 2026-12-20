@@ -459,11 +459,20 @@ func TestWindowSeparatedThresholds_HigherWeeklyThan5h_AndRuntimeExitFilter(t *te
 		t.Fatalf("expected Weekly=40%% (>25%%) & 5h=15%% (>10%%) NOT to switch under normal context, got %q", reason)
 	}
 
-	// FilterCandidatesAboveRuntimeExitForModels with 5h=10%, Weekly=2% under 400k context (PRO 5h burst threshold = 20%, Weekly threshold = 2%):
-	// PRO with Weekly=8.5% (>2%+2%) and 5h=88% (>20%+2%) MUST beat PRO with Weekly=90% and 5h=16% (<=20% burst 5h threshold)!
+	// FilterCandidatesAboveRuntimeExitForModels with 5h=20%, Weekly=2% under 400k context (strict decoupled 5h threshold = 20%, Weekly = 2%):
+	// PRO with Weekly=8.5% (>2%+2%) and 5h=88% (>20%+2%) MUST beat PRO with Weekly=90% and 5h=16% (<=20% 5h threshold)!
+	// And PRO with 5h=24% (>20% configured!) MUST NOT false-trigger auto-switch under 400k context!
 	cfgDeepWk := switcher.DefaultConfig()
-	cfgDeepWk.QuotaThreshold = 0.10
+	cfgDeepWk.QuotaThreshold = 0.20
 	cfgDeepWk.WeeklyQuotaThreshold = 0.02
+	qStrict24 := switcher.AccountQuota{
+		Email: "strict24@example.com", Tier: "PRO", ProjectID: "p",
+		WeeklyFraction: 0.085, FiveHourFraction: 0.24,
+		WeeklyReset: now.Add(72 * time.Hour).Format(time.RFC3339), FiveHourReset: now.Add(3 * time.Hour).Format(time.RFC3339),
+	}
+	if _, reason := switcher.EvaluateAutoSwitchTriggerWithContext(nil, qStrict24, true, cfgDeepWk, false, 2, 2, 400000); reason != "" {
+		t.Fatalf("expected decoupled 5h=24%% (>20%% configured) & Weekly=8.5%% (>2%%) NOT to false-trigger under 400k context, got %q", reason)
+	}
 	creds := []vault.StoredCredential{
 		{Email: "act@example.com", Tier: "PRO", Status: "on", RefreshToken: "r0"},
 		{Email: "pro_highwk_thin5h@example.com", Tier: "PRO", Status: "on", RefreshToken: "r1"},

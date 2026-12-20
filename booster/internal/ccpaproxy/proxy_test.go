@@ -566,3 +566,242 @@ func TestProxy_8HopFailoverAcross404ModelCohortStaleSocketRetry5MinTimeoutAndWai
 		t.Fatalf("expected 404 failover reason carrying model ID, got %s", gotReasons)
 	}
 }
+
+func TestProxy_StripsEnabledCreditTypesForZeroCreditTargets_AndPreservesWhenCreditsAvailable(t *testing.T) {
+	rawEnvelope := `{"project":"old-proj","model":"gemini-4-neon-high","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"keep exact signature","thoughtSignature":"sig_998877"}]}]}}`
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	_, _ = zw.Write([]byte(rawEnvelope))
+	_ = zw.Close()
+
+	// 1. SuppressAICredits=true strips top-level enabledCreditTypes while preserving exact nested request bytes
+	outStripped, outIsGz := ccpaproxy.RewriteEnvelopeForTarget(gzBuf.Bytes(), true, "aicode-consumers", false, true)
+	if !outIsGz {
+		t.Fatal("expected gzip output when input is gzip")
+	}
+	zr1, err := gzip.NewReader(bytes.NewReader(outStripped))
+	if err != nil {
+		t.Fatalf("ungzip failed: %v", err)
+	}
+	plain1, _ := io.ReadAll(zr1)
+	_ = zr1.Close()
+	s1 := string(plain1)
+	if strings.Contains(s1, "enabledCreditTypes") || strings.Contains(s1, "GOOGLE_ONE_AI") {
+		t.Fatalf("expected enabledCreditTypes stripped when SuppressAICredits=true, got %s", s1)
+	}
+	if !strings.Contains(s1, `"project":"aicode-consumers"`) || !strings.Contains(s1, `"thoughtSignature":"sig_998877"`) {
+		t.Fatalf("expected project rewritten and nested thoughtSignature preserved untouched, got %s", s1)
+	}
+
+	// 2. SuppressAICredits=false preserves enabledCreditTypes when account actually owns >= 50 AI credits
+	outKept, _ := ccpaproxy.RewriteEnvelopeForTarget([]byte(rawEnvelope), false, "aicode-consumers", false, false)
+	if !strings.Contains(string(outKept), `"enabledCreditTypes":["GOOGLE_ONE_AI"]`) {
+		t.Fatalf("expected enabledCreditTypes preserved when SuppressAICredits=false, got %s", string(outKept))
+	}
+
+	// 3. End-to-end Proxy.ServeHTTP: zero-credit target strips enabledCreditTypes; if upstream still returns 429 INSUFFICIENT_G1_CREDITS_BALANCE, fails over cleanly!
+	var seenBodies []string
+	var mu sync.Mutex
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var bodyBytes []byte
+		if strings.Contains(r.Header.Get("Content-Encoding"), "gzip") {
+			zr, _ := gzip.NewReader(r.Body)
+			bodyBytes, _ = io.ReadAll(zr)
+			_ = zr.Close()
+		} else {
+			bodyBytes, _ = io.ReadAll(r.Body)
+		}
+		mu.Lock()
+		seenBodies = append(seenBodies, string(bodyBytes))
+		mu.Unlock()
+		if r.Header.Get("Authorization") == "Bearer tok-exhausted" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE","metadata":{"error_number":"2008"}}]}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"ok\":true}\n\n"))
+	}))
+	defer up.Close()
+
+	p := ccpaproxy.New(ccpaproxy.Config{
+		UpstreamBaseURL: up.URL,
+		MountPrefix:     "/cloudcode-pa",
+		FailoverAccount: func(_ context.Context, failedEmail string, statusCode int, _ string) (ccpaproxy.TargetAccount, bool) {
+			if failedEmail == "exhausted@example.com" && statusCode == http.StatusTooManyRequests {
+				return ccpaproxy.TargetAccount{
+					Email:             "pro-healthy@example.com",
+					AccessToken:       "tok-healthy",
+					ProjectID:         "aicode-consumers",
+					Expiry:            time.Now().Add(time.Hour),
+					SuppressAICredits: true,
+				}, true
+			}
+			return ccpaproxy.TargetAccount{}, false
+		},
+	})
+	p.SetTarget(ccpaproxy.TargetAccount{
+		Email:             "exhausted@example.com",
+		AccessToken:       "tok-exhausted",
+		ProjectID:         "aicode-consumers",
+		Expiry:            time.Now().Add(time.Hour),
+		SuppressAICredits: true,
+	})
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(gzBuf.Bytes()))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(respBody), `"ok":true`) {
+		t.Fatalf("expected 200 OK transparent rescue over 429 INSUFFICIENT_G1_CREDITS_BALANCE, got status=%d body=%q", resp.StatusCode, string(respBody))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenBodies) != 2 {
+		t.Fatalf("expected 2 upstream hops, got %d", len(seenBodies))
+	}
+	for idx, b := range seenBodies {
+		if strings.Contains(b, "enabledCreditTypes") {
+			t.Fatalf("hop %d leaked enabledCreditTypes on SuppressAICredits=true target: %s", idx, b)
+		}
+	}
+}
+
+func TestProxy_PreGenerationTargetValidationAndOnStepIdleBoundary(t *testing.T) {
+	if ccpaproxy.MaxFailoverAttempts < 12 {
+		t.Fatalf("expected MaxFailoverAttempts >= 12, got %d", ccpaproxy.MaxFailoverAttempts)
+	}
+
+	var mu sync.Mutex
+	var upstreamHits []string
+	streamStarted := make(chan struct{})
+	releaseStream := make(chan struct{})
+	stepIdleCh := make(chan struct{}, 2)
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		upstreamHits = append(upstreamHits, auth)
+		mu.Unlock()
+		if auth != "Bearer tok-healthy-pro" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte("data: {\"step\":538,\"ok\":true}\n\n"))
+			fl.Flush()
+		}
+		close(streamStarted)
+		<-releaseStream
+	}))
+	defer up.Close()
+
+	p := ccpaproxy.New(ccpaproxy.Config{
+		UpstreamBaseURL: up.URL,
+		MountPrefix:     "/cloudcode-pa",
+		ValidateGenerationTarget: func(_ context.Context, target ccpaproxy.TargetAccount, modelID string) (string, bool) {
+			if target.Email == "exhausted-zero@example.com" {
+				return "pre_gen_exhausted:" + modelID, false
+			}
+			return "", true
+		},
+		FailoverAccount: func(_ context.Context, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
+			if failedEmail == "exhausted-zero@example.com" && statusCode == http.StatusTooManyRequests && strings.Contains(reason, "pre_gen_exhausted:gemini-3-pro") {
+				return ccpaproxy.TargetAccount{
+					Email:             "healthy-pro@example.com",
+					AccessToken:       "tok-healthy-pro",
+					ProjectID:         "aicode-consumers",
+					Expiry:            time.Now().Add(time.Hour),
+					SuppressAICredits: true,
+				}, true
+			}
+			return ccpaproxy.TargetAccount{}, false
+		},
+		OnStepIdle: func() {
+			select {
+			case stepIdleCh <- struct{}{}:
+			default:
+			}
+		},
+	})
+	p.SetTarget(ccpaproxy.TargetAccount{
+		Email:             "exhausted-zero@example.com",
+		AccessToken:       "tok-exhausted-zero",
+		ProjectID:         "aicode-consumers",
+		Expiry:            time.Now().Add(time.Hour),
+		SuppressAICredits: true,
+	})
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := http.Post(
+			proxySrv.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse",
+			"application/json",
+			strings.NewReader(`{"project":"aicode-consumers","model":"gemini-3-pro","request":{"contents":[]}}`),
+		)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"step":538`) {
+			errCh <- errors.New("unexpected response: " + string(body))
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-streamStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE stream to start")
+	}
+
+	if p.InFlightSteps() != 1 {
+		t.Fatalf("expected InFlightSteps() == 1 while SSE stream active, got %d", p.InFlightSteps())
+	}
+	select {
+	case <-stepIdleCh:
+		t.Fatal("OnStepIdle MUST NOT fire while SSE stream is still in flight!")
+	default:
+	}
+
+	close(releaseStream)
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stepIdleCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected OnStepIdle callback to fire immediately when InFlightSteps transitions 1 -> 0")
+	}
+
+	mu.Lock()
+	gotHits := append([]string(nil), upstreamHits...)
+	mu.Unlock()
+	if len(gotHits) != 1 || gotHits[0] != "Bearer tok-healthy-pro" {
+		t.Fatalf("expected ValidateGenerationTarget to pre-rotate BEFORE hitting upstream (1 hit with healthy-pro), got %v", gotHits)
+	}
+	if p.SnapshotStats().FailoverRescues != 1 {
+		t.Fatalf("expected FailoverRescues == 1 after pre-generation rescue, got %d", p.SnapshotStats().FailoverRescues)
+	}
+}
+
+

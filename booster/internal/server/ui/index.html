@@ -450,9 +450,9 @@
               <input type="checkbox" id="cfgAutoSwitch" onchange="onConfigControlChange()">
               <span class="switch-slider"></span>
             </label>
-            <label class="switch-tile ultra-tile" id="tilePreferUltra" title="BẬT: Dùng hết tài khoản gói ULTRA trước mọi gói PRO. TẮT: Xếp ULTRA ngang hàng với PRO để luân chuyển theo hạn Reset.">
+            <label class="switch-tile ultra-tile" id="tilePreferUltra" title="BẬT: Dùng hết tài khoản gói ULTRA trước, khi toàn bộ ULTRA chạm ngưỡng sẽ tự động chuyển sang gói PRO và tự quay lại ULTRA khi hồi. TẮT: Xếp ULTRA ngang hàng với PRO theo hạn Reset.">
               <span class="st-title">💎 Ưu tiên gói Ultra</span>
-              <input type="checkbox" id="cfgPreferUltra" onchange="onConfigControlChange()">
+              <input type="checkbox" id="cfgPreferUltra" onchange="onPreferUltraToggle()">
               <span class="switch-slider"></span>
             </label>
             <label class="switch-tile" id="tileLastMileDrain" title="Hạ ngưỡng cắt xuống ~6% khi tài khoản còn &lt; 6h trước giờ Reset Tuần hoặc &lt; 45p trước giờ Reset 5h">
@@ -613,6 +613,7 @@
               </label>
               <button class="btn-secondary" id="btnScanBrowsers" onclick="scanBrowserProfiles()">🔍 Quét lại Trình duyệt</button>
               <button class="btn-primary" id="btnProbeCandidates" onclick="probeBrowserProfiles([])">🚀 Mở nạp nhóm khả dụng</button>
+              <button class="btn-success" id="btnOnboardAllFree" onclick="onboardAllBrowserProfiles()" title="Tự nạp ngay toàn bộ Profile có sẵn token cục bộ và mở xác thực OAuth cho các Profile còn lại (kể cả gói FREE / chưa bật luân chuyển)">📥 Nạp tất cả (kể cả Free)</button>
             </div>
           </div>
           <div class="acc-table-wrap">
@@ -981,6 +982,17 @@
     }
 
     function onConfigControlChange() {
+      scheduleSaveSwitcherConfig(0);
+    }
+
+    function onPreferUltraToggle() {
+      const prefEl = document.getElementById('cfgPreferUltra');
+      if (prefEl && prefEl.checked) {
+        const uEl = document.getElementById('cfgAllowUltra');
+        const pEl = document.getElementById('cfgAllowPro');
+        if (uEl) uEl.checked = true;
+        if (pEl) pEl.checked = true;
+      }
       scheduleSaveSwitcherConfig(0);
     }
 
@@ -2359,6 +2371,15 @@
           : '✅ Đã kiểm tra hết nhóm khả dụng';
       }
 
+      const onboardAllBtn = document.getElementById('btnOnboardAllFree');
+      if (onboardAllBtn) {
+        const unconnCnt = allCands.filter(c => c.verdict !== 'added_pro' && c.verdict !== 'auto_imported_pro' && c.verdict !== 'probing').length;
+        onboardAllBtn.disabled = unconnCnt === 0;
+        onboardAllBtn.textContent = unconnCnt > 0
+          ? ('📥 Nạp tất cả (kể cả Free · ' + unconnCnt + ')')
+          : '✓ Đã nạp đủ mọi Profile';
+      }
+
       if (bs.profiles_scanned > 0) {
         document.getElementById('scanSummaryDesc').innerHTML =
           'Đã quét <b>' + bs.profiles_scanned + '</b> Profile trên <b>' + bs.browsers_found + '</b> trình duyệt · ' +
@@ -2424,7 +2445,7 @@
           '<td><b>' + c.email + '</b></td>' +
           '<td>' + sigBadge + '<div style="font-size:11px;color:#94a3b8;margin-top:3px;">' + (c.signal_reason || '') + '</div></td>' +
           '<td>' + statusHtml + '</td>' +
-          '<td style="text-align:right;white-space:nowrap;"><button class="btn-secondary" style="padding:5px 10px;font-size:11.5px;white-space:nowrap;" onclick="probeBrowserProfiles([\'' + safeEm + '\'])"' + btnDisabled + '>' + btnLabel + '</button></td>' +
+          '<td style="text-align:right;white-space:nowrap;"><button class="btn-secondary" style="padding:5px 10px;font-size:11.5px;white-space:nowrap;" onclick="probeBrowserProfiles([\'' + safeEm + '\'], true)"' + btnDisabled + '>' + btnLabel + '</button></td>' +
         '</tr>';
       }).join('');
     }
@@ -2455,12 +2476,18 @@
       }
     }
 
-    async function probeBrowserProfiles(emails) {
+    async function probeBrowserProfiles(emails, includeAllTiers) {
       const proxy = (document.getElementById('proxyInput') || {}).value ? document.getElementById('proxyInput').value.trim() : '';
+      const forceAll = !!includeAllTiers;
       const res = await fetch('/api/browser-profiles/probe', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ emails: emails || [], mode: 'candidates', proxy_url: proxy })
+        body: JSON.stringify({
+          emails: emails || [],
+          mode: forceAll && (!emails || emails.length === 0) ? 'all' : 'candidates',
+          proxy_url: proxy,
+          include_all_tiers: forceAll
+        })
       });
       const data = await res.json();
       if (!res.ok) {
@@ -2468,10 +2495,43 @@
         return;
       }
       const cnt = (data.launched || []).length;
-      showToast('🚀 Đã mở đúng ' + cnt + ' Profile trình duyệt! Hãy bấm Continue — hệ thống sẽ tự nạp các tài khoản thuộc loại gói đang BẬT.', false);
+      showToast(forceAll
+        ? ('🚀 Đã mở đúng ' + cnt + ' Profile trình duyệt! Hãy bấm Continue — hệ thống sẽ nạp cả gói FREE / chưa có gói vào kho.')
+        : ('🚀 Đã mở đúng ' + cnt + ' Profile trình duyệt! Hãy bấm Continue — hệ thống sẽ tự nạp các tài khoản thuộc loại gói đang BẬT.'), false);
       lastScanSignature = '';
       if (data.status) renderBrowserScanSection(data.status);
       ensureFastPoll(15000);
+    }
+
+    async function onboardAllBrowserProfiles() {
+      const btn = document.getElementById('btnOnboardAllFree');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Đang nạp...';
+      }
+      try {
+        const res = await fetch('/api/browser-profiles/scan', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ include_all_tiers: true })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Không thể quét nạp Profile'), true);
+          return;
+        }
+        lastScanSignature = '';
+        renderBrowserScanSection(data);
+        refreshStatus();
+        const rem = (data.candidates || []).filter(c => c.verdict !== 'added_pro' && c.verdict !== 'auto_imported_pro' && c.verdict !== 'probing');
+        if (rem.length > 0) {
+          await probeBrowserProfiles([], true);
+        } else {
+          showToast('✅ Đã tự động nạp đủ ' + (data.auto_imported_count || 0) + ' Profile vào kho AGY!', false);
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function cleanupDrafts() {

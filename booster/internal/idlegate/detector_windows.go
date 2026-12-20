@@ -368,7 +368,7 @@ func IsLanguageServerProcessAlive(pid uint32) bool {
 }
 
 func defaultQueryMidTurnTurns(now time.Time) (int, error) {
-	return InspectBrainMidTurnTurns(DefaultBrainDir(), now, 20*time.Second), nil
+	return InspectBrainMidTurnTurns(DefaultBrainDir(), now, DefaultMidTurnTranscriptWindow), nil
 }
 
 func defaultQueryQuotaStalled(now time.Time) (bool, error) {
@@ -381,19 +381,96 @@ func defaultQueryQuotaStalledDetailed(now time.Time) (bool, time.Time, error) {
 	return stalled, stalledAt, nil
 }
 
+const (
+	defaultUserStatusSummaryFreshTTL = 1200 * time.Millisecond
+	defaultUserStatusSummaryStaleTTL = 12 * time.Second
+	defaultUserStatusSummaryTimeout  = 4500 * time.Millisecond
+)
+
+type summaryFlight struct {
+	done chan struct{}
+	res  *UserQuotaCreditsSummary
+}
+
+var (
+	defaultSummaryMu       sync.Mutex
+	defaultSummaryCached   *UserQuotaCreditsSummary
+	defaultSummaryCachedAt time.Time
+	defaultSummaryInFlight *summaryFlight
+)
+
+// InvalidateDefaultUserStatusSummaryCache clears the short-lived QueryDefaultUserStatusSummary cache
+// so post-HotSwap / post-Recycle account checks observe the newly loaded language_server RAM session immediately.
+func InvalidateDefaultUserStatusSummaryCache() {
+	defaultSummaryMu.Lock()
+	defaultSummaryCached = nil
+	defaultSummaryCachedAt = time.Time{}
+	defaultSummaryMu.Unlock()
+}
+
+func cloneUserStatusSummary(in *UserQuotaCreditsSummary) *UserQuotaCreditsSummary {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if len(in.SupportedModels) > 0 {
+		cp.SupportedModels = append([]string(nil), in.SupportedModels...)
+	}
+	return &cp
+}
+
 // QueryDefaultUserStatusSummary fetches the live account's email, credits balance, and min model fraction
-// across active Antigravity language_server hubs. Returns nil if no live hub responds.
+// across active Antigravity language_server hubs using singleflight coalescing and a 4.5s cold-cache timeout
+// (absorbing the ~3.0s Cloud Code round-trip right after SetCloudCodeURL resetCaches). Returns nil if no live hub responds.
 func QueryDefaultUserStatusSummary() *UserQuotaCreditsSummary {
+	now := time.Now()
+	defaultSummaryMu.Lock()
+	if defaultSummaryCached != nil && now.Sub(defaultSummaryCachedAt) < defaultUserStatusSummaryFreshTTL {
+		cp := cloneUserStatusSummary(defaultSummaryCached)
+		defaultSummaryMu.Unlock()
+		return cp
+	}
+	if defaultSummaryInFlight != nil {
+		flight := defaultSummaryInFlight
+		defaultSummaryMu.Unlock()
+		<-flight.done
+		return cloneUserStatusSummary(flight.res)
+	}
+	flight := &summaryFlight{done: make(chan struct{})}
+	defaultSummaryInFlight = flight
+	defaultSummaryMu.Unlock()
+
+	var fetched *UserQuotaCreditsSummary
 	hubs := ParseLiveDaemonHubs(defaultDaemonDir(), isLanguageServerProcessAliveWin32)
 	for _, hub := range hubs {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), defaultUserStatusSummaryTimeout)
 		sum, err := QueryUserStatusSummaryRPC(ctx, hub.BaseURL(), hub.CSRFToken)
 		cancel()
-		if err == nil && sum.Email != "" {
-			return &sum
+		if err == nil && strings.TrimSpace(sum.Email) != "" {
+			cp := sum
+			fetched = &cp
+			break
 		}
 	}
-	return nil
+
+	defaultSummaryMu.Lock()
+	if fetched != nil {
+		defaultSummaryCached = cloneUserStatusSummary(fetched)
+		defaultSummaryCachedAt = time.Now()
+		flight.res = cloneUserStatusSummary(fetched)
+	} else if len(hubs) > 0 && defaultSummaryCached != nil && time.Since(defaultSummaryCachedAt) < defaultUserStatusSummaryStaleTTL {
+		flight.res = cloneUserStatusSummary(defaultSummaryCached)
+	} else if len(hubs) == 0 {
+		defaultSummaryCached = nil
+		defaultSummaryCachedAt = time.Time{}
+	}
+	if defaultSummaryInFlight == flight {
+		defaultSummaryInFlight = nil
+	}
+	close(flight.done)
+	defaultSummaryMu.Unlock()
+
+	return cloneUserStatusSummary(flight.res)
 }
 
 func defaultDaemonDir() string {

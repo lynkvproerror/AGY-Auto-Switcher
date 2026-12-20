@@ -903,6 +903,7 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		Window                 string   `json:"window"`
 		Description            string   `json:"description"`
 		IsExhausted            bool     `json:"isExhausted"`
+		Disabled               bool     `json:"disabled"`
 		TokenType              string   `json:"tokenType"`
 		TokenTypeSnake         string   `json:"token_type"`
 		RemainingFraction      *float64 `json:"remainingFraction"`
@@ -947,15 +948,17 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 				continue
 			}
 			rst := firstNonEmpty(b.ResetTime, b.ResetTimeSnake)
-			hasUsedSignal := b.IsExhausted || strings.TrimSpace(b.Description) != ""
+			hasUsedSignal := b.IsExhausted || b.Disabled || strings.TrimSpace(b.Description) != ""
 
 			var frac float64
 			switch {
+			case b.Disabled || b.IsExhausted:
+				frac = 0.0
 			case b.RemainingFraction != nil:
 				frac = clampFraction(*b.RemainingFraction)
 			case b.RemainingFractionSnake != nil:
 				frac = clampFraction(*b.RemainingFractionSnake)
-			case b.IsExhausted || strings.Contains(strings.ToLower(b.Description), "exhausted") || rst != "":
+			case strings.Contains(strings.ToLower(b.Description), "exhausted") || rst != "":
 				// Proto3 JSON omits remainingFraction when its float64 value is 0.0!
 				frac = 0.0
 			default:

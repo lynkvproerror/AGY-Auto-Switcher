@@ -28,6 +28,7 @@ import (
 
 	"as-oauth-booster/internal/autostart"
 	"as-oauth-booster/internal/browserscan"
+	"as-oauth-booster/internal/ccpaproxy"
 	"as-oauth-booster/internal/guiwatch"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
@@ -988,6 +989,19 @@ func TestServer_PreferUltraConfigAndUI(t *testing.T) {
 		cur := activeEmail
 		mu.Unlock()
 		if cur == "ultra@example.com" {
+			// 4. If user previously had allow_ultra=false, allow_pro=true and toggles prefer_ultra=true alone,
+			// server automatically ensures both allow_ultra=true and allow_pro=true so Ultra->Pro fallback is armed!
+			_, _ = http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"prefer_ultra":false,"allow_ultra":false,"allow_pro":true}`))
+			respReArm, errRe := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"prefer_ultra":true}`))
+			if errRe != nil || respReArm.StatusCode != http.StatusOK {
+				t.Fatalf("POST /api/switcher/config re-arm prefer_ultra failed: %v %v", respReArm, errRe)
+			}
+			var reArmed switcher.Config
+			_ = json.NewDecoder(respReArm.Body).Decode(&reArmed)
+			_ = respReArm.Body.Close()
+			if !reArmed.PreferUltra || !reArmed.AllowUltra || !reArmed.AllowPro {
+				t.Fatalf("expected enabling prefer_ultra=true to arm both AllowUltra=true and AllowPro=true, got %+v", reArmed)
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -4426,6 +4440,156 @@ func TestServer_HeadlessChromiumDOM_DisabledAccountReEnableInSplitPane920(t *tes
 		t.Fatalf("click primary Bật lại button: %v", err)
 	}
 	waitOn("click-action-bat-lai")
+}
+
+func TestServer_UISyncWaitDeliveryRelocksDriftedCloudCodeProxy(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "pro-sync@example.com", AccessToken: "tok-pro-sync", RefreshToken: "rt-pro-sync",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", ProjectID: "aicode-consumers", Status: "on",
+	})
+
+	var mu sync.Mutex
+	lsEndpointURL := ccpaproxy.DefaultUpstreamBaseURL
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	uiHub := uisync.NewHub()
+	uiHub.Notify("pro-sync@example.com")
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS:        func(_ context.Context, target string) (string, bool, error) { return target, true, nil },
+		BindCloudCodeURL: func(_ context.Context, url string) ([]uint32, error) {
+			mu.Lock()
+			lsEndpointURL = url
+			mu.Unlock()
+			return []uint32{35388}, nil
+		},
+		ForceBindCloudCodeURL: func(_ context.Context, url string) ([]uint32, error) {
+			mu.Lock()
+			lsEndpointURL = url
+			mu.Unlock()
+			return []uint32{35388}, nil
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "pro-sync@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+	_ = eng.AttachNewCloudCodeProxy("http://127.0.0.1:1")
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetUISync(uiHub, nil)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	wantProxyURL := ts.URL + ccpaproxy.DefaultMountPrefix
+	eng.SetProxyEndpointURL(wantProxyURL)
+
+	// Simulate an Electron window freshly connecting via GET /api/ui-sync/wait?since=0, and when it receives the
+	// initial sync event (+50ms later), its status refresh calls GetAuthStatus -> resetting lsEndpointURL to Google default!
+	mu.Lock()
+	lsEndpointURL = ccpaproxy.DefaultUpstreamBaseURL
+	mu.Unlock()
+
+	resp, err := http.Get(ts.URL + "/api/ui-sync/wait?since=0&timeout_ms=500")
+	if err != nil {
+		t.Fatalf("GET /api/ui-sync/wait failed: %v", err)
+	}
+	var ev uisync.SyncEvent
+	_ = json.NewDecoder(resp.Body).Decode(&ev)
+	_ = resp.Body.Close()
+	if ev.Seq == 0 || ev.Email != "pro-sync@example.com" {
+		t.Fatalf("expected non-zero sync event for pro-sync@example.com, got %+v", ev)
+	}
+
+	// Simulate Electron's delayed +250ms GetAuthStatus reset right after /api/ui-sync/wait returned!
+	time.Sleep(240 * time.Millisecond)
+	mu.Lock()
+	lsEndpointURL = ccpaproxy.DefaultUpstreamBaseURL
+	mu.Unlock()
+
+	deadline := time.Now().Add(950 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		cur := lsEndpointURL
+		mu.Unlock()
+		if cur == wantProxyURL {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	gotFinal := lsEndpointURL
+	mu.Unlock()
+	if gotFinal != wantProxyURL {
+		t.Fatalf("expected /api/ui-sync/wait delivery to trigger staggered proxy re-lock defeating delayed Electron GetAuthStatus reset, got %q (want %q)", gotFinal, wantProxyURL)
+	}
+}
+
+func TestServer_HealthzFastLivenessAndDeduplicatedStatusQuery(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "fast@example.com", AccessToken: "tok-fast", RefreshToken: "rt-fast",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", ProjectID: "aicode-consumers", Status: "on",
+	})
+	var summaryCalls atomic.Int32
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	uiHub := uisync.NewHub()
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS:        func(_ context.Context, target string) (string, bool, error) { return target, true, nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			summaryCalls.Add(1)
+			return &idlegate.UserQuotaCreditsSummary{Email: "fast@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetUISync(uiHub, nil)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. /api/healthz responds 200 {"ok":true} without invoking QueryActiveSummary at all!
+	summaryCalls.Store(0)
+	hzResp, err := http.Get(ts.URL + "/api/healthz")
+	if err != nil {
+		t.Fatalf("GET /api/healthz failed: %v", err)
+	}
+	hzBody, _ := io.ReadAll(hzResp.Body)
+	_ = hzResp.Body.Close()
+	if hzResp.StatusCode != http.StatusOK || !strings.Contains(string(hzBody), `"ok":true`) {
+		t.Fatalf("expected /api/healthz 200 ok=true, got status=%d body=%s", hzResp.StatusCode, string(hzBody))
+	}
+	if got := summaryCalls.Load(); got != 0 {
+		t.Fatalf("expected /api/healthz to make 0 QueryActiveSummary calls, got %d", got)
+	}
+
+	// 2. /api/status deduplicates switcherEngine.Status() across switcher + buildUISyncSnapshot (1 QueryActiveSummary call, not 2)!
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status failed: %v", err)
+	}
+	_, _ = io.ReadAll(stResp.Body)
+	_ = stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /api/status 200 OK, got %d", stResp.StatusCode)
+	}
+	if got := summaryCalls.Load(); got != 1 {
+		t.Fatalf("expected /api/status to invoke QueryActiveSummary once (deduplicated), got %d", got)
+	}
 }
 
 

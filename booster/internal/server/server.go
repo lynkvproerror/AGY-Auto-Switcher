@@ -163,7 +163,7 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write(raw)
 	})
 
-	buildUISyncSnapshot := func() map[string]any {
+	buildUISyncSnapshot := func(precomputedActiveEmail *string) map[string]any {
 		if s.uiSyncHub == nil && s.uiBridgeMgr == nil {
 			return nil
 		}
@@ -184,7 +184,11 @@ func (s *Server) Handler() http.Handler {
 		avatarURL := curEv.AvatarURL
 		if s.switcherEngine != nil {
 			if curEmail == "" {
-				curEmail = s.switcherEngine.Status().ActiveEmail
+				if precomputedActiveEmail != nil {
+					curEmail = *precomputedActiveEmail
+				} else {
+					curEmail = s.switcherEngine.Status().ActiveEmail
+				}
 			}
 			if !proxyOverride && s.switcherEngine.IsDeferredWinCredPending() {
 				proxyOverride = true
@@ -218,6 +222,15 @@ func (s *Server) Handler() http.Handler {
 			"bridge_marker":     uisync.BridgeMarker,
 		}
 	}
+
+	mux.HandleFunc("/api/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		overview, err := s.store.Inspect()
@@ -265,7 +278,12 @@ func (s *Server) Handler() http.Handler {
 			familySyncStatus = &fsSt
 		}
 		var uiSyncInfo any
-		if snap := buildUISyncSnapshot(); snap != nil {
+		var preActiveEmail *string
+		if switcherStatus != nil {
+			em := switcherStatus.ActiveEmail
+			preActiveEmail = &em
+		}
+		if snap := buildUISyncSnapshot(preActiveEmail); snap != nil {
 			uiSyncInfo = snap
 		}
 		var autostartInfo *autostart.Status
@@ -424,6 +442,7 @@ func (s *Server) Handler() http.Handler {
 			if patch.PreferHighWeekly != nil {
 				cur.PreferHighWeekly = *patch.PreferHighWeekly
 			}
+			wasPreferUltra := cur.PreferUltra
 			if patch.PreferUltra != nil {
 				cur.PreferUltra = *patch.PreferUltra
 			}
@@ -434,6 +453,16 @@ func (s *Server) Handler() http.Handler {
 			if patch.AllowPro != nil {
 				cur.AllowPro = *patch.AllowPro
 				cur.TiersConfigured = true
+			}
+			// Turning PreferUltra ON ("Dùng hết gói Ultra trước khi chuyển sang gói Pro") arms both ULTRA and PRO
+			// unless the caller explicitly turned either tier OFF in the exact same request.
+			if patch.PreferUltra != nil && *patch.PreferUltra && !wasPreferUltra {
+				if patch.AllowUltra == nil {
+					cur.AllowUltra = true
+				}
+				if patch.AllowPro == nil {
+					cur.AllowPro = true
+				}
 			}
 			if patch.AllowTrial != nil {
 				cur.AllowTrial = *patch.AllowTrial
@@ -913,16 +942,17 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		var req struct {
-			RawInput string `json:"raw_input"`
-			ProxyURL string `json:"proxy_url"`
-			ProOnly  bool   `json:"pro_only"`
+			RawInput        string `json:"raw_input"`
+			ProxyURL        string `json:"proxy_url"`
+			ProOnly         bool   `json:"pro_only"`
+			IncludeAllTiers bool   `json:"include_all_tiers"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dữ liệu JSON không hợp lệ"})
 			return
 		}
 		var verifyFn oauthflow.BatchVerifyFunc
-		if s.switcherEngine != nil {
+		if s.switcherEngine != nil && !req.IncludeAllTiers {
 			proOnly := req.ProOnly
 			verifyFn = func(ctx context.Context, acc oauthflow.AuthorizedAccount) (bool, string, error) {
 				return s.switcherEngine.VerifyAndHydrateImportedAccount(ctx, acc, proOnly)
@@ -1017,9 +1047,17 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Bộ quét trình duyệt chưa được khởi tạo"})
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+		var req struct {
+			IncludeAllTiers bool `json:"include_all_tiers"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		defer cancel()
-		snap, err := s.browserScanner.Scan(ctx)
+		snap, err := s.browserScanner.ScanWithOptions(ctx, browserscan.ScanOptions{
+			IncludeAllTiers: req.IncludeAllTiers,
+		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -1037,21 +1075,32 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		var req struct {
-			Emails   []string `json:"emails"`
-			Mode     string   `json:"mode"`
-			ProxyURL string   `json:"proxy_url"`
+			Emails          []string `json:"emails"`
+			Mode            string   `json:"mode"`
+			ProxyURL        string   `json:"proxy_url"`
+			IncludeAllTiers bool     `json:"include_all_tiers"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		targets := req.Emails
 		if len(targets) == 0 {
-			includeMedium := !strings.EqualFold(strings.TrimSpace(req.Mode), "high_only")
-			targets = s.browserScanner.CandidateEmailsBySignal(includeMedium)
+			if req.IncludeAllTiers || strings.EqualFold(strings.TrimSpace(req.Mode), "all") {
+				targets = s.browserScanner.AllUnconnectedCandidateEmails()
+			} else {
+				includeMedium := !strings.EqualFold(strings.TrimSpace(req.Mode), "high_only")
+				targets = s.browserScanner.CandidateEmailsBySignal(includeMedium)
+			}
 		}
 		if len(targets) == 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Không còn ứng viên khả dụng nào (theo các loại gói đang BẬT) chưa kiểm tra"})
+			msg := "Không còn ứng viên khả dụng nào (theo các loại gói đang BẬT) chưa kiểm tra"
+			if req.IncludeAllTiers || strings.EqualFold(strings.TrimSpace(req.Mode), "all") {
+				msg = "Toàn bộ các Profile trình duyệt đã được nạp vào AGY!"
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
 			return
 		}
-		launched, err := s.browserScanner.ProbeEmails(targets, req.ProxyURL)
+		launched, err := s.browserScanner.ProbeEmailsWithOptions(targets, req.ProxyURL, browserscan.ProbeOptions{
+			IncludeAllTiers: req.IncludeAllTiers,
+		})
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -1073,7 +1122,7 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 			return
 		}
-		snap := buildUISyncSnapshot()
+		snap := buildUISyncSnapshot(nil)
 		if snap == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "UI Sync chưa khởi tạo"})
 			return
@@ -1114,6 +1163,9 @@ func (s *Server) Handler() http.Handler {
 			}
 			if ev.Email != "" && ev.DisplayName == "" && ev.AvatarURL == "" {
 				ev.DisplayName, ev.AvatarURL = s.switcherEngine.AccountProfile(ev.Email)
+			}
+			if ev.Seq > since || ev.Email != "" {
+				s.switcherEngine.SchedulePostUISyncProxyRelock()
 			}
 		}
 		writeJSON(w, http.StatusOK, ev)

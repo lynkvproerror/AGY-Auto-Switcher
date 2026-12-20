@@ -27,6 +27,11 @@ const (
 	// language_server Connect-RPC hub stays counted as active without step boundary updates (protecting multi-minute
 	// deep-thinking steps well past the 90s SQLite fallback freshness cutoff while filtering >30m orphaned zombies).
 	LiveRPCTurnFreshWindow = 30 * time.Minute
+
+	// DefaultMidTurnTranscriptWindow bounds how long an inter-step transcript gap (completed/error tool output or
+	// freshly submitted user prompt awaiting the next PLANNER_RESPONSE) stays classified as mid-turn busy when
+	// live RPC status is transiently unavailable or transitioning between steps (covering 22-40s deep-thinking pauses).
+	DefaultMidTurnTranscriptWindow = 45 * time.Second
 )
 
 // IsActiveRunningCascadeStatus returns true when a Cascade trajectory status indicates an active run.
@@ -697,11 +702,13 @@ func QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB(
 		seenSubs := map[string]bool{}
 		allLiveTrajs := map[string]TrajectoryInfo{}
 		anySucceeded := false
+		failedHubs := 0
 		for _, hub := range hubs {
 			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 			roots, subs, trajs, err := queryActiveHubConversationsRPCAt(ctx, hub.BaseURL(), hub.CSRFToken, rpcFreshSince, now)
 			cancel()
 			if err != nil {
+				failedHubs++
 				continue
 			}
 			anySucceeded = true
@@ -752,7 +759,23 @@ func QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB(
 						titleByID[id] = t
 					}
 					traj, exists := allLiveTrajs[id]
-					if !exists || traj.Killed {
+					if !exists {
+						if failedHubs > 0 && isActiveRunningCascadeStatus(row.Status) {
+							sqliteCutoff := sqliteFreshSince
+							if sqliteCutoff.IsZero() {
+								sqliteCutoff = now.Add(-90 * time.Second)
+							}
+							if rowTS, okTS := ParseTrajectoryTimestamp(row.LastModifiedTime); okTS && !rowTS.Before(sqliteCutoff) {
+								if strings.TrimSpace(row.ParentConversationID) != "" || row.NestingDepth > 0 {
+									seenSubs[id] = true
+								} else {
+									seenRoots[id] = true
+								}
+							}
+						}
+						continue
+					}
+					if traj.Killed {
 						continue
 					}
 					ts, hasValidTS := effTS[id]
@@ -801,6 +824,11 @@ func QueryDetailedLiveTurnsStepsAndTitlesFromDirWithSummaryDB(
 				sort.Strings(titles)
 				if len(titles) > 6 {
 					titles = titles[:6]
+				}
+			}
+			if failedHubs > 0 && len(seenRoots) == 0 && len(seenSubs) == 0 && sqliteFallback != nil {
+				if fbTurns, fbErr := sqliteFallback(sqliteFreshSince); fbErr == nil && fbTurns > 0 {
+					return fbTurns, 0, 0, nil, TurnSourceSQLiteFallback, nil
 				}
 			}
 			return len(seenRoots), len(seenSubs), stepSum, titles, TurnSourceLanguageServerRPC, nil
@@ -1882,13 +1910,17 @@ func inspectTranscriptTail(path string) (midTurn bool, quotaStalled bool) {
 		if json.Unmarshal(line, &step) != nil {
 			continue
 		}
+		rawLow := strings.ToLower(string(line))
 		if step.Type == "ERROR_MESSAGE" {
-			return false, isQuotaOrCreditsExhaustionLine(strings.ToLower(string(line)))
+			return false, isQuotaOrCreditsExhaustionLine(rawLow)
+		}
+		if isQuotaOrCreditsExhaustionLine(rawLow) {
+			return false, true
 		}
 		if step.Type == "USER_INPUT" {
-			return false, false
+			return true, false
 		}
-		if step.Source == "MODEL" && step.Type == "GENERIC" && step.Status == "DONE" && strings.TrimSpace(step.Error) == "" {
+		if step.Source == "MODEL" && step.Type == "GENERIC" && (step.Status == "DONE" || step.Status == "ERROR" || step.Status == "RUNNING") {
 			return true, false
 		}
 		if step.Type == "PLANNER_RESPONSE" && len(step.ToolCalls) > 0 {

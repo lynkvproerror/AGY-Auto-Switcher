@@ -49,3 +49,6 @@ func superviseWatchdog(_ context.Context, _, _ string, _ int, _ *lifecycle.Logge
 func runWatchdogEnsureOnce(_, _ string, _ int) {}
 
 func runWatchdogMode(_, _ string, _ int) {}
+
+func runRestartDaemonCommand(_, _ string, _ int, _ bool) error { return nil }
+

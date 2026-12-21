@@ -79,25 +79,23 @@ type wincredNestedToken struct {
 }
 
 type wincredPayload struct {
-	Token        wincredNestedToken `json:"token"`
-	AccessToken  string             `json:"access_token,omitempty"`
-	RefreshToken string             `json:"refresh_token,omitempty"`
-	TokenType    string             `json:"token_type,omitempty"`
-	Expiry       string             `json:"expiry,omitempty"`
-	AuthMethod   string             `json:"auth_method"`
-	IDTokenEmail string             `json:"id_token_email"`
-	Email        string             `json:"email,omitempty"`
-	ProjectID    string             `json:"project_id,omitempty"`
-	WriterID     string             `json:"writer_id"`
+	Token                         wincredNestedToken `json:"token"`
+	AccessToken                   string             `json:"access_token,omitempty"`
+	RefreshToken                  string             `json:"refresh_token,omitempty"`
+	TokenType                     string             `json:"token_type,omitempty"`
+	Expiry                        string             `json:"expiry,omitempty"`
+	AuthMethod                    string             `json:"auth_method"`
+	IDTokenEmail                  string             `json:"id_token_email"`
+	Email                         string             `json:"email,omitempty"`
+	ProjectID                     string             `json:"project_id,omitempty"`
+	WriterID                      string             `json:"writer_id"`
+	AICodeScopeSignOutAttemptedAt int64              `json:"aicode_scope_sign_out_attempted_at,omitempty"`
 }
 
-// DefaultWriteCompositeCredentials writes the target account's OAuth credentials into both Windows Credential Manager
-// targets ("gemini:antigravity" and "LegacyGeneric:target=gemini:antigravity") using Antigravity's native consumer
-// schema, verifies read-back integrity across both targets, and syncs CLI/jetski fallback token files if present.
-func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
+func buildConsumerWinCredPayload(cred vault.StoredCredential) (wincredPayload, []byte, error) {
 	email := strings.ToLower(strings.TrimSpace(cred.Email))
 	if email == "" || strings.TrimSpace(cred.RefreshToken) == "" || strings.TrimSpace(cred.AccessToken) == "" {
-		return fmt.Errorf("thông tin xác thực của %s chưa đầy đủ", email)
+		return wincredPayload{}, nil, fmt.Errorf("thông tin xác thực của %s chưa đầy đủ", email)
 	}
 
 	exp := cred.Expiry
@@ -111,6 +109,7 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 	expStr := exp.Format(time.RFC3339Nano)
 	accessTok := strings.TrimSpace(cred.AccessToken)
 	refreshTok := strings.TrimSpace(cred.RefreshToken)
+	nowUnix := time.Now().Unix()
 
 	p := wincredPayload{
 		Token: wincredNestedToken{
@@ -120,19 +119,20 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 			Expiry:       expStr,
 			ExpiresIn:    secs,
 		},
-		AccessToken:  accessTok,
-		RefreshToken: refreshTok,
-		TokenType:    "Bearer",
-		Expiry:       expStr,
-		AuthMethod:   "consumer",
-		IDTokenEmail: email,
-		Email:        email,
-		WriterID:     fmt.Sprintf("agy-purego-%d", time.Now().UnixNano()),
+		AccessToken:                   accessTok,
+		RefreshToken:                  refreshTok,
+		TokenType:                     "Bearer",
+		Expiry:                        expStr,
+		AuthMethod:                    "consumer",
+		IDTokenEmail:                  email,
+		Email:                         email,
+		WriterID:                      fmt.Sprintf("agy-purego-%d", time.Now().UnixNano()),
+		AICodeScopeSignOutAttemptedAt: nowUnix,
 	}
 
 	blob, err := json.Marshal(p)
 	if err != nil {
-		return err
+		return wincredPayload{}, nil, err
 	}
 	if len(blob) > 2400 {
 		// Compact fallback so unusually long tokens stay safely below Win32 CredWriteW's 2560-byte limit.
@@ -142,12 +142,34 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 		p.Expiry = ""
 		blob, err = json.Marshal(p)
 		if err != nil {
-			return err
+			return wincredPayload{}, nil, err
 		}
 	}
 	if len(blob) > 2560 {
-		return fmt.Errorf("credential blob vượt giới hạn WinCred (%d > 2560 bytes)", len(blob))
+		return wincredPayload{}, nil, fmt.Errorf("credential blob vượt giới hạn WinCred (%d > 2560 bytes)", len(blob))
 	}
+	return p, blob, nil
+}
+
+// MarshalConsumerWinCredPayload serializes a consumer credential into Antigravity's native WinCred JSON format,
+// including the v2.42+ aicode_scope_sign_out_attempted_at shield so legacy tokens without auth/aicode never auto-signout.
+func MarshalConsumerWinCredPayload(cred vault.StoredCredential) ([]byte, error) {
+	_, blob, err := buildConsumerWinCredPayload(cred)
+	return blob, err
+}
+
+// DefaultWriteCompositeCredentials writes the target account's OAuth credentials into both Windows Credential Manager
+// targets ("gemini:antigravity" and "LegacyGeneric:target=gemini:antigravity") using Antigravity's native consumer
+// schema, verifies read-back integrity across both targets, and syncs CLI/jetski fallback token files if present.
+func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
+	p, blob, err := buildConsumerWinCredPayload(cred)
+	if err != nil {
+		return err
+	}
+	email := p.IDTokenEmail
+	accessTok := p.Token.AccessToken
+	refreshTok := p.Token.RefreshToken
+	expStr := p.Token.Expiry
 
 	userUTF16, err := syscall.UTF16PtrFromString(email)
 	if err != nil {
@@ -209,15 +231,16 @@ func DefaultWriteCompositeCredentials(cred vault.StoredCredential) error {
 	// Best-effort sync to standalone / CLI token files so compositeTokenStorage fallback matches WinCred
 	if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
 		fallbackPayload := map[string]any{
-			"access_token":   accessTok,
-			"refresh_token":  refreshTok,
-			"token_type":     "Bearer",
-			"expiry":         expStr,
-			"auth_method":    "consumer",
-			"id_token_email": email,
-			"email":          email,
-			"writer_id":      p.WriterID,
-			"token":          p.Token,
+			"access_token":                       accessTok,
+			"refresh_token":                      refreshTok,
+			"token_type":                         "Bearer",
+			"expiry":                             expStr,
+			"auth_method":                        "consumer",
+			"id_token_email":                     email,
+			"email":                              email,
+			"writer_id":                          p.WriterID,
+			"aicode_scope_sign_out_attempted_at": p.AICodeScopeSignOutAttemptedAt,
+			"token":                              p.Token,
 		}
 		syncStandaloneTokenFiles(home, fallbackPayload)
 	}
@@ -415,6 +438,9 @@ func MutateSameAccountWinCredJSON(raw []byte, expectedEmail string, newAccessTok
 	}
 	if _, hasTopExp := doc["expiry"]; hasTopExp {
 		doc["expiry"] = expStr
+	}
+	if existingTS, ok := doc["aicode_scope_sign_out_attempted_at"].(float64); !ok || int64(existingTS) <= 0 {
+		doc["aicode_scope_sign_out_attempted_at"] = time.Now().Unix()
 	}
 
 	blob, err := json.Marshal(doc)
@@ -627,9 +653,10 @@ func DefaultTryHotSwapLanguageServer(ctx context.Context, targetEmail string) (s
 }
 
 // DefaultBindCloudCodeURLAcrossHubs dynamically binds SetCloudCodeURLRPC across all live language_server hubs
-// using a short 2s TTL per PID+URL so internal language_server.exe UpdateEndpointURL resets (from GetAuthStatus or storage_sync)
-// are continuously healed without spamming in-flight streams, returning the list of live hub PIDs bound to cloudCodeURL.
-const hubBoundURLCacheTTL = 2 * time.Second
+// using a long 10m TTL per PID+URL (continuously refreshed by real ccpaproxy loopback traffic and explicitly
+// invalidated on any AuthClient / GetAuthStatus / UpdateSession endpoint reset) so SetCloudCodeURLRPC never
+// triggers redundant CodeAssistClient.resetCaches -> Cache.Clear() / clearModelCatalog wipes mid-session.
+const hubBoundURLCacheTTL = 10 * time.Minute
 
 type hubBoundEntry struct {
 	url     string
@@ -646,6 +673,24 @@ var (
 func InvalidateBoundCloudCodeURLCache() {
 	liveHubBoundMu.Lock()
 	clear(liveHubBoundURLs)
+	liveHubBoundMu.Unlock()
+}
+
+// TouchBoundCloudCodeURLCache refreshes boundAt for all live hub PIDs already bound to cloudCodeURL whenever
+// real loopback traffic arrives on ccpaproxy (proving language_server.exe's endpointURL still points to the proxy).
+func TouchBoundCloudCodeURLCache(cloudCodeURL string) {
+	target := strings.TrimRight(strings.TrimSpace(cloudCodeURL), "/")
+	if target == "" {
+		return
+	}
+	now := time.Now()
+	liveHubBoundMu.Lock()
+	for pid, entry := range liveHubBoundURLs {
+		if entry.url == target {
+			entry.boundAt = now
+			liveHubBoundURLs[pid] = entry
+		}
+	}
 	liveHubBoundMu.Unlock()
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -200,6 +201,7 @@ func main() {
 		proxyURL         = flag.String("proxy", "", "Proxy HTTP/HTTPS tùy chọn (VD: http://127.0.0.1:7890)")
 		watchdogMode     = flag.Bool("watchdog", false, "Chế độ nội bộ: tiến trình giám sát tự hồi sinh daemon khi crash")
 		watchdogEnsure   = flag.Bool("watchdog-ensure", false, "Chế độ nội bộ: kiểm tra nhanh <5ms từ Task Scheduler hồi sinh daemon/watchdog")
+		restartDaemon    = flag.Bool("restart", false, "Khởi động lại nóng daemon AGY Auto Switcher trên cổng hiện tại mà không ngắt Antigravity")
 	)
 	flag.Parse()
 
@@ -209,6 +211,14 @@ func main() {
 	}
 
 	selfExe, _ := os.Executable()
+	if *restartDaemon {
+		if err := runRestartDaemonCommand(selfExe, *repoRoot, *port, *elevatedRelaunch); err != nil {
+			fmt.Fprintf(os.Stderr, "[LỖI] Khởi động lại daemon thất bại: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("[OK] Đã khởi động lại nóng AGY Auto Switcher trên cổng %d.\n", *port)
+		return
+	}
 	if *watchdogEnsure {
 		runWatchdogEnsureOnce(selfExe, *repoRoot, *port)
 		return
@@ -363,11 +373,6 @@ func main() {
 		}()
 		if isSupervisedDaemon {
 			_ = lifecycle.ClearUserQuit(logsDir)
-			if changed, aErr := autostartMgr.EnsureEnabled(); aErr != nil {
-				lifeLog.Logf("autostart ensure failed: %v", aErr)
-			} else if changed {
-				lifeLog.Logf("autostart launcher + scheduled tasks (re)registered")
-			}
 		}
 	}
 	fatalExit := func(format string, a ...any) {
@@ -438,10 +443,6 @@ func main() {
 		go superviseWatchdog(watchCtx, selfExe, *repoRoot, *port, lifeLog, 15*time.Second)
 	}
 
-	// Sweep any orphaned legacy onboarding PowerShell watchers immediately on daemon startup (~3.9 GB RAM leak guard).
-	_, _ = switcher.CleanupOrphanOnboardingWatchers()
-
-	_, _ = vStore.SyncExistingAccountsAcrossStores()
 	delTracker := vault.NewDeleteSyncTracker(vStore)
 
 	timelineDirs := guiwatch.DiscoverTimelineDirs(*repoRoot, stores...)
@@ -558,6 +559,12 @@ func main() {
 	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 
 	quitCh := make(chan string, 1)
+	appSrv.SetRestartHandler(func() {
+		select {
+		case quitCh <- "api-restart":
+		default:
+		}
+	})
 	if !*noTray {
 		buildMenuState := func() systray.MenuState {
 			var activeEmail string
@@ -649,18 +656,6 @@ func main() {
 	fmt.Println("  🛡️ Đã bật Safe Idle-Gate & Ưu tiên Quota Tuần cao -> 5h cao!")
 	fmt.Println("======================================================================")
 
-	if !*noBrowser {
-		if *appWindow {
-			if trayMgr != nil && trayMgr.Status().Running {
-				_, _ = trayMgr.ShowWindow()
-			} else {
-				_ = systray.ShowExistingOrLaunch(uiURL, openDesktopAppWindow)
-			}
-		} else {
-			_ = openBrowserURL(uiURL)
-		}
-	}
-
 	uipiHandoffCh := make(chan struct{}, 1)
 	if shouldDaemonCheckUIPI(*port, *importFile, shortLivedCLI) && selfExe != "" && !*elevatedRelaunch && selfRID > 0 && selfRID < switcher.IntegrityRIDHigh {
 		go func() {
@@ -687,11 +682,15 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		relaunchElevated := false
+		keepProxyBoundOnRestart := false
 		select {
 		case s := <-sigCh:
 			lifeLog.Logf("daemon stopping: signal %v (unexpected -> watchdog will recover)", s)
 		case reason := <-quitCh:
-			if shouldMarkUserQuit(reason) {
+			if reason == "api-restart" {
+				keepProxyBoundOnRestart = true
+				lifeLog.Logf("daemon stopping: hot restart requested (%s) -> watchdog will respawn immediately", reason)
+			} else if shouldMarkUserQuit(reason) {
 				_ = lifecycle.MarkUserQuit(logsDir, reason)
 				lifeLog.Logf("daemon stopping: user quit (%s) -> watchdog stands down", reason)
 			} else {
@@ -699,6 +698,7 @@ func main() {
 			}
 		case <-uipiHandoffCh:
 			relaunchElevated = true
+			keepProxyBoundOnRestart = true
 			lifeLog.Logf("daemon stopping: UIPI handoff -> relaunch elevated")
 		}
 		fmt.Println("[INFO] AGY Auto Switcher Pure-Go đang dừng...")
@@ -710,7 +710,7 @@ func main() {
 			15*time.Second,
 			2*time.Second,
 			func(dCtx context.Context) {
-				if swEngine != nil {
+				if swEngine != nil && !keepProxyBoundOnRestart {
 					swEngine.DetachCloudCodeProxy(dCtx)
 				}
 			},
@@ -739,25 +739,77 @@ func main() {
 		}
 	}()
 
-	go func() {
-		// Activate SetCloudCodeURL binding on live language_server hubs strictly after httpSrv begins serving /cloudcode-pa.
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			resp, pErr := http.Get(uiURL + "/api/ui-sync/status")
-			if pErr == nil {
-				_ = resp.Body.Close()
-				break
+	serveErrCh := startHTTPServerBeforeUIAndBackgroundTasks(httpSrv, ln, func() {
+		if !*noBrowser {
+			if *appWindow {
+				if trayMgr != nil && trayMgr.Status().Running {
+					_, _ = trayMgr.ShowWindow()
+				} else {
+					_ = systray.ShowExistingOrLaunch(uiURL, openDesktopAppWindow)
+				}
+			} else {
+				_ = openBrowserURL(uiURL)
 			}
-			time.Sleep(40 * time.Millisecond)
 		}
-		if watchCtx.Err() == nil && swEngine != nil {
-			swEngine.SetProxyEndpointURL(uiURL + ccpaproxy.DefaultMountPrefix)
-		}
-	}()
+		go func() {
+			// Activate SetCloudCodeURL binding on live language_server hubs strictly after httpSrv begins serving /cloudcode-pa.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				resp, pErr := http.Get(uiURL + "/api/ui-sync/status")
+				if pErr == nil {
+					_ = resp.Body.Close()
+					break
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
+			if watchCtx.Err() == nil && swEngine != nil {
+				swEngine.SetProxyEndpointURL(uiURL + ccpaproxy.DefaultMountPrefix)
+			}
+		}()
+		go func() {
+			_, _ = switcher.CleanupOrphanOnboardingWatchers()
+			_, _ = vStore.SyncExistingAccountsAcrossStores()
+			if isSupervisedDaemon {
+				if changed, aErr := autostartMgr.EnsureEnabled(); aErr != nil {
+					if lifeLog != nil {
+						lifeLog.Logf("autostart ensure failed: %v", aErr)
+					}
+				} else if changed && lifeLog != nil {
+					lifeLog.Logf("autostart launcher + scheduled tasks (re)registered")
+				}
+			}
+		}()
+	})
 
-	if serveErr := httpSrv.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {
+	if serveErr := <-serveErrCh; serveErr != nil && serveErr != http.ErrServerClosed {
 		fatalExit("[LỖI] Máy chủ HTTP dừng bất ngờ: %v", serveErr)
 	}
+}
+
+// startHTTPServerBeforeUIAndBackgroundTasks starts httpSrv.Serve(ln) immediately on a dedicated goroutine and waits
+// until the loopback TCP accept loop is responsive before invoking afterServing (such as opening --app-window or
+// running background maintenance), eliminating startup UI hangs and ERR_CONNECTION_REFUSED races.
+func startHTTPServerBeforeUIAndBackgroundTasks(httpSrv *http.Server, ln net.Listener, afterServing func()) <-chan error {
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- httpSrv.Serve(ln)
+	}()
+	if ln != nil {
+		addr := ln.Addr().String()
+		deadline := time.Now().Add(600 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			conn, err := net.DialTimeout("tcp", addr, 80*time.Millisecond)
+			if err == nil {
+				_ = conn.Close()
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if afterServing != nil {
+		afterServing()
+	}
+	return serveErrCh
 }
 
 // gracefulDrainProxyAndServer detaches live language_server SetCloudCodeURL routing back to Google upstream first

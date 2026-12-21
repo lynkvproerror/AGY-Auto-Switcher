@@ -203,7 +203,7 @@ func TestProbeLocalDaemonHTTP_DetectsWedgedStatusEndpointEvenWhenTCPAcceptSuccee
 	}
 }
 
-func TestProbeLocalDaemonHTTP_PrefersFastHealthzAndMaintains25sWedgedPatience(t *testing.T) {
+func TestProbeLocalDaemonHTTP_DetectsWedgedStatusEndpointEvenWhenHealthzStillResponds200(t *testing.T) {
 	wedgedHTTPPatience := defaultWatchdogPollInterval * time.Duration(defaultWedgedHTTPProbeEvery*defaultWedgedHTTPMaxFailures)
 	if wedgedHTTPPatience < 25*time.Second {
 		t.Fatalf("expected wedged HTTP patience >= 25s, got %v", wedgedHTTPPatience)
@@ -215,6 +215,8 @@ func TestProbeLocalDaemonHTTP_PrefersFastHealthzAndMaintains25sWedgedPatience(t 
 		t.Fatalf("expected shouldRunWedgedHTTPProbe(%d) == true", defaultWedgedHTTPProbeEvery)
 	}
 
+	// Exact reproduction of 2026-12-21 port-18990 freeze: /api/healthz answered 200 OK in 30ms
+	// while /api/status was deadlocked forever! Watchdog MUST return false so it recycles the wedged daemon!
 	unblockStatus := make(chan struct{})
 	defer close(unblockStatus)
 	mux := http.NewServeMux()
@@ -236,8 +238,134 @@ func TestProbeLocalDaemonHTTP_PrefersFastHealthzAndMaintains25sWedgedPatience(t 
 	defer srv.Close()
 
 	port := ln.Addr().(*net.TCPAddr).Port
-	if !probeLocalDaemonHTTP(port, 150*time.Millisecond) {
-		t.Fatal("expected probeLocalDaemonHTTP to succeed in <150ms via /api/healthz even while /api/status is waiting on upstream")
+	if probeLocalDaemonHTTP(port, 180*time.Millisecond) {
+		t.Fatal("CRITICAL: probeLocalDaemonHTTP returned true from /api/healthz while /api/status was completely deadlocked!")
 	}
 }
+
+func TestProbeLocalDaemonHTTP_SucceedsWhenStatusRespondsWithinColdCacheWindow(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(40 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"switcher":{"state":"IDLE"}}`))
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	if !probeLocalDaemonHTTP(port, 250*time.Millisecond) {
+		t.Fatal("expected probeLocalDaemonHTTP to succeed when /api/status responds 200 OK within timeout")
+	}
+}
+
+func TestRestartDaemon_PrefersScheduledTaskOutsideJobObjectAndFallsBackToDetachedSpawn(t *testing.T) {
+	// 1. Scheduled task succeeds and resurrects daemon + watchdog outside caller's kill-on-close Job Object:
+	// fallback direct spawner MUST NOT run!
+	var ranTasks []string
+	daemonUp := false
+	watchdogUp := false
+	fallbackDaemonSpawns := 0
+	fallbackWatchdogSpawns := 0
+
+	usedTask, err := launchViaScheduledTaskOrFallback(
+		`\AGY-Auto-Switcher-Watchdog`,
+		400*time.Millisecond,
+		func(tn string) error {
+			ranTasks = append(ranTasks, tn)
+			go func() {
+				time.Sleep(40 * time.Millisecond)
+				daemonUp = true
+				watchdogUp = true
+			}()
+			return nil
+		},
+		func() bool { return daemonUp },
+		func() bool { return watchdogUp },
+		func() error {
+			fallbackDaemonSpawns++
+			return nil
+		},
+		func() {
+			fallbackWatchdogSpawns++
+		},
+	)
+	if err != nil || !usedTask {
+		t.Fatalf("expected scheduled task launch to succeed (usedTask=%v err=%v)", usedTask, err)
+	}
+	if len(ranTasks) != 1 || ranTasks[0] != `\AGY-Auto-Switcher-Watchdog` {
+		t.Fatalf("expected schtasks /Run on \\AGY-Auto-Switcher-Watchdog, got %v", ranTasks)
+	}
+	if fallbackDaemonSpawns != 0 || fallbackWatchdogSpawns != 0 {
+		t.Fatalf("expected 0 fallback spawns when scheduled task resurrected daemon+watchdog, got daemon=%d watchdog=%d", fallbackDaemonSpawns, fallbackWatchdogSpawns)
+	}
+
+	// 2. If scheduled task is unregistered or fails, MUST fall back to direct detached spawn cleanly!
+	daemonUp = false
+	watchdogUp = false
+	usedTask2, err2 := launchViaScheduledTaskOrFallback(
+		`\AGY-Auto-Switcher-Watchdog`,
+		120*time.Millisecond,
+		func(string) error {
+			return fmt.Errorf("ERROR: The system cannot find the file specified")
+		},
+		func() bool { return daemonUp },
+		func() bool { return watchdogUp },
+		func() error {
+			fallbackDaemonSpawns++
+			daemonUp = true
+			return nil
+		},
+		func() {
+			fallbackWatchdogSpawns++
+			watchdogUp = true
+		},
+	)
+	if err2 != nil || usedTask2 {
+		t.Fatalf("expected clean fallback when scheduled task unavailable (usedTask=%v err=%v)", usedTask2, err2)
+	}
+	if fallbackDaemonSpawns != 1 || fallbackWatchdogSpawns != 1 {
+		t.Fatalf("expected fallback to spawn both daemon and watchdog once, got daemon=%d watchdog=%d", fallbackDaemonSpawns, fallbackWatchdogSpawns)
+	}
+}
+
+func TestRestartDaemon_HTTPFirstStartupServesBeforeAppWindowCallback(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"switcher":{"state":"IDLE"}}`))
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	defer srv.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	var windowSawLiveHTTP bool
+	serveErrCh := startHTTPServerBeforeUIAndBackgroundTasks(
+		srv,
+		ln,
+		func() {
+			// Simulates opening --app-window: HTTP /api/status MUST ALREADY respond 200 OK!
+			windowSawLiveHTTP = probeLocalDaemonHTTP(port, 500*time.Millisecond)
+		},
+	)
+	if !windowSawLiveHTTP {
+		t.Fatal("CRITICAL: --app-window callback executed BEFORE http.Server began serving /api/status (causes startup freeze / ERR_CONNECTION_REFUSED)!")
+	}
+	_ = srv.Close()
+	if sErr := <-serveErrCh; sErr != nil && sErr != http.ErrServerClosed {
+		t.Fatalf("unexpected http server error: %v", sErr)
+	}
+}
+
 

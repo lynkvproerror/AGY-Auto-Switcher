@@ -413,3 +413,77 @@ func TestGetWindowTextAndStatus_NeverBlocksOnHungCrossProcessTopLevelWindow(t *t
 		t.Fatalf("expected kernel window title read via InternalGetWindowText, got %q", gotTitle)
 	}
 }
+
+// TestGetWindowTextAndFindWindow_NeverDeadlocksOnEmptyTitleNonPumpingWindowBefore5sHungFlag reproduces the exact
+// Windows 11 WorkerW production deadlock: a foreign top-level window has an EMPTY title (InternalGetWindowText == 0)
+// and immediately freezes its thread WITHOUT pumping messages (< 5s, so Windows IsHungAppWindow STILL returns FALSE!).
+// Previously, getWindowTextNonBlocking fell through to synchronous GetWindowTextLengthW -> cross-process WM_GETTEXTLENGTH,
+// deadlocking winMu, /api/systray/status, /api/status, and the tray icon message loop forever!
+// TestHideShowToggleAndStatus_NeverDeadlocksOnFrozenTargetWindow reproduces the exact live port-18990 freeze where
+// the target Control Center window freezes its UI thread (before IsHungAppWindow turns true) while HideWindow / ShowWindow
+// holds winMu: synchronous ShowWindow / SetWindowPos deadlocked winMu, permanently freezing Status() (/api/status & /api/systray/status)!
+func TestHideShowToggleAndStatus_NeverDeadlocksOnFrozenTargetWindow(t *testing.T) {
+	uniqueTitle := fmt.Sprintf("AGY_Frozen_Target_%d", time.Now().UnixNano())
+	psScript := fmt.Sprintf(`Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class FrozenTargetWin { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr CreateWindowExW(int ex, string cls, string title, int style, int x, int y, int w, int h, IntPtr p, IntPtr m, IntPtr i, IntPtr l); }'; $h = [FrozenTargetWin]::CreateWindowExW(0, 'STATIC', '%s', 0x10CF0000, 0, 0, 140, 80, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero); Write-Output $h.ToInt64(); [Console]::Out.Flush(); Start-Sleep -Seconds 15`, uniqueTitle)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Skipf("powershell unavailable: %v", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	}()
+
+	var hwndInt int64
+	if _, err := fmt.Fscan(stdout, &hwndInt); err != nil || hwndInt == 0 {
+		t.Fatalf("failed reading frozen target HWND: err=%v hwnd=%d", err, hwndInt)
+	}
+
+	mgr := New(Config{
+		Tooltip: "AGY Frozen Target Test",
+		UIURL:   "http://127.0.0.1:18990",
+		WindowMatcher: func(title, _ string) bool {
+			return strings.TrimSpace(title) == uniqueTitle
+		},
+	})
+
+	doneCh := make(chan struct{})
+	go func() {
+		_, _ = mgr.HideWindow()
+		_, _ = mgr.ShowWindow()
+		_ = mgr.Status()
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(450 * time.Millisecond):
+		t.Fatal("CRITICAL DEADLOCK: HideWindow / ShowWindow / Status blocked >450ms on frozen cross-process target HWND (reproducing port 18990 /api/status hang)!")
+	}
+
+	// 2. Also verify Status() NEVER blocks on winMu even when another goroutine holds winMu (e.g. during window launch or Win32 focus transfer)!
+	mgr.winMu.Lock()
+	statusCh := make(chan Status, 1)
+	go func() {
+		statusCh <- mgr.Status()
+	}()
+	select {
+	case st := <-statusCh:
+		mgr.winMu.Unlock()
+		if !st.Supported {
+			t.Fatalf("expected Supported=true while winMu contended, got %+v", st)
+		}
+	case <-time.After(150 * time.Millisecond):
+		mgr.winMu.Unlock()
+		t.Fatal("CRITICAL DEADLOCK: Manager.Status() blocked >150ms waiting on contended winMu (would wedge /api/systray/status and /api/status)!")
+	}
+}
+

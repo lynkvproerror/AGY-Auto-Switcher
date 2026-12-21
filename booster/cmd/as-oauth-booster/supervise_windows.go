@@ -18,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"as-oauth-booster/internal/autostart"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/lifecycle"
 	"as-oauth-booster/internal/switcher"
@@ -28,6 +29,7 @@ const (
 	createNewProcessGroup          = 0x00000200
 	detachedProcess                = 0x00000008
 	createBreakawayFromJob         = 0x01000000
+	createNoWindowWd               = 0x08000000
 	th32csSnapProcessWd            = 0x00000002
 	processTerminateWd             = 0x0001
 	processSyncWd                  = 0x00100000
@@ -142,22 +144,13 @@ func probeLocalDaemonHTTP(port int, timeout time.Duration) bool {
 		Transport: tr,
 		Timeout:   timeout,
 	}
-	for _, path := range []string{"/api/healthz", "/api/status"} {
-		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, path))
-		if err != nil {
-			return false
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return true
-		}
-		if path == "/api/healthz" && resp.StatusCode == http.StatusNotFound {
-			continue
-		}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status", port))
+	if err != nil {
 		return false
 	}
-	return false
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 func terminateWedgedPeerProcesses(selfExe string, selfPID uint32) int {
@@ -341,14 +334,14 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 			if port > 0 {
 				probeTick++
 				if shouldRunWedgedHTTPProbe(probeTick) {
-					if probeLocalDaemonHTTP(port, 2500*time.Millisecond) {
+					if probeLocalDaemonHTTP(port, 4500*time.Millisecond) {
 						httpUnreachableStreak = 0
 						return true
 					}
 					httpUnreachableStreak++
 					if httpUnreachableStreak >= defaultWedgedHTTPMaxFailures {
 						killed := terminateWedgedPeerProcesses(selfExe, selfPID)
-						lg.Logf("daemon mutex held but HTTP http://127.0.0.1:%d/api/healthz hung for %d probes -> terminated %d wedged process(es)", port, httpUnreachableStreak, killed)
+						lg.Logf("daemon mutex held but HTTP http://127.0.0.1:%d/api/status hung for %d probes -> terminated %d wedged process(es)", port, httpUnreachableStreak, killed)
 						httpUnreachableStreak = 0
 						return false
 					}
@@ -370,3 +363,170 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 	})
 	lg.Logf("watchdog exit: %s", res)
 }
+
+// runRestartDaemonCommand recycles a running (or wedged) AGY Auto Switcher daemon + watchdog on port without
+// writing a user-quit marker or detaching Antigravity's Per-Step Proxy, auto-elevating via RelaunchSelfElevated
+// when the caller is Medium-IL and the target daemon runs at High-IL (0x3000).
+func runRestartDaemonCommand(selfExe, repoRoot string, port int, alreadyElevated bool) error {
+	if port <= 0 {
+		port = 18990
+	}
+	logsDir := lifecycleLogsDir(repoRoot)
+	_ = lifecycle.ClearUserQuit(logsDir)
+
+	if !alreadyElevated {
+		tr := &http.Transport{DisableKeepAlives: true}
+		client := &http.Client{Transport: tr, Timeout: 1200 * time.Millisecond}
+		resp, err := client.Post(fmt.Sprintf("http://127.0.0.1:%d/api/daemon/restart", port), "application/json", strings.NewReader("{}"))
+		tr.CloseIdleConnections()
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				deadline := time.Now().Add(8 * time.Second)
+				time.Sleep(450 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if probeLocalDaemonHTTP(port, 2000*time.Millisecond) {
+						return nil
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+			}
+		}
+	}
+
+	selfPID := uint32(os.Getpid())
+	killed := terminateWedgedPeerProcesses(selfExe, selfPID)
+	daemonStillHeld := idlegate.SingletonMutexExists(idlegate.DefaultBoosterSingletonMutexName())
+	if killed == 0 && daemonStillHeld && !alreadyElevated && switcher.CurrentProcessIntegrityRID() < switcher.IntegrityRIDHigh {
+		args := []string{"--restart", "--elevated-relaunch", "--port", strconv.Itoa(port)}
+		if strings.TrimSpace(repoRoot) != "" {
+			args = append(args, "--repo", repoRoot)
+		}
+		if err := switcher.RelaunchSelfElevated(selfExe, args, repoRoot); err != nil {
+			return fmt.Errorf("cannot elevate to restart High-IL daemon: %w", err)
+		}
+		deadline := time.Now().Add(12 * time.Second)
+		time.Sleep(900 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if probeLocalDaemonHTTP(port, 2000*time.Millisecond) {
+				return nil
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return fmt.Errorf("elevated restart did not bring http://127.0.0.1:%d/api/status healthy within 12s", port)
+	}
+
+	waitRelease := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitRelease) && idlegate.SingletonMutexExists(idlegate.DefaultBoosterSingletonMutexName()) {
+		time.Sleep(80 * time.Millisecond)
+	}
+
+	lg := lifecycle.New(logsDir, "restart")
+	usedTask, lErr := launchViaScheduledTaskOrFallback(
+		autostart.DefaultWatchdogTaskName,
+		3500*time.Millisecond,
+		runScheduledTaskWindowless,
+		func() bool { return idlegate.SingletonMutexExists(idlegate.DefaultBoosterSingletonMutexName()) },
+		func() bool { return idlegate.SingletonMutexExists(idlegate.DefaultWatchdogMutexName()) },
+		func() error {
+			pid, sErr := spawnDetached(selfExe, daemonRelaunchArgs(repoRoot, port), repoRoot)
+			if sErr != nil {
+				return sErr
+			}
+			lg.Logf("daemon restarted via detached fallback pid=%d port=%d (terminated=%d)", pid, port, killed)
+			return nil
+		},
+		func() {
+			ensureWatchdogRunning(selfExe, repoRoot, port, lg)
+		},
+	)
+	if lErr != nil {
+		return lErr
+	}
+	if usedTask {
+		lg.Logf("daemon+watchdog restarted via scheduled task %s outside caller job object (port=%d terminated=%d)", autostart.DefaultWatchdogTaskName, port, killed)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if probeLocalDaemonHTTP(port, 2000*time.Millisecond) {
+			return nil
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return fmt.Errorf("restarted daemon on port %d did not answer /api/status within 10s", port)
+}
+
+func runScheduledTaskWindowless(taskName string) error {
+	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	exe := filepath.Join(sysRoot, "System32", "schtasks.exe")
+	if _, err := os.Stat(exe); err != nil {
+		exe = "schtasks.exe"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "/Run", "/TN", taskName)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindowWd,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("schtasks /Run /TN %s: %w (%s)", taskName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// launchViaScheduledTaskOrFallback triggers Windows Task Scheduler (\AGY-Auto-Switcher-Watchdog) first so the
+// resurrected daemon + watchdog run under svchost/Schedule completely outside any caller kill-on-close Job Object
+// (such as IDE run_command shells), falling back to direct detached process creation when unavailable.
+func launchViaScheduledTaskOrFallback(
+	taskName string,
+	waitBudget time.Duration,
+	runTaskFn func(taskName string) error,
+	daemonAlive func() bool,
+	watchdogAlive func() bool,
+	spawnDaemon func() error,
+	spawnWatchdog func(),
+) (bool, error) {
+	if daemonAlive != nil && daemonAlive() {
+		if watchdogAlive != nil && !watchdogAlive() && spawnWatchdog != nil {
+			spawnWatchdog()
+		}
+		return false, nil
+	}
+	if runTaskFn != nil && strings.TrimSpace(taskName) != "" {
+		if err := runTaskFn(taskName); err == nil {
+			if waitBudget <= 0 {
+				waitBudget = 3 * time.Second
+			}
+			deadline := time.Now().Add(waitBudget)
+			for time.Now().Before(deadline) {
+				if daemonAlive != nil && daemonAlive() {
+					wdDeadline := time.Now().Add(250 * time.Millisecond)
+					for watchdogAlive != nil && !watchdogAlive() && time.Now().Before(wdDeadline) {
+						time.Sleep(25 * time.Millisecond)
+					}
+					if watchdogAlive != nil && !watchdogAlive() && spawnWatchdog != nil {
+						spawnWatchdog()
+					}
+					return true, nil
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
+		}
+	}
+	if (daemonAlive == nil || !daemonAlive()) && spawnDaemon != nil {
+		if err := spawnDaemon(); err != nil {
+			return false, err
+		}
+	}
+	if (watchdogAlive == nil || !watchdogAlive()) && spawnWatchdog != nil {
+		spawnWatchdog()
+	}
+	return false, nil
+}
+

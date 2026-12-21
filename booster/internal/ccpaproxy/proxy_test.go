@@ -804,4 +804,144 @@ func TestProxy_PreGenerationTargetValidationAndOnStepIdleBoundary(t *testing.T) 
 	}
 }
 
+func TestProxy_InsufficientAICredits2008_StripRetryAnd400FailoverRescue(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		auth := r.Header.Get("Authorization")
+		bodyStr := string(raw)
+		hasCreditsField := strings.Contains(bodyStr, "enabledCreditTypes") || strings.Contains(bodyStr, "enabled_credit_types")
+
+		mu.Lock()
+		calls = append(calls, auth+"|credits="+strings.ToUpper(map[bool]string{true: "yes", false: "no"}[hasCreditsField]))
+		callIdx := len(calls)
+		mu.Unlock()
+
+		switch {
+		case auth == "Bearer tok-midburn" && hasCreditsField:
+			// Account burned its AI credits below 50 mid-session before RefreshQuotas polled -> Google returns Error 2008 (even on HTTP 400 or 429)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Your AI credits balance is too low to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE","metadata":{"error_number":"2008"}}]}}`))
+		case auth == "Bearer tok-midburn" && !hasCreditsField && callIdx == 2:
+			// First request succeeds on same account once enabledCreditTypes is stripped!
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"rescued\":\"same_account_strip\"}\n\n"))
+		case auth == "Bearer tok-exhausted-2008":
+			// Even with credits stripped (or HTTP 402/400 Error 2008), account has zero subscription quota left -> must failover!
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = w.Write([]byte(`{"error":{"code":402,"reason":"INSUFFICIENT_G1_CREDITS_BALANCE","metadata":{"error_number":"2008"}}}`))
+		case auth == "Bearer tok-backup-pro" && !hasCreditsField:
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"rescued\":\"backup_account_failover\"}\n\n"))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("unexpected call: " + auth + " body=" + bodyStr))
+		}
+	}))
+	defer upstream.Close()
+
+	var stepEvents []string
+	var evMu sync.Mutex
+	var failoverReasons []string
+
+	p := ccpaproxy.New(ccpaproxy.Config{
+		UpstreamBaseURL: upstream.URL,
+		OnGenerationStep: func(email string, modelID string, phase string) {
+			evMu.Lock()
+			stepEvents = append(stepEvents, email+":"+modelID+":"+phase)
+			evMu.Unlock()
+		},
+		FailoverAccount: func(_ context.Context, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
+			mu.Lock()
+			failoverReasons = append(failoverReasons, failedEmail+"|"+reason)
+			mu.Unlock()
+			if failedEmail == "exhausted-2008@example.com" && statusCode == http.StatusTooManyRequests {
+				return ccpaproxy.TargetAccount{
+					Email:             "backup-pro@example.com",
+					AccessToken:       "tok-backup-pro",
+					ProjectID:         "aicode-consumers",
+					Expiry:            time.Now().Add(time.Hour),
+					SuppressAICredits: true,
+				}, true
+			}
+			return ccpaproxy.TargetAccount{}, false
+		},
+	})
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	// Case 1: Target starts with SuppressAICredits=false (had >=50 credits earlier), hits Error 2008 mid-session -> strips & retries on SAME account!
+	p.SetTarget(ccpaproxy.TargetAccount{
+		Email:             "midburn@example.com",
+		AccessToken:       "tok-midburn",
+		ProjectID:         "aicode-consumers",
+		Expiry:            time.Now().Add(time.Hour),
+		SuppressAICredits: false,
+	})
+	resp1, err := http.Post(
+		proxySrv.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse",
+		"application/json",
+		strings.NewReader(`{"project":"old-proj","model":"gemini-4-carbon-high","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"enabled_credit_types":["GOOGLE_ONE_AI"],"contents":[]}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || !strings.Contains(string(b1), "same_account_strip") {
+		t.Fatalf("expected same-account strip retry to rescue Error 2008 with 200 OK, got status=%d body=%s", resp1.StatusCode, string(b1))
+	}
+	curAfter1, _ := p.CurrentTarget()
+	if !curAfter1.SuppressAICredits {
+		t.Fatalf("expected SuppressAICredits to flip to true after Error 2008, got %+v", curAfter1)
+	}
+
+	// Case 2: Target already has SuppressAICredits=true and still receives HTTP 402 INSUFFICIENT_G1_CREDITS_BALANCE -> fails over to backup-pro!
+	p.SetTarget(ccpaproxy.TargetAccount{
+		Email:             "exhausted-2008@example.com",
+		AccessToken:       "tok-exhausted-2008",
+		ProjectID:         "aicode-consumers",
+		Expiry:            time.Now().Add(time.Hour),
+		SuppressAICredits: true,
+	})
+	resp2, err := http.Post(
+		proxySrv.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse",
+		"application/json",
+		strings.NewReader(`{"project":"old-proj","model":"gemini-4-carbon-high","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[]}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(b2), "backup_account_failover") {
+		t.Fatalf("expected Error 2008 failover rescue to return 200 OK from backup account, got status=%d body=%s", resp2.StatusCode, string(b2))
+	}
+
+	evMu.Lock()
+	gotEvents := append([]string(nil), stepEvents...)
+	evMu.Unlock()
+	if len(gotEvents) < 4 {
+		t.Fatalf("expected OnGenerationStep start+done events for both generation steps, got %v", gotEvents)
+	}
+	hasDone := false
+	for _, ev := range gotEvents {
+		if strings.HasSuffix(ev, ":gemini-4-carbon-high:done") {
+			hasDone = true
+		}
+	}
+	if !hasDone {
+		t.Fatalf("expected OnGenerationStep done event with modelID, got %v", gotEvents)
+	}
+}
+
+
 

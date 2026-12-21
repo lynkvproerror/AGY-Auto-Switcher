@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -44,6 +45,7 @@ var (
 	procDispatchMessageW           = user32.NewProc("DispatchMessageW")
 	procPostMessageW               = user32.NewProc("PostMessageW")
 	procSendMessageW               = user32.NewProc("SendMessageW")
+	procSendMessageTimeoutW        = user32.NewProc("SendMessageTimeoutW")
 	procPostQuitMessage            = user32.NewProc("PostQuitMessage")
 	procRegisterWindowMessageW     = user32.NewProc("RegisterWindowMessageW")
 	procGetSystemMetrics           = user32.NewProc("GetSystemMetrics")
@@ -60,6 +62,7 @@ var (
 	procBringWindowToTop           = user32.NewProc("BringWindowToTop")
 	procSetWindowPos               = user32.NewProc("SetWindowPos")
 	procShowWindow                 = user32.NewProc("ShowWindow")
+	procShowWindowAsync            = user32.NewProc("ShowWindowAsync")
 	procIsWindow                   = user32.NewProc("IsWindow")
 	procIsWindowVisible            = user32.NewProc("IsWindowVisible")
 	procIsIconic                   = user32.NewProc("IsIconic")
@@ -149,9 +152,14 @@ const (
 	tpmNoNotify    = 0x0080
 	tpmReturnCmd   = 0x0100
 
-	swpNoSize     = 0x0001
-	swpNoMove     = 0x0002
-	swpShowWindow = 0x0040
+	swpNoSize         = 0x0001
+	swpNoMove         = 0x0002
+	swpShowWindow     = 0x0040
+	swpAsyncWindowPos = 0x4000
+
+	wmGetText       = 0x000D
+	smtoBlock       = 0x0001
+	smtoAbortIfHung = 0x0002
 
 	errorClassAlreadyExists = syscall.Errno(1410)
 
@@ -282,28 +290,38 @@ func getWindowTextNonBlocking(hwnd uintptr) string {
 	}
 	// InternalGetWindowText copies tagWND.strName directly from the Win32 kernel window object without
 	// sending cross-process WM_GETTEXT messages, so it never deadlocks on hung/suspended foreign HWNDs.
+	// When n == 0, the kernel window title is genuinely empty — NEVER fall through to synchronous
+	// GetWindowTextLengthW/GetWindowTextW (which sends blocking cross-process WM_GETTEXTLENGTH).
 	if procInternalGetWindowText.Find() == nil {
 		var kbuf [512]uint16
 		n, _, _ := procInternalGetWindowText.Call(hwnd, uintptr(unsafe.Pointer(&kbuf[0])), uintptr(len(kbuf)))
 		if n > 0 && int(n) < len(kbuf) {
 			return syscall.UTF16ToString(kbuf[:n])
 		}
+		return ""
 	}
 	if procIsHungAppWindow.Find() == nil {
 		if hung, _, _ := procIsHungAppWindow.Call(hwnd); hung != 0 {
 			return ""
 		}
 	}
-	length, _, _ := procGetWindowTextLengthW.Call(hwnd)
-	if length == 0 || length > 4096 {
-		return ""
+	if procSendMessageTimeoutW.Find() == nil {
+		var buf [512]uint16
+		var copied uintptr
+		ok, _, _ := procSendMessageTimeoutW.Call(
+			hwnd,
+			wmGetText,
+			uintptr(len(buf)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(smtoBlock|smtoAbortIfHung),
+			80,
+			uintptr(unsafe.Pointer(&copied)),
+		)
+		if ok != 0 && copied > 0 && int(copied) < len(buf) {
+			return syscall.UTF16ToString(buf[:copied])
+		}
 	}
-	buf := make([]uint16, length+1)
-	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), length+1)
-	if n == 0 {
-		return ""
-	}
-	return syscall.UTF16ToString(buf[:n])
+	return ""
 }
 
 func getWindowText(hwnd uintptr) string {
@@ -413,24 +431,42 @@ func findMatchingTopLevelWindow(matcher WindowMatcherFunc) uintptr {
 	return matchedAny
 }
 
+func showWindowBoundedWait(hwnd uintptr, cmd uintptr, wantVisible bool, maxWait time.Duration) {
+	if hwnd == 0 {
+		return
+	}
+	if procShowWindowAsync.Find() == nil {
+		_, _, _ = procShowWindowAsync.Call(hwnd, cmd)
+		deadline := time.Now().Add(maxWait)
+		for time.Now().Before(deadline) {
+			curVis := isWindowVisible(hwnd) && !isWindowMinimized(hwnd)
+			if curVis == wantVisible {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return
+	}
+	_, _, _ = procShowWindow.Call(hwnd, cmd)
+}
+
 func bringWindowToFront(hwnd uintptr) {
 	if !isWindowValid(hwnd) {
 		return
 	}
 	if !isWindowVisible(hwnd) {
-		_, _, _ = procShowWindow.Call(hwnd, swShow)
+		showWindowBoundedWait(hwnd, swShow, true, 60*time.Millisecond)
 	}
 	if isWindowMinimized(hwnd) {
-		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+		showWindowBoundedWait(hwnd, swRestore, true, 60*time.Millisecond)
 	}
 	const (
 		hwndTopMost   = ^uintptr(0)
 		hwndNoTopMost = ^uintptr(1)
-		flags         = uintptr(swpNoMove | swpNoSize | swpShowWindow)
+		flags         = uintptr(swpNoMove | swpNoSize | swpShowWindow | swpAsyncWindowPos)
 	)
 	_, _, _ = procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, flags)
 	_, _, _ = procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, flags)
-	_, _, _ = procBringWindowToTop.Call(hwnd)
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 }
 
@@ -636,6 +672,9 @@ type Manager struct {
 	lastLaunchAt      time.Time
 	lastClickToggleAt time.Time
 	ignoreNextLBtnUp  bool
+	lastWinExists     atomic.Bool
+	lastWinVisible    atomic.Bool
+	pendingHideTarget atomic.Uintptr
 }
 
 // New creates a Pure-Go Windows System Tray & Window Toggle manager.
@@ -1040,6 +1079,8 @@ func (m *Manager) syncTaskbarPromotionAsync(targetHWND uintptr) {
 }
 
 // Status returns the current tray status and live visibility of the Control Center window.
+// Uses TryLock on winMu with atomic last-known window visibility fallback so HTTP /api/systray/status
+// and /api/status NEVER stall even if a tray action currently holds winMu.
 func (m *Manager) Status() Status {
 	m.mu.Lock()
 	running := m.running
@@ -1047,11 +1088,21 @@ func (m *Manager) Status() Status {
 	iconProm := m.iconPromoted
 	m.mu.Unlock()
 
-	m.winMu.Lock()
-	target := m.resolveTargetHWNDLocked()
-	exists := target != 0
-	visible := exists && isWindowVisible(target) && !isWindowMinimized(target)
-	m.winMu.Unlock()
+	exists := m.lastWinExists.Load()
+	visible := m.lastWinVisible.Load()
+	if m.winMu.TryLock() {
+		target := m.resolveTargetHWNDLocked()
+		exists = target != 0
+		visible = exists && isWindowVisible(target) && !isWindowMinimized(target)
+		if visible && m.pendingHideTarget.Load() == target {
+			visible = false
+		} else if !visible && m.pendingHideTarget.Load() == target {
+			m.pendingHideTarget.Store(0)
+		}
+		m.lastWinExists.Store(exists)
+		m.lastWinVisible.Store(visible)
+		m.winMu.Unlock()
+	}
 
 	return Status{
 		Supported:      true,
@@ -1068,8 +1119,11 @@ func (m *Manager) ShowWindow() (bool, error) {
 	m.winMu.Lock()
 	target := m.resolveTargetHWNDLocked()
 	if target != 0 {
-		bringWindowToFront(target)
+		m.pendingHideTarget.Store(0)
+		m.lastWinExists.Store(true)
+		m.lastWinVisible.Store(true)
 		m.winMu.Unlock()
+		bringWindowToFront(target)
 		return true, nil
 	}
 
@@ -1096,8 +1150,10 @@ func (m *Manager) ShowWindow() (bool, error) {
 			m.winMu.Lock()
 			hwnd := m.resolveTargetHWNDLocked()
 			if hwnd != 0 {
-				bringWindowToFront(hwnd)
+				m.lastWinExists.Store(true)
+				m.lastWinVisible.Store(true)
 				m.winMu.Unlock()
+				bringWindowToFront(hwnd)
 				return
 			}
 			m.winMu.Unlock()
@@ -1109,14 +1165,23 @@ func (m *Manager) ShowWindow() (bool, error) {
 // HideWindow hides the Control Center --app window cleanly into the system tray without terminating the app.
 func (m *Manager) HideWindow() (bool, error) {
 	m.winMu.Lock()
-	defer m.winMu.Unlock()
-
 	target := m.resolveTargetHWNDLocked()
 	if target == 0 {
+		m.lastWinExists.Store(false)
+		m.lastWinVisible.Store(false)
+		m.winMu.Unlock()
 		return false, nil
 	}
-	if isWindowVisible(target) {
-		_, _, _ = procShowWindow.Call(target, swHide)
+	wasVis := isWindowVisible(target)
+	m.pendingHideTarget.Store(target)
+	m.lastWinExists.Store(true)
+	m.lastWinVisible.Store(false)
+	m.winMu.Unlock()
+	if wasVis {
+		showWindowBoundedWait(target, swHide, false, 60*time.Millisecond)
+		if !isWindowVisible(target) {
+			m.pendingHideTarget.CompareAndSwap(target, 0)
+		}
 	}
 	return true, nil
 }
@@ -1125,14 +1190,23 @@ func (m *Manager) HideWindow() (bool, error) {
 func (m *Manager) ToggleWindow() (bool, error) {
 	m.winMu.Lock()
 	target := m.resolveTargetHWNDLocked()
-	if target != 0 && isWindowVisible(target) && !isWindowMinimized(target) {
-		_, _, _ = procShowWindow.Call(target, swHide)
+	if target != 0 && isWindowVisible(target) && !isWindowMinimized(target) && m.pendingHideTarget.Load() != target {
+		m.pendingHideTarget.Store(target)
+		m.lastWinExists.Store(true)
+		m.lastWinVisible.Store(false)
 		m.winMu.Unlock()
+		showWindowBoundedWait(target, swHide, false, 60*time.Millisecond)
+		if !isWindowVisible(target) {
+			m.pendingHideTarget.CompareAndSwap(target, 0)
+		}
 		return false, nil
 	}
 	if target != 0 {
-		bringWindowToFront(target)
+		m.pendingHideTarget.Store(0)
+		m.lastWinExists.Store(true)
+		m.lastWinVisible.Store(true)
 		m.winMu.Unlock()
+		bringWindowToFront(target)
 		return true, nil
 	}
 	m.winMu.Unlock()
@@ -1169,12 +1243,14 @@ func (m *Manager) Close() error {
 	done := m.doneCh
 	m.mu.Unlock()
 
-	// Ensure a hidden (SW_HIDE) app window is never orphaned invisibly when the tray exits
+	// Ensure a hidden (SW_HIDE) app window (or one mid-async-hide) is never orphaned invisibly when the tray exits
 	m.winMu.Lock()
 	target := m.resolveTargetHWNDLocked()
 	m.cachedTargetHWND = 0
 	m.winMu.Unlock()
-	if target != 0 && isWindowValid(target) && !isWindowVisible(target) {
+	wasHidden := !isWindowVisible(target) || m.pendingHideTarget.Load() == target || !m.lastWinVisible.Load()
+	m.pendingHideTarget.Store(0)
+	if target != 0 && isWindowValid(target) && wasHidden {
 		_, _, _ = procPostMessageW.Call(target, wmClose, 0, 0)
 	}
 
@@ -1347,7 +1423,9 @@ func (m *Manager) closeHiddenOrphanAppWindow() {
 	target := m.resolveTargetHWNDLocked()
 	m.cachedTargetHWND = 0
 	m.winMu.Unlock()
-	if target != 0 && isWindowValid(target) && !isWindowVisible(target) {
+	wasHidden := !isWindowVisible(target) || m.pendingHideTarget.Load() == target || !m.lastWinVisible.Load()
+	m.pendingHideTarget.Store(0)
+	if target != 0 && isWindowValid(target) && wasHidden {
 		_, _, _ = procPostMessageW.Call(target, wmClose, 0, 0)
 	}
 }

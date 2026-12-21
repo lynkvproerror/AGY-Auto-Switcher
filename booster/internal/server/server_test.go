@@ -4592,6 +4592,266 @@ func TestServer_HealthzFastLivenessAndDeduplicatedStatusQuery(t *testing.T) {
 	}
 }
 
+type deadlockedTrayStub struct {
+	blockCh chan struct{}
+}
+
+func (d *deadlockedTrayStub) Status() systray.Status {
+	<-d.blockCh
+	return systray.Status{Supported: true, Running: true}
+}
+func (d *deadlockedTrayStub) ShowWindow() (bool, error)   { return false, nil }
+func (d *deadlockedTrayStub) HideWindow() (bool, error)   { return false, nil }
+func (d *deadlockedTrayStub) ToggleWindow() (bool, error) { return false, nil }
+
+func TestServer_StatusNeverHangsOnWedgedSystrayAndDaemonRestartEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "resilient@example.com", AccessToken: "tok-resilient", RefreshToken: "rt-resilient",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", ProjectID: "aicode-consumers", Status: "on",
+	})
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		HotSwapLS:        func(_ context.Context, target string) (string, bool, error) { return target, true, nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "resilient@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+
+	unblockTray := make(chan struct{})
+	defer close(unblockTray)
+
+	var restartTriggered atomic.Int32
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetSystrayController(&deadlockedTrayStub{blockCh: unblockTray})
+	appSrv.SetRestartHandler(func() {
+		restartTriggered.Add(1)
+	})
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. Even if systrayCtrl.Status() is completely deadlocked, GET /api/status MUST return 200 OK in <900ms!
+	client := &http.Client{Timeout: 1200 * time.Millisecond}
+	t0 := time.Now()
+	stResp, err := client.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("CRITICAL: GET /api/status hung when systray controller blocked: %v", err)
+	}
+	stBody, _ := io.ReadAll(stResp.Body)
+	_ = stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK || !strings.Contains(string(stBody), "resilient@example.com") {
+		t.Fatalf("expected /api/status 200 OK with resilient@example.com, got status=%d body=%s", stResp.StatusCode, string(stBody))
+	}
+	if elapsed := time.Since(t0); elapsed > 900*time.Millisecond {
+		t.Fatalf("expected /api/status bounded timeout isolation <900ms, took %v", elapsed)
+	}
+
+	// 2. POST /api/daemon/restart triggers SetRestartHandler cleanly
+	rResp, rErr := client.Post(ts.URL+"/api/daemon/restart", "application/json", strings.NewReader(`{}`))
+	if rErr != nil {
+		t.Fatalf("POST /api/daemon/restart failed: %v", rErr)
+	}
+	_ = rResp.Body.Close()
+	if rResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /api/daemon/restart 200 OK, got %d", rResp.StatusCode)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && restartTriggered.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if restartTriggered.Load() != 1 {
+		t.Fatalf("expected SetRestartHandler invoked once, got %d", restartTriggered.Load())
+	}
+}
+
+func TestServer_StatusCreditsStatusReflectsEffectiveDeferredProxyAccount(t *testing.T) {
+	now := time.Now().UTC()
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"ais0861241406@gmail.com", "olflinhvan@gmail.com"} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + em, RefreshToken: "rt-" + em,
+			Expiry: now.Add(time.Hour), Tier: "PRO", ProjectID: "aicode-consumers", Status: "on",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	proxy5hReset := now.Add(3*time.Hour + 50*time.Minute).Truncate(time.Second).Format(time.RFC3339)
+	wkReset := now.Add(96 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{
+		Email: "olflinhvan@gmail.com", Tier: "PRO", TierVerified: true, ProjectID: "aicode-consumers",
+		WeeklyFraction: 0.67, FiveHourFraction: 0.64, WeeklyReset: wkReset, FiveHourReset: proxy5hReset,
+	})
+
+	det := idlegate.NewDetector(
+		idlegate.WithProcessScanner(func() ([]idlegate.ProcessInfo, error) { return nil, nil }),
+		idlegate.WithDetailedTurnQuerier(func(time.Time) (int, int, string, error) {
+			return 2, 0, idlegate.TurnSourceLanguageServerRPC, nil
+		}),
+	)
+	gate, err := idlegate.NewGate(det, idlegate.GateConfig{
+		MutexName:       fmt.Sprintf(`Local\ASServerDeferredCredits_%d`, time.Now().UnixNano()),
+		Enabled:         true,
+		ReleaseDebounce: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.EvaluateOnce()
+
+	rawQuerier := func() *idlegate.UserQuotaCreditsSummary {
+		return &idlegate.UserQuotaCreditsSummary{
+			Email:                     "ais0861241406@gmail.com",
+			ActiveModelID:             "MODEL_PLACEHOLDER_M532",
+			ActiveModelLabel:          "Gemini Neon (High)",
+			ActiveModelPool:           "gemini",
+			ActiveModelFraction:       0.49,
+			ActiveModelResetTime:      proxy5hReset,
+			HasActiveModelQuota:       true,
+			GeminiMinFraction:         0.49,
+			HasGeminiQuota:            true,
+			GeminiFiveHourMinFraction: 0.49,
+			HasGeminiFiveHourQuota:    true,
+			MinModelFraction:          0.49,
+			HasModelQuota:             true,
+		}
+	}
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:                 vStore,
+		Config:                cfgStore,
+		Quotas:                qs,
+		IdleGate:              gate,
+		WriteCredentials:      func(vault.StoredCredential) error { return nil },
+		BindCloudCodeURL:      func(context.Context, string) ([]uint32, error) { return []uint32{28116}, nil },
+		ForceBindCloudCodeURL: func(context.Context, string) ([]uint32, error) { return []uint32{28116}, nil },
+		QueryActiveSummary:    rawQuerier,
+	})
+	_ = eng.AttachNewCloudCodeProxy("http://127.0.0.1:1")
+	eng.SetProxyEndpointURL("http://127.0.0.1:18990/cloudcode-pa")
+
+	if _, _, err := eng.QueueOrExecuteManualSwitch(context.Background(), "olflinhvan@gmail.com", switcher.ManualSwitchOptions{}, 30*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetCreditsQuerier(rawQuerier)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		CreditsStatus *idlegate.UserQuotaCreditsSummary `json:"credits_status"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	_ = resp.Body.Close()
+
+	if payload.CreditsStatus == nil {
+		t.Fatal("expected non-nil credits_status in /api/status")
+	}
+	if payload.CreditsStatus.Email != "olflinhvan@gmail.com" {
+		t.Fatalf("expected credits_status.email to reflect active deferred proxy account olflinhvan@gmail.com (not stale ais0861241406@gmail.com), got %q", payload.CreditsStatus.Email)
+	}
+	if payload.CreditsStatus.GeminiFiveHourMinFraction > 0.50 {
+		t.Fatalf("expected credits_status 5h fraction clamped to live 49%% from GetUserStatus, got %.4f", payload.CreditsStatus.GeminiFiveHourMinFraction)
+	}
+}
+
+func TestServer_StatusNeverBlocksOnSlowGetUserStatusRPC(t *testing.T) {
+	now := time.Now().UTC()
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "linh25002@gmail.com", AccessToken: "tok-linh", RefreshToken: "rt-linh",
+		Expiry: now.Add(time.Hour), Tier: "PRO", ProjectID: "aicode-consumers", Status: "on",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{
+		Email: "linh25002@gmail.com", Tier: "PRO", TierVerified: true, ProjectID: "aicode-consumers",
+		WeeklyFraction: 0.72, FiveHourFraction: 0.84,
+		WeeklyReset: now.Add(96 * time.Hour).Format(time.RFC3339), FiveHourReset: now.Add(4 * time.Hour).Format(time.RFC3339),
+	})
+
+	blockSummary := make(chan struct{})
+	var unblockOnce sync.Once
+	unblockSummary := func() {
+		unblockOnce.Do(func() { close(blockSummary) })
+	}
+	defer unblockSummary()
+
+	slowQuerier := func() *idlegate.UserQuotaCreditsSummary {
+		<-blockSummary
+		return &idlegate.UserQuotaCreditsSummary{Email: "linh25002@gmail.com", ActiveModelPool: "gemini"}
+	}
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:              vStore,
+		Config:             cfgStore,
+		Quotas:             qs,
+		WriteCredentials:   func(vault.StoredCredential) error { return nil },
+		ReadStoredEmail:    func() string { return "linh25002@gmail.com" },
+		QueryActiveSummary: slowQuerier,
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetCreditsQuerier(slowQuerier)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// Even when language_server.exe GetUserStatus takes 3.5s-4.5s (cold cache right after SetCloudCodeURL resetCaches),
+	// GET /api/status MUST return 200 OK in < 850ms using cached/synthesized summary instead of stalling UI or deploy probes!
+	client := &http.Client{Timeout: 1100 * time.Millisecond}
+	t0 := time.Now()
+	resp, err := client.Get(ts.URL + "/api/status")
+	if err != nil {
+		unblockSummary()
+		t.Fatalf("CRITICAL: GET /api/status stalled on slow GetUserStatus RPC: %v", err)
+	}
+	var payload struct {
+		CreditsStatus *idlegate.UserQuotaCreditsSummary `json:"credits_status"`
+		Switcher      *switcher.EngineStatus            `json:"switcher"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	_ = resp.Body.Close()
+
+	if elapsed := time.Since(t0); elapsed > 850*time.Millisecond {
+		t.Fatalf("expected /api/status < 850ms even on wedged GetUserStatus RPC, took %v", elapsed)
+	}
+	if payload.Switcher == nil || payload.Switcher.ActiveEmail != "linh25002@gmail.com" {
+		t.Fatalf("expected fallback active_email=linh25002@gmail.com while RPC slow, got %+v", payload.Switcher)
+	}
+	if payload.CreditsStatus == nil || payload.CreditsStatus.Email != "linh25002@gmail.com" {
+		t.Fatalf("expected synthesized credits_status for linh25002@gmail.com while RPC slow, got %+v", payload.CreditsStatus)
+	}
+}
+
+
+
 
 
 

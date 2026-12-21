@@ -50,6 +50,8 @@ type Config struct {
 	FailoverAccount          func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
 	ValidateGenerationTarget func(ctx context.Context, target TargetAccount, modelID string) (reason string, ok bool)
 	OnStepIdle               func()
+	OnGenerationStep         func(email string, modelID string, phase string)
+	OnActivity               func()
 }
 
 // Stats exposes live per-step proxy telemetry for /api/status observability.
@@ -71,6 +73,8 @@ type Proxy struct {
 	failoverAccount          func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
 	validateGenerationTarget func(ctx context.Context, target TargetAccount, modelID string) (string, bool)
 	onStepIdle               atomic.Pointer[func()]
+	onGenerationStep         atomic.Pointer[func(email string, modelID string, phase string)]
+	onActivity               atomic.Pointer[func()]
 
 	target               atomic.Pointer[TargetAccount]
 	forwardedSteps       atomic.Uint64
@@ -79,6 +83,9 @@ type Proxy struct {
 	inFlightMu           sync.Mutex
 	inFlightCount        int64
 	inFlightZeroCh       chan struct{}
+	catalogMu            sync.Mutex
+	catalogInFlight      int64
+	catalogZeroCh        chan struct{}
 }
 
 // New constructs a loopback CCPA reverse proxy ready to mount on the daemon HTTP mux.
@@ -117,7 +124,26 @@ func New(cfg Config) *Proxy {
 	if cfg.OnStepIdle != nil {
 		p.SetOnStepIdle(cfg.OnStepIdle)
 	}
+	if cfg.OnGenerationStep != nil {
+		p.SetOnGenerationStep(cfg.OnGenerationStep)
+	}
+	if cfg.OnActivity != nil {
+		p.SetOnActivity(cfg.OnActivity)
+	}
 	return p
+}
+
+// SetOnActivity registers a lightweight callback invoked whenever loopback traffic arrives on /cloudcode-pa.
+func (p *Proxy) SetOnActivity(fn func()) {
+	if p == nil {
+		return
+	}
+	if fn == nil {
+		p.onActivity.Store(nil)
+		return
+	}
+	cb := fn
+	p.onActivity.Store(&cb)
 }
 
 // SetOnStepIdle registers a non-blocking callback invoked whenever InFlightSteps transitions from >0 down to 0.
@@ -131,6 +157,59 @@ func (p *Proxy) SetOnStepIdle(fn func()) {
 	}
 	cb := fn
 	p.onStepIdle.Store(&cb)
+}
+
+// SetOnGenerationStep registers a callback invoked on generation step lifecycle ("start" and "done") for real-time quota sync.
+func (p *Proxy) SetOnGenerationStep(fn func(email string, modelID string, phase string)) {
+	if p == nil {
+		return
+	}
+	if fn == nil {
+		p.onGenerationStep.Store(nil)
+		return
+	}
+	cb := fn
+	p.onGenerationStep.Store(&cb)
+}
+
+func (p *Proxy) emitGenerationStep(email string, modelID string, phase string) {
+	if p == nil {
+		return
+	}
+	cbPtr := p.onGenerationStep.Load()
+	if cbPtr == nil || *cbPtr == nil {
+		return
+	}
+	(*cbPtr)(strings.ToLower(strings.TrimSpace(email)), strings.TrimSpace(modelID), phase)
+}
+
+// UpdateTargetCreditsPolicyIfEmail atomically updates SuppressAICredits (and ProjectID if non-empty) when email is still the active proxy target.
+func (p *Proxy) UpdateTargetCreditsPolicyIfEmail(email string, projectID string, suppressAICredits bool) bool {
+	if p == nil {
+		return false
+	}
+	want := strings.ToLower(strings.TrimSpace(email))
+	if want == "" {
+		return false
+	}
+	for {
+		cur := p.target.Load()
+		if cur == nil || !strings.EqualFold(strings.TrimSpace(cur.Email), want) {
+			return false
+		}
+		next := *cur
+		proj := strings.TrimSpace(projectID)
+		if proj != "" {
+			next.ProjectID = proj
+		}
+		next.SuppressAICredits = suppressAICredits
+		if next.ProjectID == cur.ProjectID && next.SuppressAICredits == cur.SuppressAICredits {
+			return true
+		}
+		if p.target.CompareAndSwap(cur, &next) {
+			return true
+		}
+	}
 }
 
 // SetTarget atomically swaps the account stamped onto all subsequent CCPA HTTP steps (0ms, zero effect on in-flight SSE streams).
@@ -255,6 +334,59 @@ func (p *Proxy) WaitInFlight(ctx context.Context) bool {
 		return true
 	case <-ctx.Done():
 		return p.InFlightSteps() <= 0
+	}
+}
+
+// InFlightCatalogFetches returns the number of active :loadCodeAssist or :fetchAvailableModels requests in flight.
+func (p *Proxy) InFlightCatalogFetches() int64 {
+	if p == nil {
+		return 0
+	}
+	p.catalogMu.Lock()
+	n := p.catalogInFlight
+	p.catalogMu.Unlock()
+	return n
+}
+
+func (p *Proxy) beginCatalogFetch() {
+	p.catalogMu.Lock()
+	if p.catalogInFlight == 0 {
+		p.catalogZeroCh = make(chan struct{})
+	}
+	p.catalogInFlight++
+	p.catalogMu.Unlock()
+}
+
+func (p *Proxy) endCatalogFetch() {
+	p.catalogMu.Lock()
+	if p.catalogInFlight > 0 {
+		p.catalogInFlight--
+		if p.catalogInFlight == 0 && p.catalogZeroCh != nil {
+			close(p.catalogZeroCh)
+			p.catalogZeroCh = nil
+		}
+	}
+	p.catalogMu.Unlock()
+}
+
+// WaitCatalogIdle blocks until all active :loadCodeAssist and :fetchAvailableModels requests finish or ctx expires.
+func (p *Proxy) WaitCatalogIdle(ctx context.Context) bool {
+	if p == nil {
+		return true
+	}
+	p.catalogMu.Lock()
+	if p.catalogInFlight <= 0 || p.catalogZeroCh == nil {
+		p.catalogMu.Unlock()
+		return true
+	}
+	ch := p.catalogZeroCh
+	p.catalogMu.Unlock()
+
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return p.InFlightCatalogFetches() <= 0
 	}
 }
 
@@ -383,6 +515,24 @@ func RewriteEnvelopeForTarget(rawBody []byte, isGzip bool, targetProject string,
 				changed = true
 			}
 		}
+		if reqRaw, hasReq := top["request"]; hasReq && (bytes.Contains(reqRaw, []byte("enabledCreditTypes")) || bytes.Contains(reqRaw, []byte("enabled_credit_types"))) {
+			var reqMap map[string]json.RawMessage
+			if json.Unmarshal(reqRaw, &reqMap) == nil && reqMap != nil {
+				reqChanged := false
+				for _, k := range []string{"enabledCreditTypes", "enabled_credit_types"} {
+					if _, hasCT := reqMap[k]; hasCT {
+						delete(reqMap, k)
+						reqChanged = true
+					}
+				}
+				if reqChanged {
+					if encReq, mErr := json.Marshal(reqMap); mErr == nil {
+						top["request"] = encReq
+						changed = true
+					}
+				}
+			}
+		}
 	}
 	if !changed {
 		return rawBody, isGzip
@@ -452,13 +602,52 @@ func (p *Proxy) prepareFreshTarget(ctx context.Context, cur TargetAccount, tried
 	return cur
 }
 
-// ServeHTTP forwards loopback Cloud Code PA requests to upstream with per-step credential stamping and 401/429 auto-rescue.
+func isInsufficientAICreditsErrorPayload(statusCode int, body []byte) bool {
+	switch statusCode {
+	case http.StatusBadRequest, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+	default:
+		return false
+	}
+	if len(body) == 0 {
+		return false
+	}
+	up := strings.ToUpper(string(body))
+	if strings.Contains(up, "INSUFFICIENT_G1_CREDITS_BALANCE") ||
+		strings.Contains(up, "AI CREDITS BALANCE IS TOO LOW") {
+		return true
+	}
+	return strings.Contains(up, `"ERROR_NUMBER"`) && strings.Contains(up, `"2008"`) && strings.Contains(up, "CREDITS")
+}
+
+func peekResponseBody(resp *http.Response, maxBytes int64) []byte {
+	if resp == nil || resp.Body == nil || maxBytes <= 0 {
+		return nil
+	}
+	orig := resp.Body
+	chunk, _ := io.ReadAll(io.LimitReader(orig, maxBytes))
+	if len(chunk) == 0 {
+		return nil
+	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{
+		Reader: io.MultiReader(bytes.NewReader(chunk), orig),
+		Closer: orig,
+	}
+	return chunk
+}
+
+// ServeHTTP forwards loopback Cloud Code PA requests to upstream with per-step credential stamping and 401/429/2008 auto-rescue.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !isLoopbackRemoteAddr(r.RemoteAddr) {
 		http.Error(w, "forbidden: loopback only", http.StatusForbidden)
 		return
 	}
 	p.lastActivityUnixNano.Store(time.Now().UnixNano())
+	if cb := p.onActivity.Load(); cb != nil && *cb != nil {
+		(*cb)()
+	}
 	p.beginInFlight()
 	defer p.endInFlight()
 
@@ -486,6 +675,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	origIsGzip := strings.Contains(strings.ToLower(r.Header.Get("Content-Encoding")), "gzip")
 	isLoadCA := strings.Contains(subPath, ":loadCodeAssist")
+	isCatalogFetch := isLoadCA || strings.Contains(subPath, ":fetchAvailableModels")
+	if isCatalogFetch {
+		p.beginCatalogFetch()
+		defer p.endCatalogFetch()
+	}
 	isGeneration := strings.Contains(subPath, ":streamGenerateContent") || strings.Contains(subPath, ":generateContent")
 	reqModelID := ""
 	if isGeneration {
@@ -499,6 +693,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	refreshedCurrentOnce := false
+	retriedSuppressCreditsSameAcc := false
 	triedFailoverEmails := map[string]bool{}
 	curTarget, hasTarget := p.CurrentTarget()
 	if hasTarget {
@@ -509,6 +704,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if curTarget.Email != "" {
 			triedFailoverEmails[strings.ToLower(curTarget.Email)] = true
 		}
+	}
+	if isGeneration {
+		startEmail := ""
+		if hasTarget {
+			startEmail = curTarget.Email
+		}
+		p.emitGenerationStep(startEmail, reqModelID, "start")
+		defer func() {
+			doneEmail := ""
+			if latest, ok := p.CurrentTarget(); ok && latest.Email != "" {
+				doneEmail = latest.Email
+			} else if hasTarget {
+				doneEmail = curTarget.Email
+			}
+			p.emitGenerationStep(doneEmail, reqModelID, "done")
+		}()
 	}
 
 	var resp *http.Response
@@ -523,6 +734,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					curTarget = p.prepareFreshTarget(r.Context(), nextAcc, triedFailoverEmails)
 					p.SetTarget(curTarget)
 					refreshedCurrentOnce = false
+					retriedSuppressCreditsSameAcc = false
 					p.failoverRescues.Add(1)
 					continue
 				}
@@ -610,26 +822,54 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						curTarget = p.prepareFreshTarget(r.Context(), nextAcc, triedFailoverEmails)
 						p.SetTarget(curTarget)
 						refreshedCurrentOnce = false
+						retriedSuppressCreditsSameAcc = false
 						p.failoverRescues.Add(1)
 						continue
 					}
 				}
-			} else if (upResp.StatusCode == http.StatusTooManyRequests || upResp.StatusCode == http.StatusForbidden || (upResp.StatusCode == http.StatusNotFound && isGeneration && reqModelID != "")) && p.failoverAccount != nil && curTarget.Email != "" {
-				failReason := withModelReason("quota_429")
-				if upResp.StatusCode == http.StatusForbidden {
-					failReason = withModelReason("forbidden_403")
-				} else if upResp.StatusCode == http.StatusNotFound {
-					failReason = withModelReason("model_404")
+			} else {
+				isCredits2008 := false
+				if upResp.StatusCode == http.StatusBadRequest || upResp.StatusCode == http.StatusPaymentRequired || upResp.StatusCode == http.StatusForbidden || upResp.StatusCode == http.StatusTooManyRequests {
+					errSample := peekResponseBody(upResp, 16*1024)
+					isCredits2008 = isInsufficientAICreditsErrorPayload(upResp.StatusCode, errSample)
 				}
-				if nextAcc, ok := p.failoverAccount(r.Context(), curTarget.Email, upResp.StatusCode, failReason); ok && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
+				if isCredits2008 && !curTarget.SuppressAICredits && !retriedSuppressCreditsSameAcc {
+					// Account burned overage AI credits below minimumCreditAmountForUsage mid-session before RefreshQuotas ran:
+					// flip SuppressAICredits=true on this account and retry once immediately using remaining subscription quota!
+					retriedSuppressCreditsSameAcc = true
 					_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
 					_ = upResp.Body.Close()
-					triedFailoverEmails[strings.ToLower(nextAcc.Email)] = true
-					curTarget = p.prepareFreshTarget(r.Context(), nextAcc, triedFailoverEmails)
+					curTarget.SuppressAICredits = true
 					p.SetTarget(curTarget)
-					refreshedCurrentOnce = false
 					p.failoverRescues.Add(1)
 					continue
+				}
+				shouldFailover := upResp.StatusCode == http.StatusTooManyRequests ||
+					upResp.StatusCode == http.StatusForbidden ||
+					(upResp.StatusCode == http.StatusNotFound && isGeneration && reqModelID != "") ||
+					isCredits2008
+				if shouldFailover && p.failoverAccount != nil && curTarget.Email != "" {
+					failStatus := upResp.StatusCode
+					failReason := withModelReason("quota_429")
+					if isCredits2008 {
+						failStatus = http.StatusTooManyRequests
+						failReason = withModelReason("credits_2008")
+					} else if upResp.StatusCode == http.StatusForbidden {
+						failReason = withModelReason("forbidden_403")
+					} else if upResp.StatusCode == http.StatusNotFound {
+						failReason = withModelReason("model_404")
+					}
+					if nextAcc, ok := p.failoverAccount(r.Context(), curTarget.Email, failStatus, failReason); ok && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
+						_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+						_ = upResp.Body.Close()
+						triedFailoverEmails[strings.ToLower(nextAcc.Email)] = true
+						curTarget = p.prepareFreshTarget(r.Context(), nextAcc, triedFailoverEmails)
+						p.SetTarget(curTarget)
+						refreshedCurrentOnce = false
+						retriedSuppressCreditsSameAcc = false
+						p.failoverRescues.Add(1)
+						continue
+					}
 				}
 			}
 		}

@@ -174,8 +174,10 @@ type Engine struct {
 	proxyActiveEmail      string
 	pendingWinCredCommit  bool
 	pendingStepIdleRebind atomic.Bool
+	hotSwapInFlight       atomic.Bool
 	uiSyncRelockSeq       atomic.Uint64
 	lastAuthValidCheck    time.Time
+	lastFailedCommitAt    time.Time
 	lastKnownSummary      *idlegate.UserQuotaCreditsSummary
 	deferredStatusActive  bool
 	deferredWaitMsg       string
@@ -183,6 +185,17 @@ type Engine struct {
 	leaseRunMu            sync.Mutex
 	lastLeaseEmail        string
 	lastLeaseRefreshAt    time.Time
+
+	fastQuotaMu       sync.Mutex
+	fastQuotaInFlight map[string]bool
+	fastQuotaPending  map[string]bool
+	lastFastQuotaAt   map[string]time.Time
+	lastFastDoneAt    map[string]time.Time
+	lastFastQuotaSave time.Time
+	quotaNotifyCh     chan struct{}
+
+	summaryQueryMu       sync.Mutex
+	summaryQueryInFlight chan *idlegate.UserQuotaCreditsSummary
 	lastLeaseCommittedExp time.Time
 	leaseNonceSeq         uint64
 	profileMu             sync.RWMutex
@@ -283,9 +296,15 @@ func NewEngine(deps EngineDeps) *Engine {
 		boundHubPIDs:          make(map[uint32]string),
 		profileCache:          make(map[string]cachedAccountProfile),
 		profileInFlight:       make(map[string]bool),
+		fastQuotaInFlight:     make(map[string]bool),
+		fastQuotaPending:      make(map[string]bool),
+		lastFastQuotaAt:       make(map[string]time.Time),
+		lastFastDoneAt:        make(map[string]time.Time),
+		quotaNotifyCh:         make(chan struct{}, 1),
 	}
 	if eng.cloudCodeProxy != nil {
 		eng.cloudCodeProxy.SetOnStepIdle(eng.flushPendingStepIdleRebind)
+		eng.cloudCodeProxy.SetOnGenerationStep(eng.handleProxyGenerationStep)
 	}
 	eng.restoreProxyBreadcrumb()
 	if deps.Store != nil {
@@ -494,13 +513,29 @@ func (e *Engine) resolveAccountProfileAsync(email string, accessToken string) {
 
 // Status returns a complete live snapshot of the switcher engine and ranked account list.
 func (e *Engine) Status() EngineStatus {
+	st, _ := e.StatusAndActiveSummary()
+	return st
+}
+
+// StatusAndActiveSummary returns both the complete live EngineStatus snapshot and the deduplicated
+// effective active UserQuotaCreditsSummary computed in a single QueryActiveSummary pass.
+func (e *Engine) StatusAndActiveSummary() (EngineStatus, *idlegate.UserQuotaCreditsSummary) {
+	return e.StatusAndActiveSummaryBounded(0)
+}
+
+// StatusAndActiveSummaryBounded returns both the complete live EngineStatus snapshot and the deduplicated
+// effective active UserQuotaCreditsSummary while bounding any cold-cache QueryActiveSummary RPC wait to maxSummaryWait
+// (0 = wait unconditionally). When maxSummaryWait elapses while language_server.exe is warming GetUserStatus caches,
+// it falls back immediately to lastKnownSummary / proxyActiveEmail / stored WinCred email + QuotaStore synthesis.
+func (e *Engine) StatusAndActiveSummaryBounded(maxSummaryWait time.Duration) (EngineStatus, *idlegate.UserQuotaCreditsSummary) {
 	cfg := e.deps.Config.Get()
 	var creds []vault.StoredCredential
 	if e.deps.Store != nil {
 		creds, _ = e.deps.Store.ListAccountCredentials()
 	}
 	var activeEmail, activeModelLabel, activeModelPool string
-	if sum := e.effectiveActiveSummary(); sum != nil {
+	sum := e.effectiveActiveSummaryBounded(maxSummaryWait)
+	if sum != nil {
 		activeEmail = strings.ToLower(strings.TrimSpace(sum.Email))
 		activeModelLabel = sum.ActiveModelLabel
 		activeModelPool = sum.ActiveModelPool
@@ -552,7 +587,7 @@ func (e *Engine) Status() EngineStatus {
 		Events:           append([]SwitchEvent(nil), e.events...),
 	}
 	e.stateMu.RUnlock()
-	return st
+	return st, sum
 }
 
 // ManualSwitchOptions customizes manual account switch execution.
@@ -1814,6 +1849,7 @@ func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fro
 	e.pinnedBySwitcher = true
 	e.proxyActiveEmail = targetEmail
 	e.pendingWinCredCommit = false
+	e.lastFailedCommitAt = time.Time{}
 	if e.lastKnownSummary != nil && !strings.EqualFold(strings.TrimSpace(e.lastKnownSummary.Email), targetEmail) {
 		e.lastKnownSummary = nil
 	}
@@ -3469,7 +3505,6 @@ func (e *Engine) Run(ctx context.Context) {
 	var lastActivePollEmail string
 	var lastExpiredBucketCheck time.Time
 	var lastLeaseMaintainCheck time.Time
-	var lastProxyDriftHealAt time.Time
 	var lastPreemptCheck time.Time
 	var lastUltraCheck time.Time
 	var busyDefer BusyDeferralState
@@ -3499,40 +3534,14 @@ func (e *Engine) Run(ctx context.Context) {
 		go RunOnboardingPopupWatcher(ctx)
 	}
 
-	// Fast 750ms proxy-lock guard so internal language_server.exe UpdateEndpointURL resets (from storage_sync or
-	// workbench GetAuthStatus) never leave an >750ms direct-:443 leak window while deferred per-step routing or active turns run.
-	go func() {
-		fastGuard := time.NewTicker(750 * time.Millisecond)
-		defer fastGuard.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-fastGuard.C:
-				e.stateMu.RLock()
-				st := e.state
-				deferred := e.pendingWinCredCommit
-				e.stateMu.RUnlock()
-				if st == StateSwitching {
-					continue
-				}
-				busy := false
-				if e.deps.IdleGate != nil {
-					gst := e.deps.IdleGate.Status()
-					busy = gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
-				}
-				if deferred || busy {
-					e.RebindCloudCodeProxyWhenStepIdle(ctx)
-				}
-			}
-		}
-	}()
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-e.quotaNotifyCh:
 		case <-ticker.C:
+		}
+		if true {
 			if time.Since(lastExpiredBucketCheck) >= 5*time.Second {
 				lastExpiredBucketCheck = time.Now()
 				go func() {
@@ -3555,7 +3564,6 @@ func (e *Engine) Run(ctx context.Context) {
 				lastLeaseMaintainCheck = time.Now()
 				e.MaintainWinCredSessionLease(ctx)
 			}
-			e.maybeSelfHealProxyEndpointDrift(ctx, &lastProxyDriftHealAt)
 			if curEngineState == StateWaitingIdle {
 				if wSum := e.effectiveActiveSummary(); wSum != nil && strings.TrimSpace(wSum.Email) != "" {
 					e.ensureOnboardingForActiveEmail(wSum.Email)
@@ -3740,11 +3748,11 @@ func (e *Engine) Run(ctx context.Context) {
 				didSyncQuotaRefresh = true
 			}
 
-			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 8s when an agent turn is actively
-			// burning tokens (25s otherwise, avoiding 24/7 8s polling spam when only idle child shells hold GateLocked).
+			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 4s when an agent turn is actively
+			// burning tokens (25s otherwise, avoiding 24/7 rapid polling when only idle child shells hold GateLocked).
 			activePollInterval := 25 * time.Second
 			if agentBusy {
-				activePollInterval = 8 * time.Second
+				activePollInterval = 4 * time.Second
 			}
 			preQ, hasPreQ := e.deps.Quotas.Get(sum.Email)
 			hasHydratedBuckets := hasPreQ && !preQ.FromLiveSummaryOnly && (preQ.ProjectID != "" || preQ.WeeklyReset != "" || preQ.FiveHourReset != "" || preQ.ClaudeWeeklyReset != "" || preQ.ClaudeFiveHourReset != "")
@@ -3795,7 +3803,11 @@ func (e *Engine) Run(ctx context.Context) {
 			e.stateMu.RUnlock()
 			switchCooldown := 30 * time.Second
 			if gateBusy || quotaStalled {
-				switchCooldown = 12 * time.Second
+				if e.canUsePerStepProxy(ctx) {
+					switchCooldown = 3 * time.Second
+				} else {
+					switchCooldown = 12 * time.Second
+				}
 			}
 			if !lastSw.IsZero() && time.Since(lastSw) < switchCooldown {
 				continue
@@ -4042,9 +4054,9 @@ func (e *Engine) notifyUISync(email string, proxyOverride bool) {
 	e.SchedulePostUISyncProxyRelock()
 }
 
-// SchedulePostUISyncProxyRelock fires staggered step-idle-safe proxy rebinds covering both the Electron workbench's
-// immediate /api/ui-sync/wait wake refresh (~0-200ms) and its +750ms follow-up status refresh (which calls GetAuthStatus
-// on language_server.exe and resets AntigravityHubAuthProvider.endpointURL to Google default).
+// SchedulePostUISyncProxyRelock fires two targeted catalog-safe proxy rebinds covering the Electron workbench's
+// immediate /api/ui-sync/wait wake refresh (~0-180ms) and its +750ms follow-up status refresh without spamming
+// SetCloudCodeURLRPC across steady-state operation or active HotSwapLS commits.
 func (e *Engine) SchedulePostUISyncProxyRelock() {
 	if e == nil {
 		return
@@ -4060,14 +4072,21 @@ func (e *Engine) SchedulePostUISyncProxyRelock() {
 		prev := time.Duration(0)
 		for _, d := range []time.Duration{
 			180 * time.Millisecond,
-			550 * time.Millisecond,
-			1050 * time.Millisecond,
-			2100 * time.Millisecond,
+			860 * time.Millisecond,
 		} {
 			time.Sleep(d - prev)
 			prev = d
 			if e.uiSyncRelockSeq.Load() != mySeq {
 				return
+			}
+			if e.hotSwapInFlight.Load() {
+				continue
+			}
+			e.stateMu.RLock()
+			switching := e.state == StateSwitching
+			e.stateMu.RUnlock()
+			if switching {
+				continue
 			}
 			rbCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 			e.RebindCloudCodeProxyWhenStepIdle(rbCtx)
@@ -4085,12 +4104,13 @@ func (e *Engine) resolveAccountProjectID(ctx context.Context, cred vault.StoredC
 		if q, ok := e.deps.Quotas.Get(em); ok && strings.TrimSpace(q.ProjectID) != "" {
 			return strings.TrimSpace(q.ProjectID)
 		}
-		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = e.RefreshQuotas(qCtx, em)
-		cancel()
-		if q2, ok2 := e.deps.Quotas.Get(em); ok2 && strings.TrimSpace(q2.ProjectID) != "" {
-			return strings.TrimSpace(q2.ProjectID)
-		}
+		// Never block per-step switches on synchronous 5s remote quota fetches inside switchMu; warm asynchronously.
+		_ = ctx
+		go func(targetEm string) {
+			qCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = e.RefreshQuotas(qCtx, targetEm)
+		}(em)
 	}
 	return "aicode-consumers"
 }
@@ -4200,7 +4220,16 @@ func (e *Engine) AttachNewCloudCodeProxy(upstreamBaseURL string) *ccpaproxy.Prox
 		ValidateGenerationTarget: func(_ context.Context, target ccpaproxy.TargetAccount, modelID string) (string, bool) {
 			return e.validateProxyTargetBeforeGeneration(target, modelID)
 		},
-		OnStepIdle: e.flushPendingStepIdleRebind,
+		OnStepIdle:       e.flushPendingStepIdleRebind,
+		OnGenerationStep: e.handleProxyGenerationStep,
+		OnActivity: func() {
+			e.proxyMu.Lock()
+			url := e.proxyEndpointURL
+			e.proxyMu.Unlock()
+			if url != "" {
+				TouchBoundCloudCodeURLCache(url)
+			}
+		},
 	})
 	e.proxyMu.Lock()
 	e.cloudCodeProxy = p
@@ -4240,7 +4269,7 @@ func (e *Engine) validateProxyTargetBeforeGeneration(target ccpaproxy.TargetAcco
 	}
 	if modelID != "" {
 		for _, um := range q.UnsupportedModels {
-			if strings.EqualFold(strings.TrimSpace(um), strings.TrimSpace(modelID)) {
+			if ModelsEquivalent(um, modelID) {
 				return withModel("pre_gen_model_404"), false
 			}
 		}
@@ -4270,12 +4299,11 @@ func splitFailoverReasonAndModel(reason string) (string, string) {
 }
 
 func inferPoolFromRequestModel(modelID string, fallbackPool string) string {
-	low := strings.ToLower(strings.TrimSpace(modelID))
-	if low != "" {
-		if strings.Contains(low, "claude") || strings.Contains(low, "sonnet") || strings.Contains(low, "opus") || strings.Contains(low, "gpt") {
+	for _, al := range CanonicalModelAliases(modelID) {
+		if strings.Contains(al, "claude") || strings.Contains(al, "sonnet") || strings.Contains(al, "opus") || strings.Contains(al, "gpt") {
 			return PoolModeClaude
 		}
-		if strings.Contains(low, "gemini") {
+		if strings.Contains(al, "gemini") || strings.Contains(al, "orchestrator") {
 			return PoolModeGemini
 		}
 	}
@@ -4373,6 +4401,7 @@ func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string
 	e.pinnedBySwitcher = true
 	e.proxyActiveEmail = targetEmail
 	e.pendingWinCredCommit = true
+	e.lastFailedCommitAt = time.Time{}
 	e.stateMu.Unlock()
 	e.saveProxyBreadcrumb(targetEmail)
 	e.syncOnboardingState(targetEmail, true)
@@ -4433,15 +4462,26 @@ func (e *Engine) EnsureCloudCodeProxyBound(ctx context.Context) bool {
 }
 
 // ForceRebindCloudCodeProxy unconditionally re-sends SetCloudCodeURLRPC across all live language_server hubs,
-// defeating internal AntigravityHubAuthProvider.UpdateEndpointURL resets after HotSwapLS, UpdateSession, or background token refreshes.
+// waiting briefly for any in-flight :loadCodeAssist / :fetchAvailableModels call on ccpaproxy to finish first so
+// CodeAssistClient.resetCaches never cancels Singleflight model loading or bumps authEpoch mid-catalog-fetch.
 func (e *Engine) ForceRebindCloudCodeProxy(ctx context.Context) bool {
+	if e == nil {
+		return false
+	}
 	e.pendingStepIdleRebind.Store(false)
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	if p != nil && p.InFlightCatalogFetches() > 0 {
+		wCtx, cancelW := context.WithTimeout(ctx, 1800*time.Millisecond)
+		_ = p.WaitCatalogIdle(wCtx)
+		cancelW()
+	}
 	return e.bindCloudCodeProxyInternal(ctx, true)
 }
 
-// RebindCloudCodeProxyWhenStepIdle re-asserts SetCloudCodeURLRPC immediately if no CCPA SSE stream is in flight,
-// or queues an instant step-boundary rebind executed the exact millisecond InFlightSteps drops to 0 so active SSE
-// streams never observe an authEpoch advance mid-stream.
+// RebindCloudCodeProxyWhenStepIdle re-asserts SetCloudCodeURLRPC across all live language_server hubs after waiting
+// for any in-flight :loadCodeAssist / :fetchAvailableModels catalog fetch to complete cleanly.
 func (e *Engine) RebindCloudCodeProxyWhenStepIdle(ctx context.Context) bool {
 	if e == nil {
 		return false
@@ -4453,13 +4493,7 @@ func (e *Engine) RebindCloudCodeProxyWhenStepIdle(ctx context.Context) bool {
 	if p == nil || url == "" {
 		return false
 	}
-	if p.InFlightSteps() > 0 {
-		e.pendingStepIdleRebind.Store(true)
-		if p.InFlightSteps() == 0 && e.pendingStepIdleRebind.CompareAndSwap(true, false) {
-			return e.ForceRebindCloudCodeProxy(ctx)
-		}
-		return false
-	}
+	e.pendingStepIdleRebind.Store(false)
 	return e.ForceRebindCloudCodeProxy(ctx)
 }
 
@@ -4469,13 +4503,6 @@ func (e *Engine) flushPendingStepIdleRebind() {
 	}
 	rbCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
-	e.proxyMu.Lock()
-	p := e.cloudCodeProxy
-	e.proxyMu.Unlock()
-	if p != nil && p.InFlightSteps() > 0 {
-		e.pendingStepIdleRebind.Store(true)
-		return
-	}
 	_ = e.ForceRebindCloudCodeProxy(rbCtx)
 }
 
@@ -4493,17 +4520,9 @@ func (e *Engine) bindCloudCodeProxyInternal(ctx context.Context, force bool) boo
 	e.proxyMu.Lock()
 	p := e.cloudCodeProxy
 	url := e.proxyEndpointURL
-	boundCnt := len(e.boundHubPIDs)
 	e.proxyMu.Unlock()
 	if p == nil || url == "" {
 		return false
-	}
-	if !force && boundCnt > 0 && p.InFlightSteps() > 0 {
-		e.pendingStepIdleRebind.Store(true)
-		if p.InFlightSteps() == 0 && e.pendingStepIdleRebind.CompareAndSwap(true, false) {
-			return e.ForceRebindCloudCodeProxy(ctx)
-		}
-		return true
 	}
 
 	bCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -4533,35 +4552,6 @@ func (e *Engine) syncProxyTargetAndForceRebind(ctx context.Context, cred vault.S
 		p.SetTarget(e.buildProxyTarget(ctx, cred))
 	}
 	_ = e.ForceRebindCloudCodeProxy(ctx)
-}
-
-func (e *Engine) maybeSelfHealProxyEndpointDrift(ctx context.Context, lastHealAt *time.Time) {
-	if e == nil || lastHealAt == nil {
-		return
-	}
-	if !lastHealAt.IsZero() && time.Since(*lastHealAt) < 1500*time.Millisecond {
-		return
-	}
-	e.proxyMu.Lock()
-	p := e.cloudCodeProxy
-	url := e.proxyEndpointURL
-	e.proxyMu.Unlock()
-	if p == nil || url == "" {
-		return
-	}
-	e.stateMu.RLock()
-	deferred := e.pendingWinCredCommit
-	e.stateMu.RUnlock()
-	busy := false
-	if e.deps.IdleGate != nil {
-		gst := e.deps.IdleGate.Status()
-		busy = gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
-	}
-	if !busy && !deferred {
-		return
-	}
-	*lastHealAt = time.Now()
-	e.RebindCloudCodeProxyWhenStepIdle(ctx)
 }
 
 func (e *Engine) canUsePerStepProxy(ctx context.Context) bool {
@@ -4630,11 +4620,285 @@ func (e *Engine) isBusyForWinCredCommit() bool {
 	}
 }
 
-func (e *Engine) effectiveActiveSummary() *idlegate.UserQuotaCreditsSummary {
+// EffectiveActiveSummary returns the active account's quota & credits summary, attributing live GetUserStatus
+// model fractions to the active per-step proxy target during deferred WinCred commits so /api/status and auto-switch
+// triggers observe sub-2s % token depletion in real time.
+func (e *Engine) EffectiveActiveSummary() *idlegate.UserQuotaCreditsSummary {
+	return e.effectiveActiveSummary()
+}
+
+func resetTimestampsMatchWithin(a string, b string, tol time.Duration) bool {
+	ta, okA := ParseResetTimestamp(a)
+	tb, okB := ParseResetTimestamp(b)
+	if !okA || !okB {
+		return false
+	}
+	diff := ta.Sub(tb)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= tol
+}
+
+func (e *Engine) canAttributeLiveSummaryToProxyAccount(proxyEm string, raw *idlegate.UserQuotaCreditsSummary) bool {
+	if e == nil || raw == nil || strings.TrimSpace(proxyEm) == "" || e.deps.Quotas == nil {
+		return false
+	}
+	proxyActive, pStats := e.proxyTelemetrySnapshot()
+	if !proxyActive || !strings.EqualFold(strings.TrimSpace(pStats.TargetEmail), proxyEm) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(raw.Email), proxyEm) {
+		return true
+	}
+	rst := strings.TrimSpace(raw.ActiveModelResetTime)
+	if rst == "" {
+		return false
+	}
+	const tol = 2 * time.Minute
+	if qProxy, okP := e.deps.Quotas.Get(proxyEm); okP {
+		if resetTimestampsMatchWithin(rst, qProxy.FiveHourReset, tol) ||
+			resetTimestampsMatchWithin(rst, qProxy.WeeklyReset, tol) ||
+			resetTimestampsMatchWithin(rst, qProxy.ClaudeFiveHourReset, tol) ||
+			resetTimestampsMatchWithin(rst, qProxy.ClaudeWeeklyReset, tol) {
+			return true
+		}
+	}
+	rawEm := strings.ToLower(strings.TrimSpace(raw.Email))
+	if rawEm != "" && pStats.ForwardedSteps > 0 && !pStats.LastActivityAt.IsZero() && time.Since(pStats.LastActivityAt) < 2*time.Minute {
+		if qStale, okS := e.deps.Quotas.Get(rawEm); okS && (qStale.FiveHourReset != "" || qStale.WeeklyReset != "") {
+			matchesStale := resetTimestampsMatchWithin(rst, qStale.FiveHourReset, tol) ||
+				resetTimestampsMatchWithin(rst, qStale.WeeklyReset, tol) ||
+				resetTimestampsMatchWithin(rst, qStale.ClaudeFiveHourReset, tol) ||
+				resetTimestampsMatchWithin(rst, qStale.ClaudeWeeklyReset, tol)
+			if !matchesStale {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) handleProxyGenerationStep(email string, _ string, phase string) {
+	if e == nil {
+		return
+	}
+	em := strings.ToLower(strings.TrimSpace(email))
+	if em == "" {
+		return
+	}
+	if phase == "done" {
+		// Post-step completion carries the real token depletion: track its own 1.5s done-debounce separately from "start"
+		// and queue a trailing refresh if a "start" poll is still in flight!
+		e.triggerFastActiveQuotaRefreshWithMode(em, 1500*time.Millisecond, true)
+		return
+	}
+	e.triggerFastActiveQuotaRefreshWithMode(em, 4*time.Second, false)
+}
+
+func (e *Engine) notifyQuotaUpdated() {
+	if e == nil || e.quotaNotifyCh == nil {
+		return
+	}
+	select {
+	case e.quotaNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) triggerFastActiveQuotaRefreshAsync(email string, minInterval time.Duration) {
+	e.triggerFastActiveQuotaRefreshWithMode(email, minInterval, false)
+}
+
+func (e *Engine) triggerFastActiveQuotaRefreshWithMode(email string, minInterval time.Duration, postStepDone bool) {
+	if e == nil || e.deps.Store == nil || e.deps.Quotas == nil {
+		return
+	}
+	em := strings.ToLower(strings.TrimSpace(email))
+	if em == "" {
+		return
+	}
+	if minInterval <= 0 {
+		minInterval = 1500 * time.Millisecond
+	}
+	now := time.Now()
+	e.fastQuotaMu.Lock()
+	if postStepDone {
+		if lastDone, ok := e.lastFastDoneAt[em]; ok && now.Sub(lastDone) < minInterval {
+			e.fastQuotaMu.Unlock()
+			return
+		}
+		if e.fastQuotaInFlight[em] {
+			if e.fastQuotaPending == nil {
+				e.fastQuotaPending = make(map[string]bool)
+			}
+			e.fastQuotaPending[em] = true
+			e.fastQuotaMu.Unlock()
+			return
+		}
+		e.lastFastDoneAt[em] = now
+	} else {
+		if e.fastQuotaInFlight[em] {
+			e.fastQuotaMu.Unlock()
+			return
+		}
+		if last, ok := e.lastFastQuotaAt[em]; ok && now.Sub(last) < minInterval {
+			e.fastQuotaMu.Unlock()
+			return
+		}
+	}
+	e.fastQuotaInFlight[em] = true
+	e.lastFastQuotaAt[em] = now
+	e.fastQuotaMu.Unlock()
+
+	go func(targetEm string) {
+		var runPendingAfter bool
+		defer func() {
+			e.fastQuotaMu.Lock()
+			delete(e.fastQuotaInFlight, targetEm)
+			if e.fastQuotaPending != nil && e.fastQuotaPending[targetEm] {
+				delete(e.fastQuotaPending, targetEm)
+				e.lastFastDoneAt[targetEm] = time.Now()
+				runPendingAfter = true
+			}
+			e.fastQuotaMu.Unlock()
+			if runPendingAfter {
+				e.triggerFastActiveQuotaRefreshWithMode(targetEm, 1*time.Millisecond, false)
+			}
+		}()
+		cred, err := e.deps.Store.GetAccountCredential(targetEm)
+		if err != nil {
+			return
+		}
+		qCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var ref TokenRefresher
+		if e.deps.Refresher != nil {
+			ref = func(rCtx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+				acc, rErr := e.deps.Refresher(rCtx, rt)
+				if rErr == nil && strings.TrimSpace(acc.AccessToken) != "" {
+					bestTier := cred.Tier
+					if qExisting, ok := e.deps.Quotas.Get(cred.Email); ok && strings.TrimSpace(qExisting.Tier) != "" &&
+						(qExisting.TierVerified || strings.TrimSpace(cred.Tier) == "") {
+						bestTier = qExisting.Tier
+					}
+					_ = e.deps.Store.SaveAuthenticatedAccount(vault.AccountInput{
+						Email:        cred.Email,
+						AccessToken:  acc.AccessToken,
+						RefreshToken: firstNonEmpty(acc.RefreshToken, cred.RefreshToken),
+						ExpiresIn:    acc.ExpiresIn,
+						Expiry:       acc.Expiry,
+						Tier:         bestTier,
+						ProjectID:    cred.ProjectID,
+					})
+					if strings.EqualFold(cred.Status, "off") {
+						_ = e.deps.Store.SetAccountStatus(cred.Email, "off")
+					}
+				}
+				return acc, rErr
+			}
+		}
+		q, fErr := e.deps.Quotas.FetchAccountQuotaNoSave(qCtx, cred, ref)
+		if fErr != nil && !errors.Is(fErr, ErrQuotaForbidden) {
+			return
+		}
+		if fErr == nil {
+			e.syncAccountTierToStore(cred, q)
+		}
+		// Keep active proxy target's SuppressAICredits & ProjectID synchronized immediately when credits burn below minUse!
+		e.proxyMu.Lock()
+		p := e.cloudCodeProxy
+		e.proxyMu.Unlock()
+		if p != nil {
+			minUse := q.AICreditsMinUse
+			if minUse <= 0 {
+				minUse = 50
+			}
+			p.UpdateTargetCreditsPolicyIfEmail(targetEm, q.ProjectID, q.AICreditsAmount < minUse)
+		}
+
+		// Flush to disk immediately if quota crossed threshold/exhausted, otherwise throttle disk writes to >= 10s.
+		shouldFlush := q.IsForbidden || q.FiveHourFraction <= 0.20 || q.WeeklyFraction <= 0.10
+		e.fastQuotaMu.Lock()
+		if shouldFlush || e.lastFastQuotaSave.IsZero() || time.Since(e.lastFastQuotaSave) >= 10*time.Second {
+			e.lastFastQuotaSave = time.Now()
+			shouldFlush = true
+		}
+		e.fastQuotaMu.Unlock()
+		if shouldFlush {
+			_ = e.deps.Quotas.SaveToDisk()
+		}
+		e.notifyQuotaUpdated()
+	}(em)
+}
+
+func (e *Engine) queryActiveSummaryBounded(maxWait time.Duration) *idlegate.UserQuotaCreditsSummary {
 	if e == nil || e.deps.QueryActiveSummary == nil {
 		return nil
 	}
-	raw := e.deps.QueryActiveSummary()
+	if maxWait <= 0 {
+		return e.deps.QueryActiveSummary()
+	}
+	e.summaryQueryMu.Lock()
+	ch := e.summaryQueryInFlight
+	if ch == nil {
+		ch = make(chan *idlegate.UserQuotaCreditsSummary, 1)
+		e.summaryQueryInFlight = ch
+		go func(doneCh chan *idlegate.UserQuotaCreditsSummary) {
+			res := e.deps.QueryActiveSummary()
+			if res != nil && strings.TrimSpace(res.Email) != "" {
+				cp := *res
+				cp.SupportedModels = append([]string(nil), res.SupportedModels...)
+				e.stateMu.Lock()
+				e.lastKnownSummary = &cp
+				e.stateMu.Unlock()
+			}
+			e.summaryQueryMu.Lock()
+			if e.summaryQueryInFlight == doneCh {
+				e.summaryQueryInFlight = nil
+			}
+			e.summaryQueryMu.Unlock()
+			doneCh <- res
+			close(doneCh)
+		}(ch)
+	}
+	e.summaryQueryMu.Unlock()
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case res, ok := <-ch:
+		if ok && res != nil {
+			cp := *res
+			cp.SupportedModels = append([]string(nil), res.SupportedModels...)
+			return &cp
+		}
+		e.stateMu.RLock()
+		var lk *idlegate.UserQuotaCreditsSummary
+		if e.lastKnownSummary != nil {
+			tmp := *e.lastKnownSummary
+			tmp.SupportedModels = append([]string(nil), e.lastKnownSummary.SupportedModels...)
+			lk = &tmp
+		}
+		e.stateMu.RUnlock()
+		return lk
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (e *Engine) effectiveActiveSummary() *idlegate.UserQuotaCreditsSummary {
+	return e.effectiveActiveSummaryBounded(0)
+}
+
+func (e *Engine) effectiveActiveSummaryBounded(maxWait time.Duration) *idlegate.UserQuotaCreditsSummary {
+	if e == nil {
+		return nil
+	}
+	var raw *idlegate.UserQuotaCreditsSummary
+	if e.deps.QueryActiveSummary != nil {
+		raw = e.queryActiveSummaryBounded(maxWait)
+	}
 	if raw != nil && strings.TrimSpace(raw.Email) != "" {
 		cp := *raw
 		cp.SupportedModels = append([]string(nil), raw.SupportedModels...)
@@ -4664,6 +4928,12 @@ func (e *Engine) effectiveActiveSummary() *idlegate.UserQuotaCreditsSummary {
 		if fallbackEm == "" {
 			fallbackEm = strings.ToLower(strings.TrimSpace(pinnedEm))
 		}
+		if fallbackEm == "" && e.deps.ReadStoredEmail != nil {
+			fallbackEm = strings.ToLower(strings.TrimSpace(e.deps.ReadStoredEmail()))
+		}
+		if fallbackEm == "" {
+			fallbackEm = strings.ToLower(strings.TrimSpace(ReadAppStorageOnboardingEmail(e.deps.AppStoragePath)))
+		}
 		if fallbackEm != "" {
 			return e.synthesizeSummaryFromQuota(fallbackEm, nil)
 		}
@@ -4677,6 +4947,23 @@ func (e *Engine) effectiveActiveSummary() *idlegate.UserQuotaCreditsSummary {
 		cp := *base
 		cp.SupportedModels = append([]string(nil), base.SupportedModels...)
 		return &cp
+	}
+	if base != nil && e.canAttributeLiveSummaryToProxyAccount(proxyEm, base) {
+		attributed := *base
+		attributed.Email = proxyEm
+		attributed.SupportedModels = append([]string(nil), base.SupportedModels...)
+		if e.deps.Quotas != nil {
+			if qPrev, okQ := e.deps.Quotas.Get(proxyEm); okQ {
+				if qPrev.Tier != "" {
+					attributed.UserTierName = qPrev.Tier
+					attributed.UserTierID = ""
+				}
+				attributed.AICreditsAmount = qPrev.AICreditsAmount
+				attributed.AICreditsMinUse = qPrev.AICreditsMinUse
+				attributed.HasAICreditsInfo = true
+			}
+		}
+		e.updateActiveQuotaSummaryIfManaged(&attributed)
 	}
 	return e.synthesizeSummaryFromQuota(proxyEm, base)
 }
@@ -4756,6 +5043,7 @@ func (e *Engine) executePerStepProxySwitchLocked(ctx context.Context, fromEmail 
 	e.pinnedBySwitcher = true
 	e.proxyActiveEmail = targetEmail
 	e.pendingWinCredCommit = true
+	e.lastFailedCommitAt = time.Time{}
 	if CanonicalTierGroup(e.resolveAccountTier(targetEmail)) == TierGroupFree {
 		delete(e.observedPaidInSession, targetEmail)
 	}
@@ -4776,10 +5064,9 @@ func (e *Engine) executePerStepProxySwitchLocked(ctx context.Context, fromEmail 
 			mCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			e.deps.RefreshHubModels(mCtx)
-			// Re-lock SetCloudCodeURLRPC at step boundary after GetCascadeModelConfigData in case AuthProvider reset endpointURL!
 			rbCtx, cancelRB := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancelRB()
-			_ = e.RebindCloudCodeProxyWhenStepIdle(rbCtx)
+			_ = e.EnsureCloudCodeProxyBound(rbCtx)
 		}()
 	}
 
@@ -4825,6 +5112,7 @@ func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
 	targetEmail := e.proxyActiveEmail
 	curState := e.state
 	lastAuthChk := e.lastAuthValidCheck
+	lastFailedCommit := e.lastFailedCommitAt
 	e.stateMu.RUnlock()
 	if !pending || targetEmail == "" || curState == StateSwitching {
 		return false
@@ -4832,26 +5120,41 @@ func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
 
 	busy := e.isBusyForWinCredCommit()
 	authBroken := false
-	if busy && !e.hasInFlightProxySteps() && e.deps.CheckHubsAuthValid != nil && (lastAuthChk.IsZero() || time.Since(lastAuthChk) >= 6*time.Second) {
-		e.stateMu.Lock()
-		e.lastAuthValidCheck = time.Now()
-		e.stateMu.Unlock()
-		allValid, checked := e.deps.CheckHubsAuthValid(ctx)
-		// QueryAuthValidStatusRPC calls GetAuthStatus inside language_server.exe, which runs
-		// AuthClient.evaluateCurrentAuthWithCause -> UpdateEndpointURL() and resets endpointURL to Google default!
-		e.RebindCloudCodeProxyWhenStepIdle(ctx)
-		if checked > 0 && !allValid {
-			if e.canUsePerStepProxy(ctx) {
-				// Never set authBroken=true when per-step proxy is active! Cross-account WinCred + HotSwapLS while busy
-				// triggers onAuthSessionReplacedWithScope -> cancelAuthSessionWork -> CancelAllActive() (USER_CANCELED).
-				_ = e.healBusyWinCredPlaceholderLease(ctx)
-				e.RebindCloudCodeProxyWhenStepIdle(ctx)
-			} else {
-				authBroken = true
+	if busy && !e.hasInFlightProxySteps() && e.deps.CheckHubsAuthValid != nil {
+		recentProxyTraffic := false
+		e.proxyMu.Lock()
+		p := e.cloudCodeProxy
+		e.proxyMu.Unlock()
+		if p != nil {
+			if lastAct := p.LastActivityAt(); !lastAct.IsZero() && time.Since(lastAct) < 15*time.Second {
+				recentProxyTraffic = true
+			}
+		}
+		shouldCheckAuth := lastAuthChk.IsZero() || (!recentProxyTraffic && time.Since(lastAuthChk) >= 45*time.Second)
+		if shouldCheckAuth {
+			e.stateMu.Lock()
+			e.lastAuthValidCheck = time.Now()
+			e.stateMu.Unlock()
+			allValid, checked := e.deps.CheckHubsAuthValid(ctx)
+			// QueryAuthValidStatusRPC calls GetAuthStatus inside language_server.exe, which runs
+			// AuthClient.evaluateCurrentAuthWithCause -> UpdateEndpointURL() and resets endpointURL to Google default!
+			e.RebindCloudCodeProxyWhenStepIdle(ctx)
+			if checked > 0 && !allValid {
+				if e.canUsePerStepProxy(ctx) {
+					// Never set authBroken=true when per-step proxy is active! Cross-account WinCred + HotSwapLS while busy
+					// triggers onAuthSessionReplacedWithScope -> cancelAuthSessionWork -> CancelAllActive() (USER_CANCELED).
+					_ = e.healBusyWinCredPlaceholderLease(ctx)
+					e.RebindCloudCodeProxyWhenStepIdle(ctx)
+				} else {
+					authBroken = true
+				}
 			}
 		}
 	}
 	if busy && !authBroken {
+		return false
+	}
+	if !authBroken && !lastFailedCommit.IsZero() && time.Since(lastFailedCommit) < 15*time.Second {
 		return false
 	}
 
@@ -4863,8 +5166,12 @@ func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
 	e.stateMu.RLock()
 	pending = e.pendingWinCredCommit
 	targetEmail = e.proxyActiveEmail
+	lastFailedCommit = e.lastFailedCommitAt
 	e.stateMu.RUnlock()
 	if !pending || targetEmail == "" {
+		return false
+	}
+	if !authBroken && !lastFailedCommit.IsZero() && time.Since(lastFailedCommit) < 15*time.Second {
 		return false
 	}
 	if !authBroken && e.isBusyForWinCredCommit() {
@@ -4880,27 +5187,34 @@ func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
 	}
 
 	start := time.Now()
+	e.hotSwapInFlight.Store(true)
+	defer e.hotSwapInFlight.Store(false)
+
 	e.syncOnboardingState(targetEmail, false)
 	if err := e.deps.WriteCredentials(cred); err != nil {
+		e.stateMu.Lock()
+		e.lastFailedCommitAt = time.Now()
+		e.stateMu.Unlock()
 		return false
 	}
 	e.noteFullWinCredWrite(targetEmail, cred.Expiry)
 	swapped := true
 	if e.deps.HotSwapLS != nil {
-		em, ok, _ := e.deps.HotSwapLS(ctx, targetEmail)
-		if (!ok || strings.TrimSpace(em) == "") && e.deps.PreSwapLogoutLS != nil && !e.isBusyForWinCredCommit() {
-			e.deps.PreSwapLogoutLS(ctx)
-			if e.deps.WriteCredentials(cred) == nil {
-				em, ok, _ = e.deps.HotSwapLS(ctx, targetEmail)
-			}
-		}
+		hsCtx, cancelHS := context.WithTimeout(ctx, 8*time.Second)
+		em, ok, _ := e.deps.HotSwapLS(hsCtx, targetEmail)
+		cancelHS()
 		swapped = ok && strings.EqualFold(strings.TrimSpace(em), targetEmail)
 	}
 	if !swapped {
+		e.stateMu.Lock()
+		e.lastFailedCommitAt = time.Now()
+		e.stateMu.Unlock()
+		e.syncProxyTargetAndForceRebind(ctx, cred)
 		return false
 	}
 
 	e.stateMu.Lock()
+	e.lastFailedCommitAt = time.Time{}
 	if strings.EqualFold(e.proxyActiveEmail, targetEmail) {
 		e.pendingWinCredCommit = false
 		if e.state == StateIdle {

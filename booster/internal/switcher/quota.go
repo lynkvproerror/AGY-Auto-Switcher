@@ -105,7 +105,7 @@ func (qs *QuotaStore) RecordUnsupportedModel(email string, modelID string) {
 		}
 	}
 	for _, existing := range cur.UnsupportedModels {
-		if existing == mid {
+		if ModelsEquivalent(existing, mid) {
 			qs.mu.Unlock()
 			return
 		}

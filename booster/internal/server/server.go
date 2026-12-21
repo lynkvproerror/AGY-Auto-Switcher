@@ -51,9 +51,10 @@ type Server struct {
 	uiActivatePending atomic.Bool
 	cloudCodeProxy    *ccpaproxy.Proxy
 	autostartMgr      *autostart.Manager
-	systrayCtrl    systray.Controller
-	creditsQuerier func() *idlegate.UserQuotaCreditsSummary
-	openBrowser    BrowserOpener
+	systrayCtrl       systray.Controller
+	creditsQuerier    func() *idlegate.UserQuotaCreditsSummary
+	restartHandler    func()
+	openBrowser       BrowserOpener
 }
 
 // New constructs an AGY Auto Switcher HTTP server.
@@ -120,6 +121,49 @@ func (s *Server) SetAutostartManager(mgr *autostart.Manager) {
 // SetSystrayController attaches the Windows System Tray & App Window Toggle controller.
 func (s *Server) SetSystrayController(ctrl systray.Controller) {
 	s.systrayCtrl = ctrl
+}
+
+// SetRestartHandler attaches an asynchronous self-restart trigger invoked by loopback POST /api/daemon/restart.
+func (s *Server) SetRestartHandler(fn func()) {
+	s.restartHandler = fn
+}
+
+func queryCreditsBounded(fn func() *idlegate.UserQuotaCreditsSummary, maxWait time.Duration) *idlegate.UserQuotaCreditsSummary {
+	if fn == nil {
+		return nil
+	}
+	if maxWait <= 0 {
+		return fn()
+	}
+	ch := make(chan *idlegate.UserQuotaCreditsSummary, 1)
+	go func() {
+		ch <- fn()
+	}()
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		return res
+	case <-timer.C:
+		return nil
+	}
+}
+
+func querySystrayStatusBounded(ctrl systray.Controller, maxWait time.Duration) *systray.Status {
+	if ctrl == nil {
+		return nil
+	}
+	ch := make(chan systray.Status, 1)
+	go func() {
+		ch <- ctrl.Status()
+	}()
+	select {
+	case st := <-ch:
+		return &st
+	case <-time.After(maxWait):
+		fallback := systray.Status{Supported: true, Running: true}
+		return &fallback
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -232,6 +276,23 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
+	mux.HandleFunc("/api/daemon/restart", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.restartHandler == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "restart handler chưa khởi tạo"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarting": true})
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			s.restartHandler()
+		}()
+	})
+
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		overview, err := s.store.Inspect()
 		if err != nil {
@@ -261,13 +322,17 @@ func (s *Server) Handler() http.Handler {
 			continuityStatus = &cst
 		}
 		var creditsStatus *idlegate.UserQuotaCreditsSummary
-		if s.creditsQuerier != nil {
-			creditsStatus = s.creditsQuerier()
-		}
 		var switcherStatus *switcher.EngineStatus
 		if s.switcherEngine != nil {
-			swSt := s.switcherEngine.Status()
+			swSt, effSum := s.switcherEngine.StatusAndActiveSummaryBounded(450 * time.Millisecond)
 			switcherStatus = &swSt
+			if effSum != nil && strings.TrimSpace(effSum.Email) != "" {
+				creditsStatus = effSum
+			} else if !swSt.DeferredWinCredPending && s.creditsQuerier != nil {
+				creditsStatus = queryCreditsBounded(s.creditsQuerier, 350*time.Millisecond)
+			}
+		} else if s.creditsQuerier != nil {
+			creditsStatus = queryCreditsBounded(s.creditsQuerier, 450*time.Millisecond)
 		}
 		var browserScanStatus *browserscan.ScanSummary
 		var familySyncStatus *browserscan.FamilySyncSummary
@@ -291,11 +356,7 @@ func (s *Server) Handler() http.Handler {
 			aSt := s.autostartMgr.Status()
 			autostartInfo = &aSt
 		}
-		var systrayInfo *systray.Status
-		if s.systrayCtrl != nil {
-			tSt := s.systrayCtrl.Status()
-			systrayInfo = &tSt
-		}
+		systrayInfo := querySystrayStatusBounded(s.systrayCtrl, 350*time.Millisecond)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
@@ -355,7 +416,11 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusOK, systray.Status{})
 			return
 		}
-		writeJSON(w, http.StatusOK, s.systrayCtrl.Status())
+		if st := querySystrayStatusBounded(s.systrayCtrl, 350*time.Millisecond); st != nil {
+			writeJSON(w, http.StatusOK, *st)
+			return
+		}
+		writeJSON(w, http.StatusOK, systray.Status{})
 	})
 
 	mux.HandleFunc("/api/autostart", func(w http.ResponseWriter, r *http.Request) {
@@ -1164,7 +1229,7 @@ func (s *Server) Handler() http.Handler {
 			if ev.Email != "" && ev.DisplayName == "" && ev.AvatarURL == "" {
 				ev.DisplayName, ev.AvatarURL = s.switcherEngine.AccountProfile(ev.Email)
 			}
-			if ev.Seq > since || ev.Email != "" {
+			if ev.Seq > since || (since == 0 && ev.Email != "") {
 				s.switcherEngine.SchedulePostUISyncProxyRelock()
 			}
 		}

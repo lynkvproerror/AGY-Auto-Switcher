@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"as-oauth-booster/internal/pecred"
 )
@@ -92,5 +93,60 @@ func TestDiscoverCredentialsWithCache_PersistsAndSurvivesFuturePKCESecretOmissio
 	c2, err2 := pecred.DiscoverCredentialsWithCache("", cachePath)
 	if err2 != nil || c2.ClientID != fakeCID || c2.ClientSecret != fakeSec {
 		t.Fatalf("expected fallback to cached OAuth credentials when binary secret omitted, got %+v err=%v", c2, err2)
+	}
+}
+
+func TestDiscoverCredentialsWithCache_StatFastPathSkips270MBScanWhenUnchangedAndInvalidatesOnMtimeChange(t *testing.T) {
+	tmp := t.TempDir()
+	cachePath := filepath.Join(tmp, "oauth_client_cache.json")
+	cid1 := "111111111111-" + strings.Repeat("e", 32) + ".apps." + "googleusercontent.com"
+	sec1 := strings.Join([]string{"GOCSPX", strings.Repeat("f", 28)}, "-")
+	cid2 := "222222222222-" + strings.Repeat("g", 32) + ".apps." + "googleusercontent.com"
+	sec2 := strings.Join([]string{"GOCSPX", strings.Repeat("h", 28)}, "-")
+
+	binPath := filepath.Join(tmp, "ls_stat_fast.exe")
+	payload1 := []byte("PAD_" + cid1 + "_MID_" + sec1 + "_END")
+	payload2 := []byte("PAD_" + cid2 + "_MID_" + sec2 + "_END")
+	if len(payload1) != len(payload2) {
+		t.Fatalf("test payloads must have identical byte size: %d vs %d", len(payload1), len(payload2))
+	}
+	fixedMod := time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC)
+	if err := os.WriteFile(binPath, payload1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(binPath, fixedMod, fixedMod); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANTIGRAVITY_LS_BINARY", binPath)
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("ProgramFiles", tmp)
+
+	// 1. Cold run populates cache with (path, size, mtime)
+	got1, err := pecred.DiscoverCredentialsWithCache("", cachePath)
+	if err != nil || got1.ClientID != cid1 || got1.ClientSecret != sec1 {
+		t.Fatalf("cold DiscoverCredentialsWithCache failed: %+v err=%v", got1, err)
+	}
+
+	// 2. Replace bytes in-place with payload2 while keeping (path, size, mtime) identical:
+	// Stat-validated fast path MUST return cached cid1 without re-reading the binary from disk!
+	if err := os.WriteFile(binPath, payload2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(binPath, fixedMod, fixedMod); err != nil {
+		t.Fatal(err)
+	}
+	gotCached, errCached := pecred.DiscoverCredentialsWithCache("", cachePath)
+	if errCached != nil || gotCached.ClientID != cid1 || gotCached.ClientSecret != sec1 {
+		t.Fatalf("expected O(1) stat-validated cache hit returning %q without re-reading unchanged binary, got %+v err=%v", cid1, gotCached, errCached)
+	}
+
+	// 3. Advance mtime by +5s (simulating an Antigravity IDE update): cache MUST invalidate and extract cid2!
+	updatedMod := fixedMod.Add(5 * time.Second)
+	if err := os.Chtimes(binPath, updatedMod, updatedMod); err != nil {
+		t.Fatal(err)
+	}
+	gotUpdated, errUpdated := pecred.DiscoverCredentialsWithCache("", cachePath)
+	if errUpdated != nil || gotUpdated.ClientID != cid2 || gotUpdated.ClientSecret != sec2 {
+		t.Fatalf("expected mtime change to invalidate cache and extract updated %q, got %+v err=%v", cid2, gotUpdated, errUpdated)
 	}
 }

@@ -166,8 +166,14 @@ func TestProxyDriftLock_StepBoundaryDeferralCheckHubsAuthValidAndActiveTrafficHe
 	mu.Unlock()
 
 	eng.RebindCloudCodeProxyWhenStepIdle(context.Background())
-	if got := forceRebindWhileInFlight.Load(); got != 0 {
-		t.Fatalf("RebindCloudCodeProxyWhenStepIdle MUST NOT execute ForceBindCloudCodeURL while InFlightSteps > 0, got %d", got)
+	if got := forceRebindWhileInFlight.Load(); got < 1 {
+		t.Fatalf("RebindCloudCodeProxyWhenStepIdle MUST immediately re-lock ForceBindCloudCodeURL even while InFlightSteps > 0 to protect sibling concurrent conversations, got %d", got)
+	}
+	mu.Lock()
+	gotMidStreamLock := lsEndpointURL
+	mu.Unlock()
+	if gotMidStreamLock != wantProxyURL {
+		t.Fatalf("expected immediate mid-stream re-lock to %q while sibling stream is active, got %q", wantProxyURL, gotMidStreamLock)
 	}
 
 	close(releaseStream)

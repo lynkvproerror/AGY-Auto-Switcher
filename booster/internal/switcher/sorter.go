@@ -72,6 +72,73 @@ func IsFreeWeeklyOnlyGemini(tier string, wkFrac, fhFrac float64, fhReset string)
 	return math.Abs(fhFrac-wkFrac) <= 1e-6
 }
 
+var wireSlugToPlaceholder = map[string]string{
+	"gemini-4-neon-high":           "MODEL_PLACEHOLDER_M532",
+	"gemini-4-neon-medium":         "MODEL_PLACEHOLDER_M533",
+	"gemini-4-neon-low":            "MODEL_PLACEHOLDER_M534",
+	"gemini-4-neon-xhigh":          "MODEL_PLACEHOLDER_M535",
+	"gemini-4-carbon-high":         "MODEL_PLACEHOLDER_M427",
+	"gemini-4-carbon-medium":       "MODEL_PLACEHOLDER_M437",
+	"gemini-4-carbon-low":          "MODEL_PLACEHOLDER_M438",
+	"gemini-helium-high":           "MODEL_PLACEHOLDER_M556",
+	"gemini-helium-medium":         "MODEL_PLACEHOLDER_M557",
+	"gemini-helium-low":            "MODEL_PLACEHOLDER_M558",
+	"gemini-helium-xhigh":          "MODEL_PLACEHOLDER_M559",
+	"gemini-4-hydrogen-high":       "MODEL_PLACEHOLDER_M525",
+	"gemini-4-hydrogen-medium":     "MODEL_PLACEHOLDER_M526",
+	"gemini-4-hydrogen-low":        "MODEL_PLACEHOLDER_M527",
+	"gemini-4-hydrogen-xhigh":      "MODEL_PLACEHOLDER_M528",
+	"gemini-pro-orchestrator-neon": "MODEL_PLACEHOLDER_M537",
+	"gemini-pro-orchestrator":      "MODEL_PLACEHOLDER_M667",
+	"claude-opus-5-5-low":          "MODEL_PLACEHOLDER_M400",
+	"claude-opus-5-5-medium":       "MODEL_PLACEHOLDER_M401",
+	"claude-opus-5-5-high":         "MODEL_PLACEHOLDER_M402",
+	"claude-sonnet-5-5-low":        "MODEL_PLACEHOLDER_M403",
+	"claude-sonnet-5-5-medium":     "MODEL_PLACEHOLDER_M404",
+	"claude-sonnet-5-5-high":       "MODEL_PLACEHOLDER_M405",
+}
+
+// CanonicalModelAliases returns normalized lowercase lookup tokens for a model identifier, expanding known
+// Antigravity wire slugs ("gemini-4-carbon-high") and internal enum placeholders ("MODEL_PLACEHOLDER_M427")
+// bidirectionally so SupportedModels, UnsupportedModels, and pre-generation validation match across formats.
+func CanonicalModelAliases(modelID string) []string {
+	raw := strings.TrimSpace(modelID)
+	if raw == "" {
+		return nil
+	}
+	low := strings.ToLower(raw)
+	out := []string{low}
+	if ph, ok := wireSlugToPlaceholder[low]; ok {
+		out = append(out, strings.ToLower(ph))
+		return out
+	}
+	for slug, ph := range wireSlugToPlaceholder {
+		if strings.EqualFold(ph, raw) {
+			out = append(out, slug)
+			break
+		}
+	}
+	return out
+}
+
+// ModelsEquivalent reports whether two model identifiers refer to the same model (matching case-insensitively
+// or via bidirectional wire-slug <-> MODEL_PLACEHOLDER_M* equivalence).
+func ModelsEquivalent(a string, b string) bool {
+	aliasesA := CanonicalModelAliases(a)
+	if len(aliasesA) == 0 {
+		return false
+	}
+	aliasesB := CanonicalModelAliases(b)
+	for _, xa := range aliasesA {
+		for _, xb := range aliasesB {
+			if xa == xb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // SupportsRequiredModels evaluates whether this account is compatible with all active conversation models.
 // Any model recorded in UnsupportedModels (e.g. from a prior HTTP 404 entity cohort rejection) immediately marks
 // the account incompatible; PRO_TRIAL accounts additionally reject Carbon, Neon, and Claude models; and if
@@ -83,16 +150,16 @@ func (q AccountQuota) SupportsRequiredModels(required []string) bool {
 	tierGrp := CanonicalTierGroup(q.Tier)
 	isTrial := tierGrp == TierGroupTrial
 	isFreeStarter := tierGrp == TierGroupFree && !q.HasClaudeQuota
-	unsup := make(map[string]bool, len(q.UnsupportedModels))
+	unsup := make(map[string]bool, len(q.UnsupportedModels)*2)
 	for _, m := range q.UnsupportedModels {
-		if t := strings.TrimSpace(m); t != "" {
-			unsup[t] = true
+		for _, al := range CanonicalModelAliases(m) {
+			unsup[al] = true
 		}
 	}
-	sup := make(map[string]bool, len(q.SupportedModels))
+	sup := make(map[string]bool, len(q.SupportedModels)*2)
 	for _, m := range q.SupportedModels {
-		if t := strings.TrimSpace(m); t != "" {
-			sup[t] = true
+		for _, al := range CanonicalModelAliases(m) {
+			sup[al] = true
 		}
 	}
 	for _, req := range required {
@@ -103,11 +170,23 @@ func (q AccountQuota) SupportsRequiredModels(required []string) bool {
 		if (isTrial || (isFreeStarter && len(sup) == 0)) && isBlockedOnProTrial(r) {
 			return false
 		}
-		if unsup[r] {
-			return false
+		reqAliases := CanonicalModelAliases(r)
+		for _, al := range reqAliases {
+			if unsup[al] {
+				return false
+			}
 		}
-		if len(sup) > 0 && !sup[r] {
-			return false
+		if len(sup) > 0 {
+			matchedSup := false
+			for _, al := range reqAliases {
+				if sup[al] {
+					matchedSup = true
+					break
+				}
+			}
+			if !matchedSup {
+				return false
+			}
 		}
 	}
 	return true

@@ -26,53 +26,31 @@ var (
 )
 
 type cachedClientCreds struct {
-	ClientID     string `json:"client_id"`
-	ClientSecret string `json:"client_secret"`
+	ClientID        string `json:"client_id"`
+	ClientSecret    string `json:"client_secret"`
+	SourcePath      string `json:"source_path,omitempty"`
+	SourceSize      int64  `json:"source_size,omitempty"`
+	SourceModUnixNs int64  `json:"source_mod_unix_ns,omitempty"`
+	AsarSize        int64  `json:"asar_size,omitempty"`
+	AsarModUnixNs   int64  `json:"asar_mod_unix_ns,omitempty"`
 }
 
-// DiscoverCredentialsWithCache discovers OAuth client parameters dynamically via DiscoverCredentials and atomically
-// caches valid results at cachePath, falling back to cached credentials if a future Antigravity update shifts PE code
-// layout or adopts secretless PKCE so the daemon never hard-exits on startup.
-func DiscoverCredentialsWithCache(repoRoot string, cachePath string) (ClientCredentials, error) {
-	creds, err := DiscoverCredentials(repoRoot)
-	if err == nil && strings.TrimSpace(creds.ClientID) != "" && strings.TrimSpace(creds.ClientSecret) != "" {
-		if cp := strings.TrimSpace(cachePath); cp != "" {
-			if mkErr := os.MkdirAll(filepath.Dir(cp), 0o700); mkErr == nil {
-				if raw, jErr := json.Marshal(cachedClientCreds{
-					ClientID:     creds.ClientID,
-					ClientSecret: creds.ClientSecret,
-				}); jErr == nil {
-					tmp := cp + ".tmp"
-					if wErr := os.WriteFile(tmp, raw, 0o600); wErr == nil {
-						_ = os.Rename(tmp, cp)
-					}
-				}
-			}
-		}
-		return creds, nil
+func statSourceAndSiblingAsar(binaryPath string) (binSize int64, binModNs int64, asarSize int64, asarModNs int64, ok bool) {
+	st, err := os.Stat(binaryPath)
+	if err != nil || st.IsDir() {
+		return 0, 0, 0, 0, false
 	}
-	if cp := strings.TrimSpace(cachePath); cp != "" {
-		if raw, rErr := os.ReadFile(cp); rErr == nil {
-			var cached cachedClientCreds
-			if json.Unmarshal(raw, &cached) == nil {
-				cid := strings.TrimSpace(cached.ClientID)
-				sec := strings.TrimSpace(cached.ClientSecret)
-				if reClientID.MatchString(cid) && sec != "" {
-					return ClientCredentials{ClientID: cid, ClientSecret: sec}, nil
-				}
-			}
-		}
+	binSize = st.Size()
+	binModNs = st.ModTime().UnixNano()
+	resDir := filepath.Dir(filepath.Dir(binaryPath))
+	if asarSt, aErr := os.Stat(filepath.Join(resDir, "app.asar")); aErr == nil && !asarSt.IsDir() {
+		asarSize = asarSt.Size()
+		asarModNs = asarSt.ModTime().UnixNano()
 	}
-	return ClientCredentials{}, err
+	return binSize, binModNs, asarSize, asarModNs, true
 }
 
-// DiscoverCredentials locates OAuth client parameters dynamically from environment variables or
-// the installed Antigravity IDE (pairing app.asar's personal auth/aicode clientId with language_server.exe's PE .text references).
-func DiscoverCredentials(repoRoot string) (ClientCredentials, error) {
-	if envID, envSec := strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_ID")), strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_SECRET")); envID != "" && envSec != "" {
-		return ClientCredentials{ClientID: envID, ClientSecret: envSec}, nil
-	}
-
+func candidateBinaryPaths(repoRoot string) []string {
 	var candidates []string
 	if envBin := strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_BINARY")); envBin != "" {
 		candidates = append(candidates, envBin)
@@ -91,21 +69,114 @@ func DiscoverCredentials(repoRoot string) (ClientCredentials, error) {
 	if strings.TrimSpace(repoRoot) != "" {
 		candidates = append(candidates, filepath.Join(repoRoot, "release_pkg", "bin", "AS_Auto_Switcher.exe"))
 	}
+	return candidates
+}
+
+func firstExistingCandidate(repoRoot string) string {
+	for _, path := range candidateBinaryPaths(repoRoot) {
+		if st, err := os.Stat(path); err == nil && !st.IsDir() {
+			return path
+		}
+	}
+	return ""
+}
+
+// DiscoverCredentialsWithCache returns OAuth client parameters in <1ms from cachePath whenever the installed
+// IDE binary's path, size, and mtime match cached metadata (avoiding 270 MB synchronous binary/asar scans on boot),
+// re-extracting automatically when the IDE binary updates and falling back to cached credentials if a future
+// IDE build adopts secretless PKCE.
+func DiscoverCredentialsWithCache(repoRoot string, cachePath string) (ClientCredentials, error) {
+	if envID, envSec := strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_ID")), strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_SECRET")); envID != "" && envSec != "" {
+		return ClientCredentials{ClientID: envID, ClientSecret: envSec}, nil
+	}
+
+	cp := strings.TrimSpace(cachePath)
+	var cached cachedClientCreds
+	hasValidCached := false
+	if cp != "" {
+		if raw, rErr := os.ReadFile(cp); rErr == nil {
+			if json.Unmarshal(raw, &cached) == nil {
+				cid := strings.TrimSpace(cached.ClientID)
+				sec := strings.TrimSpace(cached.ClientSecret)
+				if reClientID.MatchString(cid) && sec != "" {
+					cached.ClientID = cid
+					cached.ClientSecret = sec
+					hasValidCached = true
+				}
+			}
+		}
+	}
+
+	if hasValidCached && strings.TrimSpace(cached.SourcePath) != "" && cached.SourceSize > 0 && cached.SourceModUnixNs != 0 {
+		cand := firstExistingCandidate(repoRoot)
+		if cand != "" && strings.EqualFold(filepath.Clean(cand), filepath.Clean(cached.SourcePath)) {
+			if bSize, bMod, aSize, aMod, ok := statSourceAndSiblingAsar(cand); ok {
+				if bSize == cached.SourceSize && bMod == cached.SourceModUnixNs && aSize == cached.AsarSize && aMod == cached.AsarModUnixNs {
+					return ClientCredentials{ClientID: cached.ClientID, ClientSecret: cached.ClientSecret}, nil
+				}
+			}
+		}
+	}
+
+	creds, sourceBin, err := discoverCredentialsWithSource(repoRoot)
+	if err == nil && strings.TrimSpace(creds.ClientID) != "" && strings.TrimSpace(creds.ClientSecret) != "" {
+		if cp != "" {
+			entry := cachedClientCreds{
+				ClientID:     creds.ClientID,
+				ClientSecret: creds.ClientSecret,
+				SourcePath:   sourceBin,
+			}
+			if sourceBin != "" {
+				if bSize, bMod, aSize, aMod, ok := statSourceAndSiblingAsar(sourceBin); ok {
+					entry.SourceSize = bSize
+					entry.SourceModUnixNs = bMod
+					entry.AsarSize = aSize
+					entry.AsarModUnixNs = aMod
+				}
+			}
+			if mkErr := os.MkdirAll(filepath.Dir(cp), 0o700); mkErr == nil {
+				if raw, jErr := json.Marshal(entry); jErr == nil {
+					tmp := cp + ".tmp"
+					if wErr := os.WriteFile(tmp, raw, 0o600); wErr == nil {
+						_ = os.Rename(tmp, cp)
+					}
+				}
+			}
+		}
+		return creds, nil
+	}
+	if hasValidCached {
+		return ClientCredentials{ClientID: cached.ClientID, ClientSecret: cached.ClientSecret}, nil
+	}
+	return ClientCredentials{}, err
+}
+
+// DiscoverCredentials locates OAuth client parameters dynamically from environment variables or
+// the installed Antigravity IDE (pairing app.asar's personal auth/aicode clientId with language_server.exe's PE .text references).
+func DiscoverCredentials(repoRoot string) (ClientCredentials, error) {
+	creds, _, err := discoverCredentialsWithSource(repoRoot)
+	return creds, err
+}
+
+func discoverCredentialsWithSource(repoRoot string) (ClientCredentials, string, error) {
+	if envID, envSec := strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_ID")), strings.TrimSpace(os.Getenv("AS_OAUTH_CLIENT_SECRET")); envID != "" && envSec != "" {
+		return ClientCredentials{ClientID: envID, ClientSecret: envSec}, "", nil
+	}
 
 	var lastErr error
-	for _, path := range candidates {
+	for _, path := range candidateBinaryPaths(repoRoot) {
 		if st, err := os.Stat(path); err == nil && !st.IsDir() {
 			creds, exErr := ExtractFromFile(path)
 			if exErr == nil {
-				return creds, nil
+				return creds, path, nil
 			}
 			lastErr = exErr
 		}
 	}
 	if lastErr != nil {
-		return ClientCredentials{}, lastErr
+		return ClientCredentials{}, "", lastErr
 	}
-	return ClientCredentials{}, errors.New("không tìm thấy cài đặt Antigravity (language_server.exe) hoặc biến môi trường AS_OAUTH_CLIENT_ID")
+	return ClientCredentials{}, "", errors.New("không tìm thấy cài đặt Antigravity (language_server.exe) hoặc biến môi trường AS_OAUTH_CLIENT_ID")
 }
 
 // ExtractFromFile extracts OAuth client credentials dynamically from a binary (plus sibling app.asar scope metadata if present).

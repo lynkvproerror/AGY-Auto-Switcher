@@ -1245,10 +1245,23 @@
       });
     }
 
+    let refreshStatusInFlight = false;
+    let refreshStatusQueued = false;
+
     async function refreshStatus() {
+      if (refreshStatusInFlight) {
+        refreshStatusQueued = true;
+        return;
+      }
+      refreshStatusInFlight = true;
       const pollStartEditSeq = configEditSeq;
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      const abortTid = ctl ? setTimeout(() => { try { ctl.abort(); } catch (_) {} }, 5500) : null;
       try {
-        const res = await fetch('/api/status');
+        const res = await fetch('/api/status', {
+          cache: 'no-store',
+          signal: ctl ? ctl.signal : undefined,
+        });
         const data = await res.json();
 
         const sw = data.switcher || {};
@@ -1832,7 +1845,15 @@
           }
         }
         wasOAuthPending = hasPendingOAuth;
-      } catch (e) {}
+      } catch (e) {
+      } finally {
+        if (abortTid) clearTimeout(abortTid);
+        refreshStatusInFlight = false;
+        if (refreshStatusQueued) {
+          refreshStatusQueued = false;
+          setTimeout(refreshStatus, 60);
+        }
+      }
     }
 
     async function saveSwitcherConfig() {

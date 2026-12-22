@@ -592,6 +592,113 @@ func TestServer_PrimeTimersAndConfigPatchEndpoint(t *testing.T) {
 	}
 }
 
+func TestServer_RefreshAllQuotasAlsoPrimesFreeAndUntickedAccounts_AndDynamicPrimeTimeout(t *testing.T) {
+	var mu sync.Mutex
+	primedToks := map[string]bool{}
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"currentTier":             map[string]any{"id": "free-tier", "name": "Antigravity"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":generateContent"):
+			mu.Lock()
+			primedToks[tok] = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{}})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			mu.Lock()
+			isPrimed := primedToks[tok]
+			mu.Unlock()
+			now := time.Now().UTC()
+			rst := now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+			desc := ""
+			frac := 1.0
+			if isPrimed {
+				rst = now.Add(7*24*time.Hour - 3*time.Minute).Format(time.RFC3339)
+				desc = "You have used some of your weekly limit."
+				frac = 0.999996
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": frac, "resetTime": rst, "description": desc},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer cloudSrv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	// Seed 50 FREE accounts (1 "on" with real token + 49 "off" so RecommendedPrimeTimeout scales across 50 accounts quickly)
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "free.live@example.com", AccessToken: "tok-free-live", RefreshToken: "rt-free-live",
+		Expiry: time.Now().Add(time.Hour), ProjectID: "aicode-consumers", Tier: "FREE", Status: "on",
+	})
+	for i := 0; i < 49; i++ {
+		em := filepath.Base(tmp) + "_" + string(rune('a'+(i%26))) + string(rune('0'+(i/26))) + "@example.com"
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-off", RefreshToken: "rt-off",
+			Expiry: time.Now().Add(time.Hour), ProjectID: "aicode-consumers", Tier: "FREE", Status: "off",
+		})
+		_ = vStore.SetAccountStatus(em, "off")
+	}
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	// Even when AllowFree=false AND AutoPrimeTimers=false, clicking global "🔄 Làm mới" (POST /api/switcher/refresh-quota {"email":""})
+	// MUST anchor untouched Weekly timers on status="on" FREE accounts!
+	cfg := switcher.DefaultConfig()
+	cfg.AllowFree = false
+	cfg.AutoPrimeTimers = false
+	_, _ = cfgStore.Update(cfg)
+
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), cloudSrv.URL)
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		PrimeStepDelay:   1 * time.Millisecond,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return nil
+		},
+	})
+
+	if gotTimeout := eng.RecommendedPrimeTimeout(); gotTimeout < 5*time.Minute {
+		t.Fatalf("expected RecommendedPrimeTimeout for 50 accounts >= 5m, got %v", gotTimeout)
+	}
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{ClientID: "cid", ClientSecret: "sec"})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/switcher/refresh-quota", "application/json", strings.NewReader(`{"email":""}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/refresh-quota failed: %v %v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if q, ok := qs.Get("free.live@example.com"); ok && q.WeeklyReset != "" {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	qAfter, _ := qs.Get("free.live@example.com")
+	t.Fatalf("expected global POST /api/switcher/refresh-quota to prime untouched FREE account WeeklyReset, got %+v", qAfter)
+}
+
 func TestServer_OpenVerifyEndpoint_LaunchesMatchingProfileAndAutoUnlocks(t *testing.T) {
 	var mu sync.Mutex
 	verified := false
@@ -2493,8 +2600,8 @@ func TestControlCenterUI_HeadlessChromiumDOM_PresetsSteppersRaceAndViewportWrap(
 	if initDOM.Overflow {
 		t.Fatalf("expected zero horizontal overflow at 1120px viewport")
 	}
-	if !strings.Contains(initDOM.ActivePill, "Tuần 5.2%") || !strings.Contains(initDOM.ActivePill, "Giờ (5h) 87%") {
-		t.Fatalf("expected active pill to show 1-decimal 'Tuần 5.2%%' and integer 'Giờ (5h) 87%%', got %q", initDOM.ActivePill)
+	if !strings.Contains(initDOM.ActivePill, "Tuần 5.2%") || !strings.Contains(initDOM.ActivePill, "Giờ (5h) 86.7%") {
+		t.Fatalf("expected active pill to show 1-decimal 'Tuần 5.2%%' and 'Giờ (5h) 86.7%%', got %q", initDOM.ActivePill)
 	}
 	for _, wantBadge := range []string{"Chạm ngưỡng 5h (Gemini)", "Chạm ngưỡng Tuần (Gemini)"} {
 		if !strings.Contains(initDOM.TableText, wantBadge) {

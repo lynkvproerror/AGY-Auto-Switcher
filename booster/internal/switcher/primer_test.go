@@ -266,8 +266,24 @@ func TestPrimeUntouchedTimers_WeeklyAndStandby5hAndTierProtection(t *testing.T) 
 			if st.cl5hRst != "" {
 				cl5hDesc = "You have used some of your 5-hour limit."
 			}
-			resp := map[string]any{
-				"groups": []map[string]any{
+			var groups []map[string]any
+			if st.tier == "FREE" {
+				gemWkResetOut := st.gemWkRst
+				if gemWkResetOut == "" {
+					// Simulate CloudCode rolling 7d placeholder on untouched FREE weekly bucket
+					gemWkResetOut = time.Now().UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339)
+				}
+				groups = []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"description": "Models within this group: Gemini Helium, Gemini Hydrogen",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": st.gemWk, "resetTime": gemWkResetOut, "description": gemWkDesc},
+						},
+					},
+				}
+			} else {
+				groups = []map[string]any{
 					{
 						"displayName": "Gemini Models",
 						"buckets": []map[string]any{
@@ -282,8 +298,9 @@ func TestPrimeUntouchedTimers_WeeklyAndStandby5hAndTierProtection(t *testing.T) 
 							{"bucketId": "3p-5h", "window": "5h", "remainingFraction": st.cl5h, "resetTime": st.cl5hRst, "description": cl5hDesc},
 						},
 					},
-				},
+				}
 			}
+			resp := map[string]any{"groups": groups}
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(resp)
 		default:
@@ -359,24 +376,36 @@ func TestPrimeUntouchedTimers_WeeklyAndStandby5hAndTierProtection(t *testing.T) 
 	// Expected primes:
 	// 1. active@example.com -> Claude Weekly (1)
 	// 2. fresh_pro@example.com -> Gemini Weekly (1) + Claude Weekly (1)
-	// 3. standby1@example.com -> top-1 standby Gemini 5h pre-warm (1)
-	// Total PrimedGemini = 2 (fresh_pro weekly + standby1 5h), PrimedClaude = 2 (active + fresh_pro), PreWarmed5h = 1
-	if rep.PrimedGemini != 2 || rep.PrimedClaude != 2 || rep.PreWarmed5h != 1 {
+	// 3. free@example.com -> Gemini Weekly (1) (FREE status="on" weekly clock anchored!)
+	// 4. standby1@example.com -> top-1 standby Gemini 5h pre-warm (1)
+	// Total PrimedGemini = 3 (fresh_pro weekly + free weekly + standby1 5h), PrimedClaude = 2 (active + fresh_pro), PreWarmed5h = 1
+	if rep.PrimedGemini != 3 || rep.PrimedClaude != 2 || rep.PreWarmed5h != 1 {
 		t.Fatalf("unexpected PrimeReport: %+v (calls=%+v)", rep, genCalls)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
+	sawFreePrime := false
 	for _, c := range genCalls {
-		if c.token == "tok-free" || c.token == "tok-disabled" || c.token == "tok-depleted" || c.token == "tok-low-wk" || c.token == "tok-standby2" {
+		if c.token == "tok-free" {
+			sawFreePrime = true
+		}
+		if c.token == "tok-disabled" || c.token == "tok-depleted" || c.token == "tok-low-wk" || c.token == "tok-standby2" {
 			t.Fatalf("forbidden/unintended prime call fired on %+v", c)
 		}
 	}
+	if !sawFreePrime {
+		t.Fatalf("expected FREE account (status=on) weekly timer to be primed, calls=%+v", genCalls)
+	}
 
-	// Verify QuotaStore now holds anchored reset timestamps for fresh_pro and standby1!
+	// Verify QuotaStore now holds anchored reset timestamps for fresh_pro, free, and standby1!
 	qFresh, _ := qs.Get("fresh_pro@example.com")
 	if qFresh.WeeklyReset == "" || qFresh.FiveHourReset == "" || qFresh.ClaudeWeeklyReset == "" || qFresh.ClaudeFiveHourReset == "" {
 		t.Fatalf("expected all 4 reset clocks anchored on fresh_pro@example.com, got %+v", qFresh)
+	}
+	qFree, _ := qs.Get("free@example.com")
+	if qFree.WeeklyReset == "" || qFree.FiveHourReset != "" {
+		t.Fatalf("expected FREE weekly clock anchored without synthetic 5h reset on free@example.com, got %+v", qFree)
 	}
 	qStandby1, _ := qs.Get("standby1@example.com")
 	if qStandby1.FiveHourReset == "" {
@@ -605,4 +634,195 @@ func TestTriggerAutoPrimeAsync_CoalescesAndPrimesOnSwitch(t *testing.T) {
 	}
 	qProm, _ := qs.Get("promoted@example.com")
 	t.Fatalf("expected promoted@example.com 5h clock to auto-prime after switch without manual button, got %+v", qProm)
+}
+
+func TestPrimeUntouchedTimers_FreeAndUntickedTiersStillAnchorWeekly_AndModelFallback403Placeholder(t *testing.T) {
+	now := time.Now().UTC()
+	var mu sync.Mutex
+	var genCalls []string
+	primed := map[string]bool{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			if strings.HasPrefix(tok, "tok-free") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"cloudaicompanionProject": "aicode-consumers",
+					"currentTier":             map[string]any{"id": "free-tier", "name": "Antigravity"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro", "upgradeSubscriptionText": "Free trial"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":fetchAvailableModels"):
+			// Return disabled paid entries + placeholder-keyed enabled model to verify metadata-aware dynamic discovery
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"defaultAgentModelId": "MODEL_PLACEHOLDER_M558",
+				"models": map[string]any{
+					"gemini-4-carbon-disabled": map[string]any{"displayName": "Gemini Carbon", "disabled": true, "model": "MODEL_PLACEHOLDER_M670"},
+					"claude-sonnet-5-5-disabled": map[string]any{"displayName": "Claude Sonnet 5.5", "disabled": true, "model": "MODEL_PLACEHOLDER_M539"},
+					"MODEL_PLACEHOLDER_M558": map[string]any{"displayName": "Gemini Helium (Low)", "model": "MODEL_PLACEHOLDER_M558"},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, ":generateContent"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			model, _ := body["model"].(string)
+			mu.Lock()
+			genCalls = append(genCalls, tok+":"+model)
+			mu.Unlock()
+			// Simulate model-level 403/404 on static defaultGeminiPrimeModels so PrimeAccountPool MUST fall through
+			// past 403 (instead of aborting early!) into discoverLightestPoolModels and succeed on MODEL_PLACEHOLDER_M558!
+			switch model {
+			case "gemini-4-hydrogen-low", "gemini-helium-low":
+				http.Error(w, `{"error":{"code":403,"message":"model restricted in cohort"}}`, http.StatusForbidden)
+				return
+			case "gemini-4-neon-low", "gemini-4-carbon-low":
+				http.Error(w, `{"error":{"code":404,"message":"not found"}}`, http.StatusNotFound)
+				return
+			case "gemini-4-carbon-disabled", "claude-sonnet-5-5-disabled":
+				t.Errorf("discoverLightestPoolModels MUST skip disabled models, got call to %s", model)
+				http.Error(w, `{"error":{"code":403,"message":"disabled"}}`, http.StatusForbidden)
+				return
+			}
+			mu.Lock()
+			primed[tok] = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{}})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			mu.Lock()
+			isPrimed := primed[tok]
+			mu.Unlock()
+			wkRst := now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+			wkDesc := ""
+			wkFrac := 1.0
+			if isPrimed {
+				wkRst = now.Add(7*24*time.Hour - 2*time.Minute).Format(time.RFC3339)
+				wkDesc = "You have used some of your weekly limit."
+				wkFrac = 0.999996
+			}
+			if strings.HasPrefix(tok, "tok-free") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"groups": []map[string]any{
+						{
+							"displayName": "Gemini Models",
+							"buckets": []map[string]any{
+								{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": wkFrac, "resetTime": wkRst, "description": wkDesc},
+							},
+						},
+					},
+				})
+				return
+			}
+			fhRst := now.Add(5 * time.Hour).Format(time.RFC3339)
+			fhDesc := ""
+			if isPrimed {
+				fhRst = now.Add(4*time.Hour + 59*time.Minute).Format(time.RFC3339)
+				fhDesc = "You have used some of your 5-hour limit."
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": wkFrac, "resetTime": wkRst, "description": wkDesc},
+							{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": wkFrac, "resetTime": fhRst, "description": fhDesc},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	storeDir := filepath.Join(t.TempDir(), "store")
+	vStore := vault.NewMultiStore([]string{storeDir})
+	for _, acc := range []struct{ email, tok, tier, st string }{
+		{"pro.active@example.com", "tok-pro-act", "PRO", "on"},
+		{"free.unticked@example.com", "tok-free-1", "FREE", "on"},
+		{"trial.unticked.fresh@example.com", "tok-trial-fresh", "PRO_TRIAL", "on"},
+		{"trial.unticked.standby5h@example.com", "tok-trial-5h", "PRO_TRIAL", "on"},
+		{"free.off@example.com", "tok-free-off", "FREE", "off"},
+	} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: acc.email, AccessToken: acc.tok, RefreshToken: "rt-" + acc.tok,
+			Expiry: now.Add(time.Hour), ProjectID: "aicode-consumers", Tier: acc.tier, Status: acc.st,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if acc.st == "off" {
+			_ = vStore.SetAccountStatus(acc.email, "off")
+		}
+	}
+
+	// User config matches live setup: ONLY AllowPro=true; AllowFree=false, AllowTrial=false, AllowUltra=false!
+	cfgStore := switcher.NewConfigStore(filepath.Join(t.TempDir(), "cfg.json"))
+	cfg := switcher.DefaultConfig()
+	cfg.AllowPro = true
+	cfg.AllowUltra = false
+	cfg.AllowTrial = false
+	cfg.AllowFree = false
+	cfg.PreWarm5hCount = 3
+	_, _ = cfgStore.Update(cfg)
+
+	qs := switcher.NewQuotaStore(t.TempDir(), srv.URL)
+	qs.Set(switcher.AccountQuota{
+		Email: "pro.active@example.com", Tier: "PRO", ProjectID: "aicode-consumers",
+		WeeklyFraction: 0.70, FiveHourFraction: 0.70,
+		WeeklyReset: now.Add(96 * time.Hour).Format(time.RFC3339), FiveHourReset: now.Add(2 * time.Hour).Format(time.RFC3339),
+	})
+	// Untouched 100% FREE account (WeeklyReset == "", FiveHourFraction mirrored = 1.0)
+	qs.Set(switcher.AccountQuota{
+		Email: "free.unticked@example.com", Tier: "FREE", ProjectID: "aicode-consumers",
+		WeeklyFraction: 1.0, FiveHourFraction: 1.0,
+	})
+	// Untouched 100% PRO_TRIAL account even though AllowTrial=false -> Pass 1 MUST still anchor its 7-day Weekly clock!
+	qs.Set(switcher.AccountQuota{
+		Email: "trial.unticked.fresh@example.com", Tier: "PRO_TRIAL", ProjectID: "aicode-consumers",
+		WeeklyFraction: 1.0, FiveHourFraction: 1.0,
+	})
+	// Already weekly-anchored PRO_TRIAL account with empty 5h reset -> Pass 2 MUST NOT pre-warm 5h while AllowTrial=false!
+	qs.Set(switcher.AccountQuota{
+		Email: "trial.unticked.standby5h@example.com", Tier: "PRO_TRIAL", ProjectID: "aicode-consumers",
+		WeeklyFraction: 0.85, FiveHourFraction: 1.0,
+		WeeklyReset: now.Add(72 * time.Hour).Format(time.RFC3339),
+	})
+	qs.Set(switcher.AccountQuota{
+		Email: "free.off@example.com", Tier: "FREE", ProjectID: "aicode-consumers",
+		WeeklyFraction: 1.0, FiveHourFraction: 1.0,
+	})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		PrimeStepDelay:   1 * time.Millisecond,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "pro.active@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+
+	rep, err := eng.PrimeUntouchedTimers(context.Background(), true)
+	if err != nil {
+		t.Fatalf("PrimeUntouchedTimers failed: %v", err)
+	}
+	if rep.PrimedGemini != 2 || rep.PreWarmed5h != 0 || len(rep.Errors) > 0 {
+		t.Fatalf("expected 2 weekly Gemini primes (free.unticked + trial.unticked.fresh) and 0 5h pre-warms, got rep=%+v calls=%+v", rep, genCalls)
+	}
+	if qFree, _ := qs.Get("free.unticked@example.com"); qFree.WeeklyReset == "" {
+		t.Fatalf("expected free.unticked@example.com WeeklyReset anchored even with AllowFree=false, got %+v", qFree)
+	}
+	if qTrial, _ := qs.Get("trial.unticked.fresh@example.com"); qTrial.WeeklyReset == "" {
+		t.Fatalf("expected trial.unticked.fresh@example.com WeeklyReset anchored even with AllowTrial=false, got %+v", qTrial)
+	}
+	if qTrial5h, _ := qs.Get("trial.unticked.standby5h@example.com"); qTrial5h.FiveHourReset != "" {
+		t.Fatalf("expected unticked tier trial.unticked.standby5h@example.com 5h clock NOT pre-warmed, got %+v", qTrial5h)
+	}
+	if qOff, _ := qs.Get("free.off@example.com"); qOff.WeeklyReset != "" {
+		t.Fatalf("expected status=off free.off@example.com NOT primed, got %+v", qOff)
+	}
 }

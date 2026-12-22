@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -250,7 +251,7 @@ func (s *Server) Handler() http.Handler {
 		case bSt.StagedReady:
 			mode = "staged_pending_restart"
 		}
-		return map[string]any{
+		out := map[string]any{
 			"state":             mode,
 			"connected_clients": clients,
 			"asar_patched":      bSt.AsarPatched,
@@ -264,7 +265,37 @@ func (s *Server) Handler() http.Handler {
 			"proxy_override":    proxyOverride,
 			"observer_ver":      uisync.ObserverVersion,
 			"bridge_marker":     uisync.BridgeMarker,
+			"quota_fresh":       false,
 		}
+		if s.switcherEngine != nil && strings.TrimSpace(curEmail) != "" {
+			if q, ok := s.switcherEngine.GetAccountQuota(curEmail); ok && !q.FromLiveSummaryOnly && !q.IsForbidden && !q.TosBlocked {
+				hydrated := q.ProjectID != "" || q.WeeklyReset != "" || q.FiveHourReset != "" || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != ""
+				if hydrated {
+					gemMin := math.Min(q.WeeklyFraction, q.FiveHourFraction)
+					gemReset := q.FiveHourReset
+					if switcher.IsFreeWeeklyOnlyGemini(q.Tier, q.WeeklyFraction, q.FiveHourFraction, q.FiveHourReset) {
+						gemMin = q.WeeklyFraction
+						gemReset = q.WeeklyReset
+					} else if q.WeeklyFraction < q.FiveHourFraction || strings.TrimSpace(gemReset) == "" {
+						gemReset = q.WeeklyReset
+					}
+					out["quota_fresh"] = true
+					out["gemini_min_fraction"] = gemMin
+					out["gemini_reset_time"] = gemReset
+					out["has_claude_quota"] = q.HasClaudeQuota
+					if q.HasClaudeQuota {
+						cldMin := math.Min(q.ClaudeWeeklyFraction, q.ClaudeFiveHourFraction)
+						cldReset := q.ClaudeFiveHourReset
+						if q.ClaudeWeeklyFraction < q.ClaudeFiveHourFraction || strings.TrimSpace(cldReset) == "" {
+							cldReset = q.ClaudeWeeklyReset
+						}
+						out["claude_min_fraction"] = cldMin
+						out["claude_reset_time"] = cldReset
+					}
+				}
+			}
+		}
+		return out
 	}
 
 	mux.HandleFunc("/api/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -727,10 +758,13 @@ func (s *Server) Handler() http.Handler {
 			// Run full staggered quota refresh purely via OAuth APIs (NEVER attach to Chrome CDP unless explicitly requested via sync_family:true)
 			famTriggered := req.SyncFamily && s.browserScanner != nil
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+				timeout := s.switcherEngine.RecommendedPrimeTimeout()
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				defer cancel()
 				_, _ = s.switcherEngine.RefreshQuotas(ctx, "")
-				s.switcherEngine.TriggerAutoPrimeAsync()
+				pCtx, cancelP := context.WithTimeout(context.Background(), timeout)
+				defer cancelP()
+				_, _ = s.switcherEngine.PrimeUntouchedTimers(pCtx, true)
 			}()
 			if famTriggered {
 				go func() {
@@ -783,7 +817,7 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Switcher Engine chưa được khởi tạo"})
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), s.switcherEngine.RecommendedPrimeTimeout())
 		defer cancel()
 		rep, err := s.switcherEngine.PrimeUntouchedTimers(ctx, true)
 		if err != nil {
@@ -1250,6 +1284,23 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(uisync.RenderMainWorldObserverJS()))
+	})
+
+	mux.HandleFunc("/api/ui-sync/relock-proxy", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if s.switcherEngine != nil {
+			s.switcherEngine.RequestUrgentProxyRelock()
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	isTurnBusyForUIActivate := func(gst idlegate.GateStatus) bool {

@@ -302,6 +302,7 @@ func TestTierToggles_EvacuateIfActiveTierDisabled_ManualGuard_ImportAndPrime(t *
 	now := time.Now().UTC()
 	var mu sync.Mutex
 	var primedTokens []string
+	primedSet := map[string]bool{}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -331,13 +332,24 @@ func TestTierToggles_EvacuateIfActiveTierDisabled_ManualGuard_ImportAndPrime(t *
 				})
 			}
 		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			mu.Lock()
+			isPrimed := primedSet[tok]
+			mu.Unlock()
+			wkRst, fhRst, desc := "", "", ""
+			frac := 1.0
+			if isPrimed {
+				wkRst = now.Add(7*24*time.Hour - 2*time.Minute).Format(time.RFC3339)
+				fhRst = now.Add(5*time.Hour - 2*time.Minute).Format(time.RFC3339)
+				desc = "You have used some of your limit."
+				frac = 0.999996
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"groups": []map[string]any{
 					{
 						"displayName": "Gemini Models",
 						"buckets": []map[string]any{
-							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 1.0},
-							{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1.0},
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": frac, "resetTime": wkRst, "description": desc},
+							{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": frac, "resetTime": fhRst, "description": desc},
 						},
 					},
 				},
@@ -345,6 +357,7 @@ func TestTierToggles_EvacuateIfActiveTierDisabled_ManualGuard_ImportAndPrime(t *
 		case strings.HasSuffix(r.URL.Path, ":generateContent"):
 			mu.Lock()
 			primedTokens = append(primedTokens, tok)
+			primedSet[tok] = true
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"candidates": []any{map[string]any{}}})
 		default:
@@ -427,7 +440,9 @@ func TestTierToggles_EvacuateIfActiveTierDisabled_ManualGuard_ImportAndPrime(t *
 		t.Fatalf("expected imported PRO_TRIAL account skipped when AllowTrial=false, got keep=%v detail=%q err=%v", keepTrial, detailTrial, err)
 	}
 
-	// 4. PrimeUntouchedTimers skips disabled PRO/TRIAL AND skips FREE, priming ONLY enabled ULTRA when AllowUltra=true!
+	// 4. PrimeUntouchedTimers Pass 1 anchors untouched 100% Weekly clocks for ALL status="on" accounts (including
+	// disabled auto-switch tiers PRO/TRIAL and untouched FREE if 100%), while Pass 2 5h pre-warm strictly honors IsTierEnabled!
+	// Wait briefly if background TriggerAutoPrimeAsync from step 3 already anchored them, then verify idempotent manual PrimeUntouchedTimers!
 	_, _ = cfgStore.Modify(func(cur switcher.Config) switcher.Config {
 		cur.AllowUltra = true
 		cur.AllowPro = false
@@ -439,16 +454,22 @@ func TestTierToggles_EvacuateIfActiveTierDisabled_ManualGuard_ImportAndPrime(t *
 	if pErr != nil {
 		t.Fatalf("PrimeUntouchedTimers failed: %v", pErr)
 	}
+	_ = rep
 	mu.Lock()
 	gotPrimed := append([]string(nil), primedTokens...)
 	mu.Unlock()
-	if rep.PrimedGemini == 0 || len(gotPrimed) == 0 {
-		t.Fatalf("expected enabled ULTRA account primed, got rep=%+v calls=%+v", rep, gotPrimed)
+	if len(gotPrimed) != 3 {
+		t.Fatalf("expected each of the 3 untouched 100%% Weekly accounts (ultra, pro, trial) primed once without duplicate re-priming, got calls=%+v rep=%+v", gotPrimed, rep)
 	}
+	wantPrimed := map[string]bool{"tok-ultra": true, "tok-pro": true, "tok-trial": true}
 	for _, tok := range gotPrimed {
-		if tok != "tok-ultra" {
-			t.Fatalf("expected ONLY tok-ultra primed when PRO/TRIAL disabled and FREE unprimed, got %q (all=%+v)", tok, gotPrimed)
+		if !wantPrimed[tok] {
+			t.Fatalf("unexpected prime token %q (all=%+v)", tok, gotPrimed)
 		}
+		delete(wantPrimed, tok)
+	}
+	if len(wantPrimed) > 0 {
+		t.Fatalf("missing expected Pass 1 weekly primes: %+v (got=%+v)", wantPrimed, gotPrimed)
 	}
 }
 

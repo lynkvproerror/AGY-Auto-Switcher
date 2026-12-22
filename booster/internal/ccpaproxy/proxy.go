@@ -51,6 +51,7 @@ type Config struct {
 	ValidateGenerationTarget func(ctx context.Context, target TargetAccount, modelID string) (reason string, ok bool)
 	OnStepIdle               func()
 	OnGenerationStep         func(email string, modelID string, phase string)
+	OnLoadCodeAssistDone     func(statusCode int)
 	OnActivity               func()
 }
 
@@ -74,6 +75,7 @@ type Proxy struct {
 	validateGenerationTarget func(ctx context.Context, target TargetAccount, modelID string) (string, bool)
 	onStepIdle               atomic.Pointer[func()]
 	onGenerationStep         atomic.Pointer[func(email string, modelID string, phase string)]
+	onLoadCodeAssistDone     atomic.Pointer[func(statusCode int)]
 	onActivity               atomic.Pointer[func()]
 
 	target               atomic.Pointer[TargetAccount]
@@ -126,6 +128,9 @@ func New(cfg Config) *Proxy {
 	}
 	if cfg.OnGenerationStep != nil {
 		p.SetOnGenerationStep(cfg.OnGenerationStep)
+	}
+	if cfg.OnLoadCodeAssistDone != nil {
+		p.SetOnLoadCodeAssistDone(cfg.OnLoadCodeAssistDone)
 	}
 	if cfg.OnActivity != nil {
 		p.SetOnActivity(cfg.OnActivity)
@@ -181,6 +186,31 @@ func (p *Proxy) emitGenerationStep(email string, modelID string, phase string) {
 		return
 	}
 	(*cbPtr)(strings.ToLower(strings.TrimSpace(email)), strings.TrimSpace(modelID), phase)
+}
+
+// SetOnLoadCodeAssistDone registers a callback invoked once a :loadCodeAssist response has finished streaming
+// and InFlightCatalogFetches has decremented so callers can defeat silent post-validation UpdateEndpointURL resets.
+func (p *Proxy) SetOnLoadCodeAssistDone(fn func(statusCode int)) {
+	if p == nil {
+		return
+	}
+	if fn == nil {
+		p.onLoadCodeAssistDone.Store(nil)
+		return
+	}
+	cb := fn
+	p.onLoadCodeAssistDone.Store(&cb)
+}
+
+func (p *Proxy) emitLoadCodeAssistDone(statusCode int) {
+	if p == nil || statusCode <= 0 {
+		return
+	}
+	cbPtr := p.onLoadCodeAssistDone.Load()
+	if cbPtr == nil || *cbPtr == nil {
+		return
+	}
+	(*cbPtr)(statusCode)
 }
 
 // UpdateTargetCreditsPolicyIfEmail atomically updates SuppressAICredits (and ProjectID if non-empty) when email is still the active proxy target.
@@ -676,6 +706,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origIsGzip := strings.Contains(strings.ToLower(r.Header.Get("Content-Encoding")), "gzip")
 	isLoadCA := strings.Contains(subPath, ":loadCodeAssist")
 	isCatalogFetch := isLoadCA || strings.Contains(subPath, ":fetchAvailableModels")
+	finalStatusCode := 0
+	if isLoadCA {
+		// Registered BEFORE defer p.endCatalogFetch() so LIFO execution decrements catalogInFlight to 0 first!
+		defer func() {
+			p.emitLoadCodeAssistDone(finalStatusCode)
+		}()
+	}
 	if isCatalogFetch {
 		p.beginCatalogFetch()
 		defer p.endCatalogFetch()
@@ -882,6 +919,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad gateway: no upstream response", http.StatusBadGateway)
 		return
 	}
+	finalStatusCode = resp.StatusCode
 	defer resp.Body.Close()
 	p.forwardedSteps.Add(1)
 

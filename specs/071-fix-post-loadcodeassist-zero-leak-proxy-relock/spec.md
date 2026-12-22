@@ -1,0 +1,23 @@
+# Spec: Fix Post LoadCodeAssist Zero-Leak Proxy Relock
+- **Status:** `completed`
+- **Profile:** `refactor`
+- **Created:** `2026-12-22`
+
+## Objective (What & Why)
+- **What:** Đóng hoàn toàn khe hở tự đặt lại địa chỉ máy chủ đích trong bộ nhớ của tiến trình nền mỗi chu kỳ xác thực định kỳ (~5–6 phút một lần ở mốc giây `:16`), bằng cách tự động khóa lại địa chỉ proxy nội bộ ngay sau khi yêu cầu kiểm tra `:loadCodeAssist` ngoại sinh hoàn tất mà không gây vòng lặp làm mới cache, đồng thời nâng cấp bộ quan sát giao diện để cho phép cập nhật nóng logic bộ đếm thời gian trên các cửa sổ đã mở từ trước.
+- **Why:** Khi tiến trình nền tự làm mới trạng thái xác thực sau khi hết hạn bộ đệm 5 phút, nó gửi một yêu cầu `:loadCodeAssist` qua proxy rồi âm thầm đặt lại biến địa chỉ đích trong bộ nhớ về máy chủ mặc định mà không ghi dòng log nào. Nếu tại thời điểm đó tài khoản cũ trong bộ nhớ đã về `0%` hạn mức (trong khi tài khoản mới đang chạy qua chế độ chuyển tiếp từng bước do có tác vụ nền bận), yêu cầu sinh nội dung đầu tiên sau mốc `:16` sẽ đi thẳng ra ngoài thay vì qua proxy và gặp lỗi `Error 2008` (`Your AI credits balance is too low to continue`).
+- **Target Users:** Người dùng chạy nhiều phiên hội thoại và tác vụ render/tác vụ nền dài liên tục nhiều ngày trên Antigravity mà không cần khởi động lại cửa sổ ứng dụng.
+
+## Boundaries
+- **Always do:** Chạy đầy đủ kiểm thử tự động trước khi đánh dấu hoàn tất; bảo toàn 100% phiên hội thoại và tác vụ nền đang chạy (không khởi động lại hoặc dừng `Antigravity.exe` / `language_server.exe`); giữ nguyên mã hóa UTF-8.
+- **Ask first:** Thay đổi định dạng cấu hình người dùng, thêm thư viện ngoài mới, hoặc đóng cửa sổ IDE đang mở.
+- **Never do:** Gây vòng lặp làm mới bộ đệm danh mục model liên tục, hủy ngang yêu cầu `:loadCodeAssist` / `:fetchAvailableModels` đang chạy, hoặc bỏ qua kiểm thử hồi quy.
+
+## Acceptance Criteria (Given / When / Then)
+- **AC-1 (Post-LoadCodeAssist Completion Signal):** Given một yêu cầu `/v1internal:loadCodeAssist` đi qua proxy nội bộ và hoàn tất trả dữ liệu phản hồi về cho tiến trình nền, When luồng phản hồi kết thúc và bộ đếm yêu cầu danh mục đang bay (`InFlightCatalogFetches`) đã giảm về `0`, Then proxy phải phát tín hiệu hoàn tất `:loadCodeAssist` kèm mã trạng thái HTTP mà không chặn luồng phục vụ và không phát tín hiệu nhầm cho các đường dẫn khác (`:fetchAvailableModels`, `:streamGenerateContent`).
+- **AC-2 (Sub-200ms Zero-Leak Endpoint Relock After Periodic Auth Validation):** Given tiến trình nền đang giữ tài khoản cũ đã cạn `0%` hạn mức trong RAM trong khi chế độ chuyển tiếp từng bước đang trỏ tới tài khoản mới còn hạn mức (hoãn đồng bộ WinCred vì phiên đang bận), When chu kỳ xác thực định kỳ gửi `:loadCodeAssist` qua proxy rồi âm thầm đặt lại địa chỉ đích về máy chủ mặc định, Then bộ điều phối phải tự động khóa lại địa chỉ proxy trong vòng `< 200ms` để ngay cả bước sinh nội dung đầu tiên tiếp theo vẫn đi qua proxy nội bộ với tài khoản mới (0 lỗi `Error 2008`).
+- **AC-3 (One-Permit Cache-Rebuild Absorption & Anti-Oscillation Floor):** Given mỗi lệnh khóa lại địa chỉ proxy (`ForceRebindCloudCodeProxy`) làm mới bộ đệm của tiến trình nền và có thể sinh ra 1 yêu cầu `:loadCodeAssist` dựng lại cache ngay sau đó, When yêu cầu `:loadCodeAssist` dựng lại cache đó hoàn tất trong cửa sổ kỳ vọng (hoặc có đợt `:loadCodeAssist` kép bất thường sát nhau), Then giấy phép 1 lần và sàn chống dao động phải hấp thụ yêu cầu dựng lại cache mà không kích hoạt khóa lặp vô tận, nhưng vẫn khóa lại ngay nếu có một yêu cầu xác thực `:loadCodeAssist` thứ hai thực sự xảy ra sau đó.
+- **AC-4 (Hot-Upgradable Timer & Focus Relock on Pre-Existing Renderer Windows):** Given một cửa sổ giao diện đã mở từ phiên bản Observer cũ (nơi cờ `__agyTimerWrapped` đã được đặt cứng trước khi nâng cấp nóng), When trình nạp thực hiện nâng cấp nóng lên bản Observer mới nhất, Then hàm bọc `window.setInterval` và sự kiện `focus` vẫn phải được nâng cấp qua bảng ủy quyền động để tự động gọi khóa lại proxy ở các chu kỳ `360000ms` / `600000ms` và khi cửa sổ nhận tiêu điểm, đồng thời giữ nguyên 100% các tính năng đồng bộ hồ sơ và hạn mức hiện có.
+
+## Clarifications & Open Questions
+- [x] Clarified: Qua đối chiếu nhị phân `ValidateAndOnboardAccount` (`GetLoadCodeAssistResponse` -> `UpdateEndpointURL`) và nhật ký thực tế `language_server.log`, mọi chu kỳ tự đặt lại địa chỉ mỗi ~5–6 phút đều gửi HTTP `/v1internal:loadCodeAssist` qua proxy trước rồi đặt lại `endpointURL` trong `< 5ms` sau khi nhận phản hồi; dùng giấy phép 1 lần (`5s`) kết hợp sàn chống dao động (`2.5s`) và khử trùng lặp theo dấu thời gian rebind đảm bảo vừa khóa lại trong `~75ms` vừa tuyệt đối không tạo vòng lặp.

@@ -1115,23 +1115,22 @@
     function quotaPctValue(frac) {
       const num = Number(frac ?? 0);
       const raw = Math.max(0, Math.min(100, (isNaN(num) ? 0 : num) * 100));
-      if (raw > 0 && raw < 15) {
-        const tenth = Math.round(raw * 10) / 10;
-        if (tenth === 0) return 0.1;
-        if (tenth < 15) return tenth;
-      }
-      return Math.round(raw);
+      if (raw <= 0) return 0;
+      const tenth = Math.round(raw * 10) / 10;
+      if (tenth === 0) return 0.1;
+      return tenth;
     }
 
     function formatQuotaPct(frac) {
       const num = Number(frac ?? 0);
       const raw = Math.max(0, Math.min(100, (isNaN(num) ? 0 : num) * 100));
-      if (raw > 0 && raw < 15) {
-        const tenth = Math.round(raw * 10) / 10;
-        if (tenth === 0) return '0.1';
-        if (tenth < 15) return tenth.toFixed(1);
-      }
-      return String(Math.round(raw));
+      if (raw <= 0) return '0';
+      const tenth = Math.round(raw * 10) / 10;
+      if (tenth === 0) return '0.1';
+      if (tenth >= 100) return '100';
+      if (tenth < 15) return tenth.toFixed(1);
+      if (Math.abs(tenth - Math.round(tenth)) < 1e-9) return String(Math.round(tenth));
+      return tenth.toFixed(1);
     }
 
     function formatLocalResetTooltip(label, pctNum, pctText, isoStr) {

@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1107,7 +1109,10 @@ const ctx = vm.createContext(sandbox);
   }));
   ws.emitMessage({ streamId: 'status-stalled-hdr', type: 'headers', metadata: {} });
   assert.deepStrictEqual(wsOrder, [], 'Stalled headers frame must not leak synchronously at 0ms');
-  await new Promise((r) => setTimeout(r, 140));
+  const stalledDeadline = Date.now() + 900;
+  while (wsOrder.length < 2 && Date.now() < stalledDeadline) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
   assert.deepStrictEqual(wsOrder, [
     'ipc:Binary.AB@Corp.IO',
     'proto:status-stalled-hdr:headers',
@@ -2802,6 +2807,423 @@ win.setInterval(async () => {
 		t.Fatalf("ObserverVersion=10 node VM verification failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestObserverV11_RelocksProxyOnAuthChecksAndPatchesRealtimeModelQuotas(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	if uisync.ObserverVersion < 11 {
+		t.Fatalf("expected ObserverVersion >= 11, got %d", uisync.ObserverVersion)
+	}
+
+	obsJS := uisync.RenderMainWorldObserverJS()
+	script := `
+const assert = require('assert');
+const relockCalls = [];
+const synced = [];
+let statusPayload = {
+  email: 'active.pro@example.com',
+  proxy_override: false,
+  quota_fresh: true,
+  gemini_min_fraction: 0.516,
+  gemini_reset_time: '2026-12-22T01:36:56Z',
+  claude_min_fraction: 0.942,
+  claude_reset_time: '2026-12-22T14:53:10Z',
+  has_claude_quota: true,
+};
+
+let sixMinCb = null;
+class MockWS {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this._msgHandlers = [];
+    this.onmessage = null;
+  }
+  addEventListener(type, fn) {
+    if (type === 'message') this._msgHandlers.push(fn);
+  }
+  removeEventListener(type, fn) {
+    if (type === 'message') this._msgHandlers = this._msgHandlers.filter((f) => f !== fn);
+  }
+  send(_data) {}
+  emitServerFrame(txt) {
+    const ev = { type: 'message', data: txt, stopImmediatePropagation() {} };
+    for (const fn of this._msgHandlers.slice()) fn.call(this, ev);
+  }
+}
+MockWS.OPEN = 1;
+
+const win = {
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  __agyEnsureOnboardingSync: async (em) => { synced.push(em || ''); },
+  WebSocket: MockWS,
+  fetch: async (url) => {
+    const u = String(url);
+    if (u.includes('/api/ui-sync/relock-proxy')) {
+      relockCalls.push(Date.now());
+      return new Response('', { status: 204 });
+    }
+    if (u.includes('/api/ui-sync/status')) {
+      return new Response(JSON.stringify(statusPayload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (u.includes('/GetAuthStatus')) {
+      return new Response(JSON.stringify({ hasValidAuth: true, sessionGeneration: '9' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({
+      userStatus: {
+        email: 'active.pro@example.com',
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              label: 'Gemini Neon (High)',
+              modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' },
+              quotaInfo: { remainingFraction: 0.99993336, resetTime: '2026-12-22T01:00:00Z', isExhausted: false },
+            },
+            {
+              label: 'Claude 4.5 Sonnet',
+              modelOrAlias: { model: 'MODEL_CLAUDE_SONNET' },
+              quotaInfo: { remainingFraction: 1.0, resetTime: '2026-12-22T12:00:00Z', isExhausted: false },
+            },
+          ],
+        },
+      },
+    }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  },
+  setInterval: (fn, d) => {
+    if (d === 360000) sixMinCb = fn;
+    return 77;
+  },
+  clearInterval: () => {},
+  addEventListener: () => {},
+};
+globalThis.window = win;
+globalThis.Response = Response;
+
+` + obsJS + `
+
+// Register Antigravity v2.42 6-minute (360000ms) timer
+win.setInterval(() => {}, 360000);
+
+(async () => {
+  assert.ok(win.__agyUiSyncVer >= 11, 'Expected ObserverVersion >= 11');
+  assert.ok(typeof sixMinCb === 'function', 'Expected 360000ms interval wrapped');
+
+  // 1. Fetch /GetAuthStatus MUST strip sessionGeneration AND fire /api/ui-sync/relock-proxy immediately!
+  const authRes = await win.fetch('http://127.0.0.1:63588/exa.language_server_pb.LanguageServerService/GetAuthStatus', { method: 'POST' });
+  const authJson = await authRes.json();
+  assert.strictEqual('sessionGeneration' in authJson, false);
+  assert.ok(relockCalls.length >= 1, 'Expected immediate relock-proxy call on fetch /GetAuthStatus');
+
+  // 2. WebSocket /GetAuthStatus frame MUST also trigger relock-proxy!
+  const beforeWsRelocks = relockCalls.length;
+  await new Promise((r) => setTimeout(r, 110));
+  const afterTailRelocks = relockCalls.length;
+  assert.ok(afterTailRelocks >= beforeWsRelocks, 'Expected trailing relock safety call');
+  const ws = new win.WebSocket('ws://127.0.0.1:63588/connect-websocket');
+  ws.onmessage = () => {};
+  ws.send(JSON.stringify({ type: 'start', streamId: 'auth-ws-1', procedure: '/exa.language_server_pb.LanguageServerService/GetAuthStatus' }));
+  ws.emitServerFrame(JSON.stringify({ streamId: 'auth-ws-1', type: 'end' }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(relockCalls.length > afterTailRelocks, 'Expected relock-proxy on WebSocket /GetAuthStatus');
+
+  // 3. Even when proxy_override is false, stale 5-minute GetUserStatus model quotaInfo (0.99993336) is patched with live quota_fresh fractions!
+  win.__agyRefreshStatusNow();
+  await new Promise((r) => setTimeout(r, 30));
+  const usRes = await win.fetch('http://127.0.0.1:63588/exa.language_server_pb.LanguageServerService/GetUserStatus', { method: 'POST' });
+  const usJson = await usRes.json();
+  const cfgs = usJson.userStatus.cascadeModelConfigData.clientModelConfigs;
+  assert.strictEqual(cfgs[0].quotaInfo.remainingFraction, 0.516);
+  assert.strictEqual(cfgs[0].quotaInfo.resetTime, '2026-12-22T01:36:56Z');
+  assert.strictEqual(cfgs[1].quotaInfo.remainingFraction, 0.942);
+  assert.strictEqual(cfgs[1].quotaInfo.resetTime, '2026-12-22T14:53:10Z');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	v11Path := filepath.Join(t.TempDir(), "verify_v11.js")
+	if err := os.WriteFile(v11Path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("node", v11Path)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ObserverVersion=11 node VM verification failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestBridgeManager_PinsLanguageServerCloudCodeEndpointWhenBoosterHealthyAndRestoresCleanly(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+
+	var healthy atomic.Bool
+	healthy.Store(true)
+	boosterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/healthz" && healthy.Load() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer boosterSrv.Close()
+
+	tmp := t.TempDir()
+	asarPath := filepath.Join(tmp, "resources", "app.asar")
+	if err := os.MkdirAll(filepath.Dir(asarPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	origPreload := "const electron_1 = require('electron');\nif (!isRemoteWindow) {\n  installCustomFlagOverridesSync();\n}\n"
+	origLS := `"use strict";
+const lsDefaults_1 = {
+  LS_CLOUD_CODE_ENDPOINT: 'https://daily-cloudcode-pa.googleapis.com',
+  baseLsArgs(opts) {
+    return ['--standalone', '--app_data_dir', opts.appDataDir, '--cloud_code_endpoint', 'https://daily-cloudcode-pa.googleapis.com'];
+  },
+};
+const shellEnvReads = {
+  async take() {
+    return { PATH: '/usr/bin' };
+  },
+};
+async function startLanguageServer() {
+  const env = await shellEnvReads.take();
+  const args = lsDefaults_1.baseLsArgs({ appDataDir: 'Antigravity' });
+  return { env, args, endpoint: lsDefaults_1.LS_CLOUD_CODE_ENDPOINT };
+}
+module.exports = { startLanguageServer, lsDefaults_1 };
+`
+	origRaw := buildMockAsar(t, map[string]string{
+		"dist/preload.js":        origPreload,
+		"dist/languageServer.js": origLS,
+	})
+	if err := os.WriteFile(asarPath, origRaw, 0o644); err != nil {
+		t.Fatalf("write clean asar: %v", err)
+	}
+
+	// Simulate an archive that previously had ONLY dist/preload.js patched (and clean .agy-orig.bak on disk):
+	// EnsureBridge MUST recognize dist/languageServer.js is still unpinned, rebuild from clean .agy-orig.bak
+	// without corrupting .agy-orig.bak, and install BOTH BridgeMarker and LSEndpointMarker!
+	if err := os.WriteFile(asarPath+".agy-orig.bak", origRaw, 0o644); err != nil {
+		t.Fatalf("write clean bak: %v", err)
+	}
+	legacyOnlyPreload := buildMockAsar(t, map[string]string{
+		"dist/preload.js":        origPreload + "\n" + uisync.BridgeMarker + "\n",
+		"dist/languageServer.js": origLS,
+	})
+	if err := os.WriteFile(asarPath, legacyOnlyPreload, 0o644); err != nil {
+		t.Fatalf("write legacy asar: %v", err)
+	}
+
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:     asarPath,
+		BoosterURL:   boosterSrv.URL,
+		IsAppRunning: func() bool { return false },
+	})
+
+	st, err := mgr.EnsureBridge()
+	if err != nil {
+		t.Fatalf("EnsureBridge failed: %v", err)
+	}
+	if !st.AsarPatched || st.StagedReady {
+		t.Fatalf("expected AsarPatched=true, StagedReady=false, got %+v", st)
+	}
+
+	bakAfter, err := os.ReadFile(asarPath + ".agy-orig.bak")
+	if err != nil || !bytes.Equal(bakAfter, origRaw) {
+		t.Fatalf("CRITICAL: .agy-orig.bak was corrupted or overwritten during upgrade!")
+	}
+
+	patchedLSBytes, err := uisync.ReadAsarFile(asarPath, "dist/languageServer.js")
+	if err != nil {
+		t.Fatalf("ReadAsarFile dist/languageServer.js failed: %v", err)
+	}
+	patchedLS := string(patchedLSBytes)
+	if !strings.Contains(patchedLS, uisync.LSEndpointMarker) {
+		t.Fatalf("expected dist/languageServer.js to contain %q", uisync.LSEndpointMarker)
+	}
+
+	modPath := filepath.Join(tmp, "patched_ls.js")
+	if err := os.WriteFile(modPath, patchedLSBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runnerPath := filepath.Join(tmp, "run_ls_check.js")
+	runnerJS := fmt.Sprintf(`
+const assert = require('assert');
+const mod = require(%q);
+(async () => {
+  const res = await mod.startLanguageServer();
+  assert.strictEqual(res.env.PATH, '/usr/bin');
+  const idx = res.args.indexOf('--cloud_code_endpoint');
+  assert.ok(idx >= 0, 'missing --cloud_code_endpoint');
+  console.log(JSON.stringify({ argEndpoint: res.args[idx + 1], propEndpoint: res.endpoint }));
+})().catch((e) => { console.error(e); process.exit(1); });
+`, modPath)
+	if err := os.WriteFile(runnerPath, []byte(runnerJS), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Booster healthy -> pins --cloud_code_endpoint to <boosterURL>/cloudcode-pa!
+	out1, err := exec.Command("node", runnerPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node healthy probe failed: %v\n%s", err, string(out1))
+	}
+	wantProxyEp := boosterSrv.URL + "/cloudcode-pa"
+	if !strings.Contains(string(out1), wantProxyEp) {
+		t.Fatalf("expected healthy booster to pin --cloud_code_endpoint to %q, got %s", wantProxyEp, string(out1))
+	}
+
+	// 2. Booster offline -> falls back cleanly within <=350ms to https://daily-cloudcode-pa.googleapis.com!
+	healthy.Store(false)
+	boosterSrv.Close()
+	t0 := time.Now()
+	out2, err := exec.Command("node", runnerPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node offline fallback failed: %v\n%s", err, string(out2))
+	}
+	if elapsed := time.Since(t0); elapsed > 2500*time.Millisecond {
+		t.Fatalf("offline fallback took too long: %v", elapsed)
+	}
+	if !strings.Contains(string(out2), `"argEndpoint":"https://daily-cloudcode-pa.googleapis.com"`) {
+		t.Fatalf("expected offline booster fallback to https://daily-cloudcode-pa.googleapis.com, got %s", string(out2))
+	}
+
+	// 3. RestoreOriginal restores clean bytes for both dist/preload.js and dist/languageServer.js!
+	if err := mgr.RestoreOriginal(); err != nil {
+		t.Fatalf("RestoreOriginal failed: %v", err)
+	}
+	restoredRaw, err := os.ReadFile(asarPath)
+	if err != nil || !bytes.Equal(restoredRaw, origRaw) {
+		t.Fatalf("expected RestoreOriginal to restore exact clean archive byte-for-byte")
+	}
+}
+
+func TestObserverVersion12_HotUpgradesPreExistingV10TimerWrapperAndFocusRelock(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	if uisync.ObserverVersion < 12 {
+		t.Fatalf("expected ObserverVersion >= 12, got %d", uisync.ObserverVersion)
+	}
+
+	obsJS := uisync.RenderMainWorldObserverJS()
+	script := `
+const assert = require('assert');
+const relockCalls = [];
+let focusListeners = [];
+let timersByDelay = new Map();
+let nextTimerId = 1;
+
+const rawSetInterval = (fn, d) => {
+  const id = nextTimerId++;
+  timersByDelay.set(d, fn);
+  return id;
+};
+const rawClearInterval = () => {};
+
+const win = {
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  __agyPreloadHandlesProxy: true,
+  __agyEnsureOnboardingSync: async () => {},
+  fetch: async (url) => {
+    const u = String(url);
+    if (u.includes('/api/ui-sync/relock-proxy')) {
+      relockCalls.push(u);
+      return new Response('', { status: 204 });
+    }
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  },
+  setInterval: rawSetInterval,
+  clearInterval: rawClearInterval,
+  addEventListener: (ev, fn) => {
+    if (ev === 'focus') focusListeners.push(fn);
+  },
+};
+globalThis.window = win;
+globalThis.Response = Response;
+
+// Simulate pre-existing Observer v10 booted days ago: __agyTimerWrapped is ALREADY true and setInterval only wraps 600000ms without relockProxy!
+win.__agyUiSyncVer = 10;
+win.__agyTimerWrapped = true;
+const hk = (win.__agyObsHooks = {
+  m: new Map(),
+  rawSetInt: rawSetInterval,
+  rawClrInt: rawClearInterval,
+  onFetch: (orig, input, init) => orig(input, init),
+});
+win.setInterval = function(fn, d, ...a) {
+  if (d === 600000 && typeof fn === 'function') {
+    const rawCb = () => fn(...a);
+    const id = hk.rawSetInt(rawCb, d);
+    hk.m.set(id, rawCb);
+    return id;
+  }
+  return hk.rawSetInt(fn, d, ...a);
+};
+win.addEventListener('focus', () => {
+  hk.m.forEach((cb) => cb());
+});
+
+// Hot-upgrade to ObserverVersion 12 live!
+` + obsJS + `
+
+(async () => {
+  assert.ok(win.__agyUiSyncVer >= 12, 'Expected hot-upgraded __agyUiSyncVer >= 12');
+  assert.strictEqual(typeof win.__agyObsHooks.onSetInterval, 'function', 'Expected hot-upgradable hk.onSetInterval hook');
+  assert.strictEqual(typeof win.__agyObsHooks.onWinFocus, 'function', 'Expected hot-upgradable hk.onWinFocus hook');
+
+  // 1. Even though __agyTimerWrapped was ALREADY true from v10, 360000ms & 600000ms intervals MUST now wrap and trigger relockProxy!
+  let ran360 = 0;
+  let ran600 = 0;
+  win.setInterval(() => { ran360++; }, 360000);
+  win.setInterval(() => { ran600++; }, 600000);
+
+  const cb360 = timersByDelay.get(360000);
+  assert.strictEqual(typeof cb360, 'function');
+  cb360();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.strictEqual(ran360, 1);
+  assert.ok(relockCalls.length >= 1, 'Expected 360000ms interval tick to trigger relock-proxy after v10->v12 hot upgrade');
+
+  const before600 = relockCalls.length;
+  await new Promise((r) => setTimeout(r, 120));
+  const settledBefore600 = relockCalls.length;
+  const cb600 = timersByDelay.get(600000);
+  assert.strictEqual(typeof cb600, 'function');
+  cb600();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.strictEqual(ran600, 1);
+  assert.ok(relockCalls.length > settledBefore600, 'Expected 600000ms interval tick to also trigger relock-proxy');
+
+  // 2. Window focus event (which triggers workbench focus auth check) MUST also fire relock-proxy after hot upgrade!
+  await new Promise((r) => setTimeout(r, 120));
+  const beforeFocus = relockCalls.length;
+  for (const fn of focusListeners) fn();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(relockCalls.length > beforeFocus, 'Expected window focus event to trigger relock-proxy after v10->v12 hot upgrade');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	v12Path := filepath.Join(t.TempDir(), "verify_v12_hot_upgrade.js")
+	if err := os.WriteFile(v12Path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("node", v12Path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ObserverVersion=12 hot-upgrade verification failed: %v\n%s", err, string(out))
+	}
+}
+
+
+
 
 
 

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -942,6 +943,66 @@ func TestProxy_InsufficientAICredits2008_StripRetryAnd400FailoverRescue(t *testi
 		t.Fatalf("expected OnGenerationStep done event with modelID, got %v", gotEvents)
 	}
 }
+
+func TestLoadCodeAssistDoneCallback_FiresOnlyOnLoadCodeAssistAfterCatalogInFlightZero(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"cloudaicompanionProject":"aicode-consumers"}`))
+	}))
+	defer up.Close()
+
+	var doneCount atomic.Int32
+	var lastStatus atomic.Int32
+	var inFlightDuringCb atomic.Int64
+
+	var p *ccpaproxy.Proxy
+	p = ccpaproxy.New(ccpaproxy.Config{
+		UpstreamBaseURL: up.URL,
+		OnLoadCodeAssistDone: func(statusCode int) {
+			inFlightDuringCb.Store(p.InFlightCatalogFetches())
+			lastStatus.Store(int32(statusCode))
+			doneCount.Add(1)
+		},
+	})
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	// 1. :fetchAvailableModels and :streamGenerateContent MUST NOT trigger OnLoadCodeAssistDone
+	for _, path := range []string{
+		"/cloudcode-pa/v1internal:fetchAvailableModels",
+		"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse",
+	} {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+	if got := doneCount.Load(); got != 0 {
+		t.Fatalf("expected 0 OnLoadCodeAssistDone calls for non-loadCodeAssist endpoints, got %d", got)
+	}
+
+	// 2. :loadCodeAssist MUST trigger OnLoadCodeAssistDone once response completes and InFlightCatalogFetches == 0
+	resp, err := http.Post(srv.URL+"/cloudcode-pa/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if got := doneCount.Load(); got != 1 {
+		t.Fatalf("expected 1 OnLoadCodeAssistDone call after :loadCodeAssist, got %d", got)
+	}
+	if st := lastStatus.Load(); st != http.StatusOK {
+		t.Fatalf("expected status 200 in OnLoadCodeAssistDone, got %d", st)
+	}
+	if catInFlight := inFlightDuringCb.Load(); catInFlight != 0 {
+		t.Fatalf("expected InFlightCatalogFetches()==0 when OnLoadCodeAssistDone fires, got %d", catInFlight)
+	}
+}
+
 
 
 

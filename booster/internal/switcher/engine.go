@@ -117,6 +117,7 @@ type EngineDeps struct {
 	SyncSameAccountSessionLS func(ctx context.Context) int
 	ProxyStatePath           string
 	AppStoragePath        string
+	LogDriftPath          string
 	DismissOnboarding     func(ctx context.Context) (int, error)
 	PrimeStepDelay        time.Duration
 }
@@ -173,9 +174,19 @@ type Engine struct {
 	boundHubPIDs          map[uint32]string
 	proxyActiveEmail      string
 	pendingWinCredCommit  bool
-	pendingStepIdleRebind atomic.Bool
-	hotSwapInFlight       atomic.Bool
-	uiSyncRelockSeq       atomic.Uint64
+	pendingStepIdleRebind       atomic.Bool
+	hotSwapInFlight             atomic.Bool
+	uiSyncRelockSeq             atomic.Uint64
+	urgentRelockPending         atomic.Bool
+	lastProxyBindUnixNano       atomic.Int64
+	rebindLoadCAPermits         atomic.Int32
+	rebindLoadCAPermitUntilNano atomic.Int64
+	postLoadCARelockPending     atomic.Bool
+	lastPostLoadCARelockNano    atomic.Int64
+	logDriftMu                  sync.Mutex
+	logDriftOffsets       map[string]int64
+	settlementMu          sync.Mutex
+	settlementSeq         map[string]uint64
 	lastAuthValidCheck    time.Time
 	lastFailedCommitAt    time.Time
 	lastKnownSummary      *idlegate.UserQuotaCreditsSummary
@@ -259,6 +270,9 @@ func NewEngine(deps EngineDeps) *Engine {
 	if !hasMockedOS && strings.TrimSpace(deps.AppStoragePath) == "" {
 		deps.AppStoragePath = DefaultAppStoragePath()
 	}
+	if !hasMockedOS && strings.TrimSpace(deps.LogDriftPath) == "" {
+		deps.LogDriftPath = DefaultLanguageServerLogPath()
+	}
 	if !hasMockedOS && deps.DismissOnboarding == nil {
 		deps.DismissOnboarding = DismissOnboardingModal
 	}
@@ -301,6 +315,8 @@ func NewEngine(deps EngineDeps) *Engine {
 		lastFastQuotaAt:       make(map[string]time.Time),
 		lastFastDoneAt:        make(map[string]time.Time),
 		quotaNotifyCh:         make(chan struct{}, 1),
+		logDriftOffsets:       make(map[string]int64),
+		settlementSeq:         make(map[string]uint64),
 	}
 	if eng.cloudCodeProxy != nil {
 		eng.cloudCodeProxy.SetOnStepIdle(eng.flushPendingStepIdleRebind)
@@ -3533,6 +3549,9 @@ func (e *Engine) Run(ctx context.Context) {
 	if e.deps.DismissOnboarding != nil {
 		go RunOnboardingPopupWatcher(ctx)
 	}
+	if strings.TrimSpace(e.deps.LogDriftPath) != "" {
+		go e.runLogEndpointDriftSentinel(ctx, e.deps.LogDriftPath)
+	}
 
 	for {
 		select {
@@ -3725,6 +3744,10 @@ func (e *Engine) Run(ctx context.Context) {
 			if e.deps.IdleGate != nil {
 				gst := e.deps.IdleGate.Status()
 				quotaStalled = e.isEffectiveQuotaStalled(gst)
+				if quotaStalled && e.absorbBypassedProxyQuotaStall(ctx, gst) {
+					gst = e.deps.IdleGate.Status()
+					quotaStalled = e.isEffectiveQuotaStalled(gst)
+				}
 				activeAgents = gst.ActiveAgentCount
 				activeSubs = gst.ActiveSubagentCount
 				activeStepCount = gst.ActiveStepCount
@@ -3748,11 +3771,11 @@ func (e *Engine) Run(ctx context.Context) {
 				didSyncQuotaRefresh = true
 			}
 
-			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 4s when an agent turn is actively
+			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 2.5s when an agent turn is actively
 			// burning tokens (25s otherwise, avoiding 24/7 rapid polling when only idle child shells hold GateLocked).
 			activePollInterval := 25 * time.Second
 			if agentBusy {
-				activePollInterval = 4 * time.Second
+				activePollInterval = 2500 * time.Millisecond
 			}
 			preQ, hasPreQ := e.deps.Quotas.Get(sum.Email)
 			hasHydratedBuckets := hasPreQ && !preQ.FromLiveSummaryOnly && (preQ.ProjectID != "" || preQ.WeeklyReset != "" || preQ.FiveHourReset != "" || preQ.ClaudeWeeklyReset != "" || preQ.ClaudeFiveHourReset != "")
@@ -3933,7 +3956,7 @@ func (e *Engine) VerifyAndHydrateImportedAccount(ctx context.Context, acc oauthf
 	if qErr == nil {
 		e.deps.Quotas.Set(q)
 		_ = e.deps.Quotas.SaveToDisk()
-		if isPaidEligibleForPrime(q) {
+		if isEligibleForWeeklyPrime(q) {
 			e.TriggerAutoPrimeAsync()
 		}
 		return true, q.Tier, nil
@@ -4095,6 +4118,238 @@ func (e *Engine) SchedulePostUISyncProxyRelock() {
 	}(seq)
 }
 
+// DefaultLanguageServerLogPath returns %APPDATA%\Antigravity\logs\language_server.log.
+func DefaultLanguageServerLogPath() string {
+	appData := strings.TrimSpace(os.Getenv("APPDATA"))
+	if appData == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			appData = filepath.Join(home, "AppData", "Roaming")
+		}
+	}
+	if appData == "" {
+		return ""
+	}
+	return filepath.Join(appData, "Antigravity", "logs", "language_server.log")
+}
+
+// RequestUrgentProxyRelock coalesces burst auth-check / drift signals over a 40ms window and executes a catalog-safe
+// proxy endpoint re-lock so workbench /GetAuthStatus resets are healed in <50ms without spamming SetCloudCodeURLRPC.
+func (e *Engine) RequestUrgentProxyRelock() {
+	if e == nil {
+		return
+	}
+	e.proxyMu.Lock()
+	hasProxy := e.cloudCodeProxy != nil && e.proxyEndpointURL != ""
+	e.proxyMu.Unlock()
+	if !hasProxy {
+		return
+	}
+	if !e.urgentRelockPending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		e.urgentRelockPending.Store(false)
+		if e.hotSwapInFlight.Load() {
+			return
+		}
+		e.stateMu.RLock()
+		switching := e.state == StateSwitching
+		e.stateMu.RUnlock()
+		if switching {
+			return
+		}
+		rbCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		e.RebindCloudCodeProxyWhenStepIdle(rbCtx)
+		cancel()
+	}()
+}
+
+// handleProxyLoadCodeAssistDone defeats silent periodic authStatusCache (~5-6m :16) UpdateEndpointURL() resets in <100ms.
+// Inside language_server.exe, ValidateAndOnboardAccount sends /v1internal:loadCodeAssist through ccpaproxy and <2ms after
+// the response returns calls AntigravityHubAuthProvider.UpdateEndpointURL() to reset endpointURL back to Google default
+// without writing a log line. A 1-token cold-cache rebuild permit (5s TTL) plus a 2.5s anti-oscillation floor guarantees
+// SetCloudCodeURL's own cache rebuild never self-cascades into a loop.
+func (e *Engine) handleProxyLoadCodeAssistDone(statusCode int) {
+	if e == nil || statusCode <= 0 || e.hotSwapInFlight.Load() {
+		return
+	}
+	e.proxyMu.Lock()
+	hasProxy := e.cloudCodeProxy != nil && e.proxyEndpointURL != ""
+	e.proxyMu.Unlock()
+	if !hasProxy {
+		return
+	}
+	e.stateMu.RLock()
+	switching := e.state == StateSwitching
+	e.stateMu.RUnlock()
+	if switching {
+		return
+	}
+
+	nowNano := time.Now().UnixNano()
+	if nowNano <= e.rebindLoadCAPermitUntilNano.Load() {
+		if e.rebindLoadCAPermits.Swap(0) > 0 {
+			return
+		}
+	}
+	if lastAuto := e.lastPostLoadCARelockNano.Load(); lastAuto > 0 && nowNano-lastAuto < int64(2500*time.Millisecond) {
+		return
+	}
+	if !e.postLoadCARelockPending.CompareAndSwap(false, true) {
+		return
+	}
+	go func(triggerNano int64) {
+		time.Sleep(75 * time.Millisecond)
+		e.postLoadCARelockPending.Store(false)
+		if e.hotSwapInFlight.Load() {
+			return
+		}
+		e.stateMu.RLock()
+		isSwitching := e.state == StateSwitching
+		e.stateMu.RUnlock()
+		if isSwitching {
+			return
+		}
+		// Skip if another explicit or urgent SetCloudCodeURL rebind already executed after this :loadCodeAssist finished.
+		if e.lastProxyBindUnixNano.Load() >= triggerNano {
+			return
+		}
+		curNano := time.Now().UnixNano()
+		if lastAuto := e.lastPostLoadCARelockNano.Load(); lastAuto > 0 && curNano-lastAuto < int64(2500*time.Millisecond) {
+			return
+		}
+		e.lastPostLoadCARelockNano.Store(curNano)
+		rbCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		e.RebindCloudCodeProxyWhenStepIdle(rbCtx)
+		cancel()
+	}(nowNano)
+}
+
+// CheckLogEndpointDriftOnce tails newly appended bytes of logPath (anchoring at current EOF on first call, with 0 RPCs
+// when healthy) and triggers RequestUrgentProxyRelock whenever a direct upstream Cloud Code PA URL or empty-scheme
+// Post "/v1internal:..." error is logged while the local per-step proxy is active.
+func (e *Engine) CheckLogEndpointDriftOnce(logPath string) bool {
+	if e == nil {
+		return false
+	}
+	cleanPath := strings.TrimSpace(logPath)
+	if cleanPath == "" {
+		return false
+	}
+	e.proxyMu.Lock()
+	hasProxy := e.cloudCodeProxy != nil && e.proxyEndpointURL != ""
+	e.proxyMu.Unlock()
+	if !hasProxy {
+		return false
+	}
+	st, err := os.Stat(cleanPath)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	curSize := st.Size()
+
+	e.logDriftMu.Lock()
+	if e.logDriftOffsets == nil {
+		e.logDriftOffsets = make(map[string]int64)
+	}
+	prevOff, seen := e.logDriftOffsets[cleanPath]
+	if !seen {
+		e.logDriftOffsets[cleanPath] = curSize
+		e.logDriftMu.Unlock()
+		return false
+	}
+	if curSize < prevOff {
+		prevOff = 0
+	}
+	if curSize == prevOff {
+		e.logDriftMu.Unlock()
+		return false
+	}
+	const maxRead = 256 * 1024
+	readFrom := prevOff
+	if curSize-readFrom > maxRead {
+		readFrom = curSize - maxRead
+	}
+	readLen := curSize - readFrom
+	e.logDriftOffsets[cleanPath] = curSize
+	e.logDriftMu.Unlock()
+
+	f, err := os.Open(cleanPath)
+	if err != nil {
+		return false
+	}
+	buf := make([]byte, readLen)
+	n, _ := f.ReadAt(buf, readFrom)
+	_ = f.Close()
+	if n <= 0 || e.hotSwapInFlight.Load() {
+		return false
+	}
+	chunk := string(buf[:n])
+	drifted := strings.Contains(chunk, "URL: https://daily-cloudcode-pa.googleapis.com/") ||
+		strings.Contains(chunk, "URL: https://cloudcode-pa.googleapis.com/") ||
+		(strings.Contains(chunk, `Post "/v1internal:`) && strings.Contains(chunk, `unsupported protocol scheme ""`)) ||
+		strings.Contains(chunk, `Post "/v1internal:loadCodeAssist": unsupported protocol scheme ""`)
+	if !drifted {
+		return false
+	}
+	e.RequestUrgentProxyRelock()
+	return true
+}
+
+func (e *Engine) runLogEndpointDriftSentinel(ctx context.Context, logPath string) {
+	_ = e.CheckLogEndpointDriftOnce(logPath)
+	tk := time.NewTicker(500 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			_ = e.CheckLogEndpointDriftOnce(logPath)
+		}
+	}
+}
+
+func (e *Engine) absorbBypassedProxyQuotaStall(ctx context.Context, gst idlegate.GateStatus) bool {
+	if e == nil || !gst.QuotaStalled || e.deps.IdleGate == nil || e.deps.Quotas == nil {
+		return false
+	}
+	e.stateMu.RLock()
+	pending := e.pendingWinCredCommit
+	proxyEm := strings.ToLower(strings.TrimSpace(e.proxyActiveEmail))
+	e.stateMu.RUnlock()
+	if !pending || proxyEm == "" || !e.canUsePerStepProxy(ctx) {
+		return false
+	}
+	q, ok := e.deps.Quotas.Get(proxyEm)
+	if !ok || q.FromLiveSummaryOnly || q.IsForbidden || q.TosBlocked {
+		return false
+	}
+	if q.FiveHourFraction <= 0.30 || q.WeeklyFraction <= 0.15 {
+		return false
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	if p == nil {
+		return false
+	}
+	lastProxyAct := p.LastActivityAt()
+	if !gst.QuotaStalledAt.IsZero() && !lastProxyAct.IsZero() && lastProxyAct.After(gst.QuotaStalledAt) {
+		return false
+	}
+	rbCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	_ = e.RebindCloudCodeProxyWhenStepIdle(rbCtx)
+	cancel()
+	handledAt := gst.QuotaStalledAt
+	if handledAt.IsZero() {
+		handledAt = time.Now()
+	}
+	e.deps.IdleGate.MarkQuotaStallHandled(handledAt)
+	return true
+}
+
 func (e *Engine) resolveAccountProjectID(ctx context.Context, cred vault.StoredCredential) string {
 	em := strings.ToLower(strings.TrimSpace(cred.Email))
 	if p := strings.TrimSpace(cred.ProjectID); p != "" {
@@ -4220,8 +4475,9 @@ func (e *Engine) AttachNewCloudCodeProxy(upstreamBaseURL string) *ccpaproxy.Prox
 		ValidateGenerationTarget: func(_ context.Context, target ccpaproxy.TargetAccount, modelID string) (string, bool) {
 			return e.validateProxyTargetBeforeGeneration(target, modelID)
 		},
-		OnStepIdle:       e.flushPendingStepIdleRebind,
-		OnGenerationStep: e.handleProxyGenerationStep,
+		OnStepIdle:           e.flushPendingStepIdleRebind,
+		OnGenerationStep:     e.handleProxyGenerationStep,
+		OnLoadCodeAssistDone: e.handleProxyLoadCodeAssistDone,
 		OnActivity: func() {
 			e.proxyMu.Lock()
 			url := e.proxyEndpointURL
@@ -4532,12 +4788,23 @@ func (e *Engine) bindCloudCodeProxyInternal(ctx context.Context, force bool) boo
 		return false
 	}
 	e.proxyMu.Lock()
+	prevBound := len(e.boundHubPIDs)
 	alive := make(map[uint32]string, len(pids))
+	newlyBound := force || prevBound == 0
 	for _, pid := range pids {
+		if !newlyBound && e.boundHubPIDs[pid] != url {
+			newlyBound = true
+		}
 		alive[pid] = url
 	}
 	e.boundHubPIDs = alive
 	e.proxyMu.Unlock()
+	if newlyBound {
+		now := time.Now()
+		e.lastProxyBindUnixNano.Store(now.UnixNano())
+		e.rebindLoadCAPermitUntilNano.Store(now.Add(5 * time.Second).UnixNano())
+		e.rebindLoadCAPermits.Store(1)
+	}
 	return true
 }
 
@@ -4688,12 +4955,41 @@ func (e *Engine) handleProxyGenerationStep(email string, _ string, phase string)
 		return
 	}
 	if phase == "done" {
-		// Post-step completion carries the real token depletion: track its own 1.5s done-debounce separately from "start"
-		// and queue a trailing refresh if a "start" poll is still in flight!
-		e.triggerFastActiveQuotaRefreshWithMode(em, 1500*time.Millisecond, true)
+		// Post-step completion carries the real token depletion: refresh within 800ms + schedule a trailing +1650ms
+		// settlement poll to capture upstream quota ledger settlement (<2s end-to-end).
+		e.triggerFastActiveQuotaRefreshWithMode(em, 800*time.Millisecond, true)
+		e.scheduleTrailingPostStepQuotaRefresh(em, 1650*time.Millisecond)
 		return
 	}
-	e.triggerFastActiveQuotaRefreshWithMode(em, 4*time.Second, false)
+	e.triggerFastActiveQuotaRefreshWithMode(em, 2500*time.Millisecond, false)
+}
+
+func (e *Engine) scheduleTrailingPostStepQuotaRefresh(email string, delay time.Duration) {
+	if e == nil {
+		return
+	}
+	em := strings.ToLower(strings.TrimSpace(email))
+	if em == "" {
+		return
+	}
+	e.settlementMu.Lock()
+	if e.settlementSeq == nil {
+		e.settlementSeq = make(map[string]uint64)
+	}
+	e.settlementSeq[em]++
+	mySeq := e.settlementSeq[em]
+	e.settlementMu.Unlock()
+
+	go func(targetEm string, seq uint64) {
+		time.Sleep(delay)
+		e.settlementMu.Lock()
+		cur := e.settlementSeq[targetEm]
+		e.settlementMu.Unlock()
+		if cur != seq {
+			return
+		}
+		e.triggerFastActiveQuotaRefreshWithMode(targetEm, 400*time.Millisecond, true)
+	}(em, mySeq)
 }
 
 func (e *Engine) notifyQuotaUpdated() {
@@ -4828,6 +5124,7 @@ func (e *Engine) triggerFastActiveQuotaRefreshWithMode(email string, minInterval
 		if shouldFlush {
 			_ = e.deps.Quotas.SaveToDisk()
 		}
+		idlegate.InvalidateDefaultUserStatusSummaryCache()
 		e.notifyQuotaUpdated()
 	}(em)
 }
@@ -4919,10 +5216,10 @@ func (e *Engine) effectiveActiveSummaryBounded(maxWait time.Duration) *idlegate.
 	e.stateMu.RUnlock()
 	if !deferred || proxyEm == "" {
 		if raw != nil && strings.TrimSpace(raw.Email) != "" {
-			return raw
+			return e.overlayAuthoritativeQuotaOnSummary(raw)
 		}
 		if lastKnown != nil && strings.TrimSpace(lastKnown.Email) != "" {
-			return lastKnown
+			return e.overlayAuthoritativeQuotaOnSummary(lastKnown)
 		}
 		fallbackEm := strings.ToLower(strings.TrimSpace(proxyEm))
 		if fallbackEm == "" {
@@ -4944,9 +5241,7 @@ func (e *Engine) effectiveActiveSummaryBounded(maxWait time.Duration) *idlegate.
 		base = lastKnown
 	}
 	if base != nil && strings.EqualFold(strings.TrimSpace(base.Email), proxyEm) {
-		cp := *base
-		cp.SupportedModels = append([]string(nil), base.SupportedModels...)
-		return &cp
+		return e.overlayAuthoritativeQuotaOnSummary(base)
 	}
 	if base != nil && e.canAttributeLiveSummaryToProxyAccount(proxyEm, base) {
 		attributed := *base
@@ -5019,6 +5314,84 @@ func (e *Engine) synthesizeSummaryFromQuota(email string, modelHint *idlegate.Us
 		}
 	}
 	return &clean
+}
+
+// overlayAuthoritativeQuotaOnSummary prevents language_server.exe's 5-minute cached GetUserStatus summary from
+// reporting inflated fractions above hydrated QuotaStore buckets while preserving any faster real-time downward drop.
+func (e *Engine) overlayAuthoritativeQuotaOnSummary(raw *idlegate.UserQuotaCreditsSummary) *idlegate.UserQuotaCreditsSummary {
+	if raw == nil {
+		return nil
+	}
+	cp := *raw
+	cp.SupportedModels = append([]string(nil), raw.SupportedModels...)
+	if e == nil || e.deps.Quotas == nil || strings.TrimSpace(cp.Email) == "" {
+		return &cp
+	}
+	q, ok := e.deps.Quotas.Get(cp.Email)
+	if !ok || q.FromLiveSummaryOnly || q.IsForbidden || q.TosBlocked {
+		return &cp
+	}
+	hydrated := q.ProjectID != "" || q.WeeklyReset != "" || q.FiveHourReset != "" || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != ""
+	if !hydrated {
+		return &cp
+	}
+	gemMin := math.Min(q.WeeklyFraction, q.FiveHourFraction)
+	if IsFreeWeeklyOnlyGemini(q.Tier, q.WeeklyFraction, q.FiveHourFraction, q.FiveHourReset) {
+		gemMin = q.WeeklyFraction
+	}
+	if !cp.HasGeminiFiveHourQuota || q.FiveHourFraction < cp.GeminiFiveHourMinFraction {
+		cp.GeminiFiveHourMinFraction = q.FiveHourFraction
+		cp.HasGeminiFiveHourQuota = true
+	}
+	if !cp.HasGeminiWeeklyQuota || q.WeeklyFraction < cp.GeminiWeeklyMinFraction {
+		cp.GeminiWeeklyMinFraction = q.WeeklyFraction
+		cp.HasGeminiWeeklyQuota = true
+	}
+	if !cp.HasGeminiQuota || gemMin < cp.GeminiMinFraction {
+		cp.GeminiMinFraction = gemMin
+		cp.HasGeminiQuota = true
+	}
+	claudeMin := 1.0
+	if q.HasClaudeQuota {
+		claudeMin = math.Min(q.ClaudeWeeklyFraction, q.ClaudeFiveHourFraction)
+		cp.HasClaudeQuota = true
+		if !cp.HasClaudeFiveHourQuota || q.ClaudeFiveHourFraction < cp.ClaudeFiveHourMinFraction {
+			cp.ClaudeFiveHourMinFraction = q.ClaudeFiveHourFraction
+			cp.HasClaudeFiveHourQuota = true
+		}
+		if !cp.HasClaudeWeeklyQuota || q.ClaudeWeeklyFraction < cp.ClaudeWeeklyMinFraction {
+			cp.ClaudeWeeklyMinFraction = q.ClaudeWeeklyFraction
+			cp.HasClaudeWeeklyQuota = true
+		}
+		if claudeMin < cp.ClaudeMinFraction || cp.ClaudeMinFraction == 0 {
+			cp.ClaudeMinFraction = claudeMin
+		}
+	}
+	poolAuthMin := gemMin
+	authReset := q.FiveHourReset
+	if q.WeeklyFraction < q.FiveHourFraction && strings.TrimSpace(q.WeeklyReset) != "" {
+		authReset = q.WeeklyReset
+	}
+	if strings.EqualFold(cp.ActiveModelPool, PoolModeClaude) && q.HasClaudeQuota {
+		poolAuthMin = claudeMin
+		authReset = q.ClaudeFiveHourReset
+		if q.ClaudeWeeklyFraction < q.ClaudeFiveHourFraction && strings.TrimSpace(q.ClaudeWeeklyReset) != "" {
+			authReset = q.ClaudeWeeklyReset
+		}
+	}
+	if !cp.HasActiveModelQuota || poolAuthMin < cp.ActiveModelFraction {
+		cp.ActiveModelFraction = poolAuthMin
+		cp.HasActiveModelQuota = true
+		if strings.TrimSpace(authReset) != "" {
+			cp.ActiveModelResetTime = authReset
+		}
+	}
+	overallAuthMin := math.Min(gemMin, claudeMin)
+	if !cp.HasModelQuota || overallAuthMin < cp.MinModelFraction {
+		cp.MinModelFraction = overallAuthMin
+		cp.HasModelQuota = true
+	}
+	return &cp
 }
 
 func (e *Engine) executePerStepProxySwitchLocked(ctx context.Context, fromEmail string, cred vault.StoredCredential, mode string, reason string) (SwitchResult, error) {
@@ -5101,6 +5474,16 @@ func (e *Engine) executePerStepProxySwitchLocked(ctx context.Context, fromEmail 
 	}, nil
 }
 
+// BackdateLastAuthValidCheckForTest adjusts lastAuthValidCheck for deterministic self-probe suppression tests.
+func (e *Engine) BackdateLastAuthValidCheckForTest(ts time.Time) {
+	if e == nil {
+		return
+	}
+	e.stateMu.Lock()
+	e.lastAuthValidCheck = ts
+	e.stateMu.Unlock()
+}
+
 // CommitDeferredWinCredIfSafe writes any deferred per-step proxy target account to WinCred + HotSwapLS
 // once all active Agent/Subagent turns finish naturally (or immediately if the underlying AuthClient session lost valid auth).
 func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
@@ -5119,6 +5502,11 @@ func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
 	}
 
 	busy := e.isBusyForWinCredCommit()
+	if !busy && e.deps.IdleGate != nil {
+		if gst := e.deps.IdleGate.Status(); e.isEffectiveQuotaStalled(gst) && e.absorbBypassedProxyQuotaStall(ctx, gst) {
+			return false
+		}
+	}
 	authBroken := false
 	if busy && !e.hasInFlightProxySteps() && e.deps.CheckHubsAuthValid != nil {
 		recentProxyTraffic := false
@@ -5130,7 +5518,17 @@ func (e *Engine) CommitDeferredWinCredIfSafe(ctx context.Context) bool {
 				recentProxyTraffic = true
 			}
 		}
-		shouldCheckAuth := lastAuthChk.IsZero() || (!recentProxyTraffic && time.Since(lastAuthChk) >= 45*time.Second)
+		winCredLeaseHealthy := false
+		if e.canUsePerStepProxy(ctx) {
+			if e.deps.ReadWinCredState != nil {
+				if wc, ok := e.deps.ReadWinCredState(); ok && strings.TrimSpace(wc.Email) != "" && (wc.Expiry.IsZero() || time.Until(wc.Expiry) > 5*time.Minute) {
+					winCredLeaseHealthy = true
+				}
+			} else {
+				winCredLeaseHealthy = true
+			}
+		}
+		shouldCheckAuth := lastAuthChk.IsZero() || (!winCredLeaseHealthy && !recentProxyTraffic && time.Since(lastAuthChk) >= 45*time.Second)
 		if shouldCheckAuth {
 			e.stateMu.Lock()
 			e.lastAuthValidCheck = time.Now()

@@ -227,7 +227,6 @@ func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQu
 			LastUpdated:            time.Now().UTC(),
 		}
 	} else {
-		cur.MinModelFraction = sum.MinModelFraction
 		if livePaidTier != "" && !cur.IsForbidden && !cur.TosBlocked && (!cur.TierVerified || strings.TrimSpace(cur.Tier) == "" || strings.EqualFold(cur.Tier, "FREE")) {
 			cur.Tier = livePaidTier
 			cur.TierVerified = false
@@ -239,6 +238,7 @@ func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQu
 		}
 		// Keep synthetic RAM-only entries (where Cloud Code buckets have not yet been fetched) aligned with live summary
 		if cur.FromLiveSummaryOnly || (cur.ProjectID == "" && cur.WeeklyReset == "" && cur.FiveHourReset == "" && cur.ClaudeWeeklyReset == "" && cur.ClaudeFiveHourReset == "") {
+			cur.MinModelFraction = sum.MinModelFraction
 			gemMin := sum.MinModelFraction
 			if sum.HasGeminiQuota {
 				gemMin = sum.GeminiMinFraction
@@ -251,7 +251,8 @@ func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQu
 			}
 		} else {
 			// Clamp hydrated Cloud Code buckets downward in real time whenever live GetUserStatus reports an active
-			// non-expired 5-hour or 7-day resetTime window with lower remaining fraction than the last Cloud Code poll.
+			// non-expired 5-hour or 7-day resetTime window with lower remaining fraction than the last Cloud Code poll,
+			// while NEVER allowing language_server.exe's 5-minute cached GetUserStatus to inflate hydrated fractions upward!
 			clamped := false
 			if sum.HasGeminiFiveHourQuota && clampFraction(sum.GeminiFiveHourMinFraction) < cur.FiveHourFraction {
 				cur.FiveHourFraction = clampFraction(sum.GeminiFiveHourMinFraction)
@@ -269,14 +270,24 @@ func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQu
 				cur.ClaudeWeeklyFraction = clampFraction(sum.ClaudeWeeklyMinFraction)
 				clamped = true
 			}
-			if clamped && !cur.IsForbidden && !cur.TosBlocked {
+			if !cur.IsForbidden && !cur.TosBlocked {
 				gemMin := math.Min(cur.WeeklyFraction, cur.FiveHourFraction)
+				if IsFreeWeeklyOnlyGemini(cur.Tier, cur.WeeklyFraction, cur.FiveHourFraction, cur.FiveHourReset) {
+					gemMin = cur.WeeklyFraction
+				}
 				claudeMin := 1.0
 				if cur.HasClaudeQuota {
 					claudeMin = math.Min(cur.ClaudeWeeklyFraction, cur.ClaudeFiveHourFraction)
 				}
-				cur.MinModelFraction = math.Min(gemMin, claudeMin)
-				cur.Status = classifyQuotaStatus(gemMin, claudeMin)
+				hydratedMin := math.Min(gemMin, claudeMin)
+				if sum.HasModelQuota && clampFraction(sum.MinModelFraction) < hydratedMin {
+					cur.MinModelFraction = clampFraction(sum.MinModelFraction)
+				} else {
+					cur.MinModelFraction = hydratedMin
+				}
+				if clamped {
+					cur.Status = classifyQuotaStatus(gemMin, claudeMin)
+				}
 			}
 		}
 		if sum.HasAICreditsInfo {

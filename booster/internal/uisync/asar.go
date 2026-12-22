@@ -29,6 +29,11 @@ const BridgeMarker = "/* AGY_ZERO_RELOAD_UI_SYNC_V2 */"
 
 const bridgeMarkerPrefix = "/* AGY_ZERO_RELOAD_UI_SYNC_V"
 
+// LSEndpointMarker identifies dist/languageServer.js bundles configured with health-probed --cloud_code_endpoint pinning.
+const LSEndpointMarker = "/* AGY_LS_ENDPOINT_PIN_V1 */"
+
+const lsEndpointMarkerPrefix = "/* AGY_LS_ENDPOINT_PIN_V"
+
 const asarBlockSize = 4 * 1024 * 1024
 
 // BridgeConfig configures paths and lifecycle callbacks for BridgeManager.
@@ -206,16 +211,131 @@ func stripAnyBridgeBlock(preload string) string {
 	return cleaned + "\n"
 }
 
+func renderLanguageServerEndpointSnippet(boosterURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(boosterURL), "/")
+	if base == "" {
+		base = "http://127.0.0.1:18990"
+	}
+	return fmt.Sprintf(`%s
+;(function () {
+  try {
+    if (typeof lsDefaults_1 !== 'object' || !lsDefaults_1) return;
+    const base = %q;
+    const proxyEp = base + "/cloudcode-pa";
+    const defaultEp = (typeof lsDefaults_1.LS_CLOUD_CODE_ENDPOINT === 'string' && lsDefaults_1.LS_CLOUD_CODE_ENDPOINT.indexOf('127.0.0.1') === -1 && lsDefaults_1.LS_CLOUD_CODE_ENDPOINT.indexOf('localhost') === -1)
+      ? lsDefaults_1.LS_CLOUD_CODE_ENDPOINT
+      : "https://daily-cloudcode-pa.googleapis.com";
+    const netMod = base.indexOf('https:') === 0 ? require('https') : require('http');
+    function probeBooster(timeoutMs) {
+      return new Promise((done) => {
+        let settled = false;
+        const finish = (ok) => { if (!settled) { settled = true; done(ok); } };
+        try {
+          const req = netMod.get(base + "/api/healthz", { timeout: timeoutMs }, (res) => {
+            res.resume();
+            finish(res.statusCode >= 200 && res.statusCode < 300);
+          });
+          req.on('error', () => finish(false));
+          req.on('timeout', () => { try { req.destroy(); } catch (_) {} finish(false); });
+        } catch (_) {
+          finish(false);
+        }
+      });
+    }
+    if (typeof shellEnvReads === 'object' && shellEnvReads && typeof shellEnvReads.take === 'function' && !shellEnvReads.take.__agyPinned) {
+      const origTake = shellEnvReads.take.bind(shellEnvReads);
+      const wrappedTake = async function (...a) {
+        const [envRes, alive] = await Promise.all([origTake(...a), probeBooster(350)]);
+        lsDefaults_1.LS_CLOUD_CODE_ENDPOINT = alive ? proxyEp : defaultEp;
+        return envRes;
+      };
+      wrappedTake.__agyPinned = true;
+      shellEnvReads.take = wrappedTake;
+    }
+    if (typeof lsDefaults_1.baseLsArgs === 'function' && !lsDefaults_1.baseLsArgs.__agyPinned) {
+      const origBaseArgs = lsDefaults_1.baseLsArgs;
+      const wrappedArgs = function (opts) {
+        const out = origBaseArgs.call(this, opts);
+        if (Array.isArray(out)) {
+          const idx = out.indexOf('--cloud_code_endpoint');
+          if (idx >= 0 && idx + 1 < out.length) {
+            out[idx + 1] = lsDefaults_1.LS_CLOUD_CODE_ENDPOINT || defaultEp;
+          }
+        }
+        return out;
+      };
+      wrappedArgs.__agyPinned = true;
+      lsDefaults_1.baseLsArgs = wrappedArgs;
+    }
+  } catch (_) {}
+})();`, LSEndpointMarker, base)
+}
+
+func isCurrentLSEndpointOnly(lsJS string) bool {
+	return strings.Contains(lsJS, LSEndpointMarker) && strings.Count(lsJS, lsEndpointMarkerPrefix) == 1
+}
+
+func isExactLSEndpointInstalled(lsJS string, boosterURL string) bool {
+	if !isCurrentLSEndpointOnly(lsJS) {
+		return false
+	}
+	return strings.Contains(lsJS, strings.TrimSpace(renderLanguageServerEndpointSnippet(boosterURL)))
+}
+
+func stripAnyLSEndpointBlock(lsJS string) string {
+	idx := strings.Index(lsJS, lsEndpointMarkerPrefix)
+	if idx < 0 {
+		return lsJS
+	}
+	cleaned := strings.TrimRight(lsJS[:idx], "\r\n")
+	if cleaned == "" {
+		return ""
+	}
+	return cleaned + "\n"
+}
+
+func isArchiveBridgeInstalledBytes(raw []byte, boosterURL string) bool {
+	preloadBytes, err := readAsarFileFromBytes(raw, "dist/preload.js")
+	if err != nil || !isExactBridgeInstalled(string(preloadBytes), boosterURL) {
+		return false
+	}
+	if lsBytes, lsErr := readAsarFileFromBytes(raw, "dist/languageServer.js"); lsErr == nil {
+		if !isExactLSEndpointInstalled(string(lsBytes), boosterURL) {
+			return false
+		}
+	}
+	return true
+}
+
+func archiveHasAnyBridgeBytes(raw []byte) bool {
+	if pl, err := readAsarFileFromBytes(raw, "dist/preload.js"); err == nil && strings.Contains(string(pl), bridgeMarkerPrefix) {
+		return true
+	}
+	if ls, err := readAsarFileFromBytes(raw, "dist/languageServer.js"); err == nil && strings.Contains(string(ls), lsEndpointMarkerPrefix) {
+		return true
+	}
+	return false
+}
+
 // IsBridgeInstalled reports whether asarPath currently contains the latest V2 UI Sync bridge (and no legacy V1 block).
 func IsBridgeInstalled(asarPath string) bool {
 	if strings.TrimSpace(asarPath) == "" {
 		return false
 	}
-	preload, err := ReadAsarFile(asarPath, "dist/preload.js")
+	raw, err := os.ReadFile(asarPath)
 	if err != nil {
 		return false
 	}
-	return isCurrentBridgeOnly(string(preload))
+	preload, err := readAsarFileFromBytes(raw, "dist/preload.js")
+	if err != nil || !isCurrentBridgeOnly(string(preload)) {
+		return false
+	}
+	if ls, lsErr := readAsarFileFromBytes(raw, "dist/languageServer.js"); lsErr == nil {
+		if !isCurrentLSEndpointOnly(string(ls)) {
+			return false
+		}
+	}
+	return true
 }
 
 // NewBridgeManager creates a BridgeManager with production defaults for omitted callbacks.
@@ -443,6 +563,9 @@ func computeIntegrityMap(data []byte) map[string]any {
 }
 
 func buildUpdatedAsarBytes(origRaw []byte, boosterURL string) ([]byte, bool, error) {
+	if isArchiveBridgeInstalledBytes(origRaw, boosterURL) {
+		return origRaw, true, nil
+	}
 	meta, baseOffset, err := parseAsarHeader(origRaw)
 	if err != nil {
 		return nil, false, err
@@ -461,18 +584,35 @@ func buildUpdatedAsarBytes(origRaw []byte, boosterURL string) ([]byte, bool, err
 		return nil, false, errors.New("preload.js nằm ngoài phạm vi payload")
 	}
 	origPreload := string(origRaw[start:end])
-	if isExactBridgeInstalled(origPreload, boosterURL) {
-		return origRaw, true, nil
-	}
 
 	cleanPreload := stripAnyBridgeBlock(origPreload)
 	newPreload := []byte(cleanPreload + "\n" + renderPreloadObserverSnippet(boosterURL) + "\n")
 	payload := origRaw[baseOffset:]
-	newOffset := len(payload)
+	nextOffset := len(payload)
 
 	preloadEntry["size"] = len(newPreload)
-	preloadEntry["offset"] = strconv.Itoa(newOffset)
+	preloadEntry["offset"] = strconv.Itoa(nextOffset)
 	preloadEntry["integrity"] = computeIntegrityMap(newPreload)
+	nextOffset += len(newPreload)
+
+	var newLS []byte
+	if lsEntry, lsErr := lookupAsarEntry(meta, "dist/languageServer.js"); lsErr == nil {
+		lsOff, lsSz, lsBoundsErr := parseEntryBounds(lsEntry)
+		if lsBoundsErr != nil {
+			return nil, false, lsBoundsErr
+		}
+		lsStart := baseOffset + lsOff
+		lsEnd := lsStart + lsSz
+		if lsStart < 0 || lsEnd > len(origRaw) {
+			return nil, false, errors.New("languageServer.js nằm ngoài phạm vi payload")
+		}
+		cleanLS := stripAnyLSEndpointBlock(string(origRaw[lsStart:lsEnd]))
+		newLS = []byte(cleanLS + "\n" + renderLanguageServerEndpointSnippet(boosterURL) + "\n")
+		lsEntry["size"] = len(newLS)
+		lsEntry["offset"] = strconv.Itoa(nextOffset)
+		lsEntry["integrity"] = computeIntegrityMap(newLS)
+		nextOffset += len(newLS)
+	}
 
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
@@ -484,7 +624,7 @@ func buildUpdatedAsarBytes(origRaw []byte, boosterURL string) ([]byte, bool, err
 	u1 := u2 + 4
 
 	var out bytes.Buffer
-	out.Grow(int(16+alignedLen) + len(payload) + len(newPreload))
+	out.Grow(int(16+alignedLen) + len(payload) + len(newPreload) + len(newLS))
 	_ = binary.Write(&out, binary.LittleEndian, uint32(4))
 	_ = binary.Write(&out, binary.LittleEndian, u1)
 	_ = binary.Write(&out, binary.LittleEndian, u2)
@@ -495,6 +635,9 @@ func buildUpdatedAsarBytes(origRaw []byte, boosterURL string) ([]byte, bool, err
 	}
 	out.Write(payload)
 	out.Write(newPreload)
+	if len(newLS) > 0 {
+		out.Write(newLS)
+	}
 	return out.Bytes(), false, nil
 }
 
@@ -510,7 +653,8 @@ func (m *BridgeManager) Status() BridgeStatus {
 
 func (m *BridgeManager) statusLocked() BridgeStatus {
 	var st BridgeStatus
-	if _, err := os.Stat(m.cfg.AsarPath); err != nil {
+	raw, err := os.ReadFile(m.cfg.AsarPath)
+	if err != nil {
 		return st
 	}
 	st.Available = true
@@ -520,9 +664,7 @@ func (m *BridgeManager) statusLocked() BridgeStatus {
 	if _, err := os.Stat(m.stagedPath()); err == nil {
 		st.StagedReady = true
 	}
-	if preload, err := ReadAsarFile(m.cfg.AsarPath, "dist/preload.js"); err == nil {
-		st.AsarPatched = isExactBridgeInstalled(string(preload), m.cfg.BoosterURL)
-	}
+	st.AsarPatched = isArchiveBridgeInstalledBytes(raw, m.cfg.BoosterURL)
 	return st
 }
 
@@ -564,12 +706,10 @@ func (m *BridgeManager) ensureBridgeLocked() (BridgeStatus, error) {
 		return BridgeStatus{}, err
 	}
 
-	diskPreloadBytes, preloadErr := readAsarFileFromBytes(diskRaw, "dist/preload.js")
-	if preloadErr != nil {
+	if _, preloadErr := readAsarFileFromBytes(diskRaw, "dist/preload.js"); preloadErr != nil {
 		return m.statusLocked(), preloadErr
 	}
-	diskPreload := string(diskPreloadBytes)
-	if isExactBridgeInstalled(diskPreload, m.cfg.BoosterURL) {
+	if isArchiveBridgeInstalledBytes(diskRaw, m.cfg.BoosterURL) {
 		_ = os.Remove(m.stagedPath())
 		st := m.statusLocked()
 		st.AsarPatched = true
@@ -578,11 +718,11 @@ func (m *BridgeManager) ensureBridgeLocked() (BridgeStatus, error) {
 		return st, nil
 	}
 
-	diskHasAnyBridge := strings.Contains(diskPreload, bridgeMarkerPrefix)
+	diskHasAnyBridge := archiveHasAnyBridgeBytes(diskRaw)
 	bakRaw, bakErr := os.ReadFile(m.backupPath())
 	hasValidBak := false
 	if bakErr == nil && len(bakRaw) > 0 {
-		if bakPl, bPlErr := readAsarFileFromBytes(bakRaw, "dist/preload.js"); bPlErr == nil && !strings.Contains(string(bakPl), bridgeMarkerPrefix) {
+		if _, bPlErr := readAsarFileFromBytes(bakRaw, "dist/preload.js"); bPlErr == nil && !archiveHasAnyBridgeBytes(bakRaw) {
 			hasValidBak = true
 		}
 	}

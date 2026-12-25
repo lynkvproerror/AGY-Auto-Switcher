@@ -59,17 +59,20 @@ func isBlockedOnProTrial(modelID string) bool {
 	return false
 }
 
-// IsFreeWeeklyOnlyGemini reports whether an account belongs to the FREE tier and has no separate 5-hour Gemini
-// quota bucket (Cloud Code grants FREE accounts only a single 7-day gemini-weekly bucket, so quota.go mirrors
-// FiveHourFraction = WeeklyFraction with an empty FiveHourReset).
+// IsFreeWeeklyOnlyGemini reports whether an account has no separate 5-hour Gemini quota bucket (genuine FREE accounts
+// never have a 5h Gemini bucket; PLUS accounts without a 5h reset whose 5h mirrors weekly are also weekly-only).
 func IsFreeWeeklyOnlyGemini(tier string, wkFrac, fhFrac float64, fhReset string) bool {
-	if CanonicalTierGroup(tier) != TierGroupFree {
-		return false
-	}
 	if strings.TrimSpace(fhReset) != "" {
 		return false
 	}
-	return math.Abs(fhFrac-wkFrac) <= 1e-6
+	grp := CanonicalTierGroup(tier)
+	if grp == TierGroupFree {
+		return true
+	}
+	if grp == TierGroupPlus {
+		return math.Abs(fhFrac-wkFrac) <= 1e-6
+	}
+	return false
 }
 
 var wireSlugToPlaceholder = map[string]string{
@@ -149,7 +152,7 @@ func (q AccountQuota) SupportsRequiredModels(required []string) bool {
 	}
 	tierGrp := CanonicalTierGroup(q.Tier)
 	isTrial := tierGrp == TierGroupTrial
-	isFreeStarter := tierGrp == TierGroupFree && !q.HasClaudeQuota
+	isFreeStarter := (tierGrp == TierGroupFree || tierGrp == TierGroupPlus) && !q.HasClaudeQuota
 	unsup := make(map[string]bool, len(q.UnsupportedModels)*2)
 	for _, m := range q.UnsupportedModels {
 		for _, al := range CanonicalModelAliases(m) {
@@ -234,6 +237,9 @@ func ResolveEffectivePool(mode string, activeModelPool string) string {
 		return PoolModeGemini
 	case PoolModeBoth:
 		return PoolModeBoth
+	case PoolModeSplit:
+		// Primary (IDE-bound) slot is ranked by Gemini quota; Claude·GPT steps rotate on their own proxy slot.
+		return PoolModeGemini
 	default:
 		if strings.EqualFold(strings.TrimSpace(activeModelPool), PoolModeClaude) {
 			return PoolModeClaude
@@ -256,15 +262,17 @@ func tierRank(tier string) int {
 }
 
 func effectiveTierRank(tier string, preferUltra bool) int {
-	switch strings.ToUpper(strings.TrimSpace(tier)) {
-	case "ULTRA", "ENTERPRISE":
+	switch CanonicalTierGroup(tier) {
+	case TierGroupUltra:
 		if preferUltra {
-			return 4
+			return 5
 		}
+		return 4
+	case TierGroupPro:
+		return 4
+	case TierGroupPlus:
 		return 3
-	case "PRO", "PLUS", "STANDARD":
-		return 3
-	case "PRO_TRIAL", "TRIAL":
+	case TierGroupTrial:
 		return 2
 	default:
 		return 1
@@ -644,17 +652,20 @@ func BuildAccountViewsForPool(
 		cwk := 1.0
 		cfh := 1.0
 		minMod := 0.50
-		if tierGrp == TierGroupFree || tierGrp == TierGroupTrial {
+		if tierGrp == TierGroupFree || tierGrp == TierGroupPlus || tierGrp == TierGroupTrial {
 			cwk = 0.0
 			cfh = 0.0
 		}
 		if hasQ {
 			wk = q.WeeklyFraction
 			fh = q.FiveHourFraction
+			if IsFreeWeeklyOnlyGemini(tier, wk, fh, q.FiveHourReset) {
+				fh = wk
+			}
 			if q.HasClaudeQuota || q.ClaudeWeeklyFraction > 0 || q.ClaudeFiveHourFraction > 0 || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "" {
 				cwk = q.ClaudeWeeklyFraction
 				cfh = q.ClaudeFiveHourFraction
-			} else if tierGrp == TierGroupFree || tierGrp == TierGroupTrial {
+			} else if tierGrp == TierGroupFree || tierGrp == TierGroupPlus || tierGrp == TierGroupTrial {
 				cwk = 0.0
 				cfh = 0.0
 			}
@@ -732,9 +743,9 @@ func BuildAccountViewsForPool(
 		case !cfg.IsTierEnabled(tier):
 			cand.Eligible = false
 			cand.SkipReason = "tier_disabled"
-		case (tierGrp == TierGroupTrial || tierGrp == TierGroupFree) && !cand.HasClaudeQuota && (pool == PoolModeClaude || pool == PoolModeBoth):
+		case (tierGrp == TierGroupTrial || tierGrp == TierGroupPlus || tierGrp == TierGroupFree) && !cand.HasClaudeQuota && (pool == PoolModeClaude || pool == PoolModeBoth):
 			cand.Eligible = false
-			if tierGrp == TierGroupFree {
+			if tierGrp == TierGroupFree || tierGrp == TierGroupPlus {
 				cand.SkipReason = "no_claude_on_free"
 			} else {
 				cand.SkipReason = "no_claude_on_trial"

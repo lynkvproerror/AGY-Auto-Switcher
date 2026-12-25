@@ -47,22 +47,63 @@ func TestWeeklyAndHourlyQuotaThresholds_ConfigNormalizationMigrationAndBackwardC
 		t.Fatalf("reloaded mismatch: %+v", reloaded)
 	}
 
-	// 3. Boundary clamping: Weekly [1%..95%] (0.01..0.95), 5h [2%..95%] (0.02..0.95)
+	// 3. Boundary clamping: Weekly [0.1%..95%] (0.001..0.95), 5h [2%..95%] (0.02..0.95)
 	next.WeeklyQuotaThreshold = 0.01
 	if u, _ := cs.Update(next); math.Abs(u.WeeklyQuotaThreshold-0.01) > 1e-9 {
 		t.Fatalf("expected Weekly=0.01 preserved, got %v", u.WeeklyQuotaThreshold)
 	}
 	next.WeeklyQuotaThreshold = 0.003
-	if u, _ := cs.Update(next); math.Abs(u.WeeklyQuotaThreshold-0.01) > 1e-9 {
-		t.Fatalf("expected Weekly 0.003 clamped to 0.01, got %v", u.WeeklyQuotaThreshold)
+	if u, _ := cs.Update(next); math.Abs(u.WeeklyQuotaThreshold-0.003) > 1e-9 {
+		t.Fatalf("expected Weekly 0.003 (0.3%%) preserved, got %v", u.WeeklyQuotaThreshold)
+	}
+	next.WeeklyQuotaThreshold = 0.001
+	if u, _ := cs.Update(next); math.Abs(u.WeeklyQuotaThreshold-0.001) > 1e-9 || math.Abs(u.EffectiveWeeklyThreshold()-0.001) > 1e-9 {
+		t.Fatalf("expected Weekly 0.001 (0.1%%) preserved with EffectiveWeeklyThreshold=0.001, got %+v", u)
+	}
+	next.WeeklyQuotaThreshold = 0.0005
+	if u, _ := cs.Update(next); math.Abs(u.WeeklyQuotaThreshold-0.001) > 1e-9 {
+		t.Fatalf("expected Weekly 0.0005 clamped to 0.001, got %v", u.WeeklyQuotaThreshold)
 	}
 	next.WeeklyQuotaThreshold = -0.25
-	if u, _ := cs.Update(next); math.Abs(u.WeeklyQuotaThreshold-0.01) > 1e-9 {
-		t.Fatalf("expected Weekly -0.25 clamped to 0.01, got %v", u.WeeklyQuotaThreshold)
+	if u, _ := cs.Update(next); math.Abs(u.WeeklyQuotaThreshold-0.001) > 1e-9 {
+		t.Fatalf("expected Weekly -0.25 clamped to 0.001, got %v", u.WeeklyQuotaThreshold)
 	}
 	next.WeeklyQuotaThreshold = 0.99
 	if u, _ := cs.Update(next); math.Abs(u.WeeklyQuotaThreshold-0.95) > 1e-9 {
 		t.Fatalf("expected Weekly 0.99 clamped to 0.95, got %v", u.WeeklyQuotaThreshold)
+	}
+	// 5h decimal threshold down to 0.1% (0.001)
+	next.QuotaThreshold = 0.005 // 0.5%
+	if u, _ := cs.Update(next); math.Abs(u.QuotaThreshold-0.005) > 1e-9 || math.Abs(u.EffectiveFiveHourThreshold()-0.005) > 1e-9 {
+		t.Fatalf("expected 5h QuotaThreshold 0.005 (0.5%%) preserved, got %+v", u)
+	}
+
+	// FREE weekly-only account (<5h remaining before weekly reset -> GetUserStatus classifies resetTime as "5h"!):
+	// UpdateFromLiveSummary MUST clamp WeeklyFraction + FiveHourFraction together so IsFreeWeeklyOnlyGemini NEVER flips false!
+	qsFree := switcher.NewQuotaStore(filepath.Join(t.TempDir(), "qfree"), "http://127.0.0.1:1")
+	qsFree.Set(switcher.AccountQuota{
+		Email:            "free.near.reset@example.com",
+		Tier:             "FREE",
+		TierVerified:     true,
+		ProjectID:        "aicode-consumers",
+		WeeklyFraction:   0.64,
+		FiveHourFraction: 0.64,
+		WeeklyReset:      time.Now().UTC().Add(3 * time.Hour).Format(time.RFC3339),
+		FiveHourReset:    "",
+	})
+	qsFree.UpdateFromLiveSummary(&idlegate.UserQuotaCreditsSummary{
+		Email:                     "free.near.reset@example.com",
+		HasGeminiQuota:            true,
+		GeminiMinFraction:         0.582,
+		HasGeminiFiveHourQuota:    true,
+		GeminiFiveHourMinFraction: 0.582,
+	})
+	qFreeAfter, _ := qsFree.Get("free.near.reset@example.com")
+	if math.Abs(qFreeAfter.WeeklyFraction-0.582) > 1e-6 || math.Abs(qFreeAfter.FiveHourFraction-0.582) > 1e-6 || qFreeAfter.FiveHourReset != "" {
+		t.Fatalf("FREE account desynced FiveHourFraction from WeeklyFraction: %+v", qFreeAfter)
+	}
+	if !switcher.IsFreeWeeklyOnlyGemini(qFreeAfter.Tier, qFreeAfter.WeeklyFraction, qFreeAfter.FiveHourFraction, qFreeAfter.FiveHourReset) {
+		t.Fatalf("expected IsFreeWeeklyOnlyGemini=true after live summary clamp, got false for %+v", qFreeAfter)
 	}
 
 	// 4. Legacy switcher_config.json without weekly_quota_threshold (from 044) inherits quota_threshold;

@@ -81,6 +81,10 @@
       background: rgba(14, 165, 233, 0.14);
       border: 1px solid rgba(56, 189, 248, 0.46); color: #7dd3fc;
     }
+    .tier-plus {
+      background: rgba(20, 184, 166, 0.16);
+      border: 1px solid rgba(45, 212, 191, 0.50); color: #5eead4;
+    }
     .tier-trial {
       background: rgba(245, 158, 11, 0.15);
       border: 1px solid rgba(251, 191, 36, 0.45); color: #fde68a;
@@ -169,6 +173,50 @@
       background: #080d19; border: 1px solid rgba(56, 189, 248, 0.24); font-size: 11.2px; color: #cbd5e1;
       font-variant-numeric: tabular-nums; white-space: nowrap;
     }
+    .stream-box {
+      display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 4px 9px; border-radius: 8px;
+      font-size: 11.2px; color: #cbd5e1; background: #080d19; font-variant-numeric: tabular-nums; max-width: 100%;
+    }
+    .stream-box.stream-gem { border: 1px solid rgba(56, 189, 248, 0.55); box-shadow: inset 3px 0 0 #38bdf8; }
+    .stream-box.stream-cl { border: 1px solid rgba(167, 139, 250, 0.55); box-shadow: inset 3px 0 0 #a78bfa; }
+    .stream-box .stream-title { font-weight: 800; white-space: nowrap; }
+    .stream-box.stream-gem .stream-title { color: #7dd3fc; }
+    .stream-box.stream-cl .stream-title { color: #c4b5fd; }
+    .stream-box .stream-acc { font-weight: 700; color: #f8fafc; max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .stream-box .stream-shared { color: #64748b; font-weight: 600; white-space: nowrap; }
+    .stream-box .stream-q { white-space: nowrap; }
+    .stream-box .stream-quick-btn {
+      margin-left: auto; padding: 2px 7px; font-size: 10.6px; font-weight: 700; border-radius: 6px; cursor: pointer;
+      border: 1px solid rgba(148, 163, 184, 0.35); background: rgba(30, 41, 59, 0.85); color: #e2e8f0; white-space: nowrap;
+    }
+    .stream-box.stream-gem .stream-quick-btn { border-color: rgba(56, 189, 248, 0.5); color: #bae6fd; }
+    .stream-box.stream-cl .stream-quick-btn { border-color: rgba(167, 139, 250, 0.55); color: #e9d5ff; }
+    .stream-box .stream-quick-btn:hover:not(:disabled) { filter: brightness(1.18); }
+    .btn-slot { padding: 3px 6.5px; font-size: 10.8px; font-weight: 700; border-radius: 6px; white-space: nowrap; line-height: 1.25; }
+    .btn-slot-gem-on { background: rgba(14, 165, 233, 0.24); border: 1px solid rgba(56, 189, 248, 0.78); color: #e0f2fe; cursor: default; }
+    .btn-slot-gem-on-warn { background: rgba(245, 158, 11, 0.20); border: 1px solid rgba(251, 191, 36, 0.75); color: #fef3c7; cursor: default; }
+    .btn-slot-gem-sw { background: rgba(14, 165, 233, 0.14); border: 1px solid rgba(56, 189, 248, 0.52); color: #7dd3fc; cursor: pointer; }
+    .btn-slot-gem-sw:hover:not(:disabled) { background: rgba(14, 165, 233, 0.32); color: #fff; }
+    .btn-slot-cl-on { background: rgba(139, 92, 246, 0.26); border: 1px solid rgba(167, 139, 250, 0.80); color: #ede9fe; cursor: default; }
+    .btn-slot-cl-on-warn { background: rgba(245, 158, 11, 0.20); border: 1px solid rgba(251, 191, 36, 0.75); color: #fef3c7; cursor: default; }
+    .btn-slot-cl-sw { background: rgba(139, 92, 246, 0.14); border: 1px solid rgba(167, 139, 250, 0.52); color: #ddd6fe; cursor: pointer; }
+    .btn-slot-cl-sw:hover:not(:disabled) { background: rgba(139, 92, 246, 0.32); color: #fff; }
+    .btn-slot-low { background: rgba(245, 158, 11, 0.10); border: 1px dashed rgba(245, 158, 11, 0.55); color: #fcd34d; cursor: pointer; }
+    .btn-slot-low:hover:not(:disabled) { background: rgba(245, 158, 11, 0.24); color: #fff; }
+    .btn-slot-both-sw { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(52, 211, 153, 0.5); color: #a7f3d0; cursor: pointer; }
+    .btn-slot-both-sw:hover:not(:disabled) { background: rgba(16, 185, 129, 0.30); color: #fff; }
+    .btn-slot-cl-na { background: rgba(30, 41, 59, 0.5); border: 1px dashed rgba(100, 116, 139, 0.45); color: #64748b; cursor: not-allowed; }
+    table.acc-table tr.claude-stream-row td.col-actions { background: #110d24; }
+    table.acc-table td.stream-gem-live { box-shadow: inset 0 0 0 2px rgba(56, 189, 248, 0.75); background: rgba(56, 189, 248, 0.08); }
+    table.acc-table td.stream-cl-live { box-shadow: inset 0 0 0 2px rgba(167, 139, 250, 0.8); background: rgba(167, 139, 250, 0.09); }
+    .stream-tag { display: inline-block; margin-bottom: 2px; padding: 0 6px; border-radius: 999px; font-size: 10.2px; font-weight: 800; white-space: nowrap; }
+    .stream-tag.gem { color: #0c4a6e; background: #7dd3fc; }
+    .stream-tag.cl { color: #2e1065; background: #c4b5fd; }
+    #poolModeHelp {
+      flex-basis: 100%; width: 100%; margin-top: 2px; font-size: 11.3px; line-height: 1.45; color: #94a3b8;
+      padding: 5px 9px; border-radius: 7px; background: rgba(15, 23, 42, 0.6); border: 1px dashed rgba(71, 85, 105, 0.6);
+    }
+    #poolModeHelp b { color: #e2e8f0; }
     .sys-strip {
       display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
       margin-top: 9px; padding: 5px 9px; border-radius: 8px; background: #09101f; border: 1px solid rgba(38, 52, 73, 0.8);
@@ -242,6 +290,11 @@
     }
     .tier-toggle-chip.tt-pro.is-on .tt-state { background: #0284c7; color: #fff; }
     .tier-toggle-chip.tt-pro.is-on .tt-cnt { color: #bae6fd; }
+    .tier-toggle-chip.tt-plus.is-on {
+      background: rgba(20, 184, 166, 0.16); border-color: rgba(45, 212, 191, 0.54); color: #5eead4;
+    }
+    .tier-toggle-chip.tt-plus.is-on .tt-state { background: #0d9488; color: #fff; }
+    .tier-toggle-chip.tt-plus.is-on .tt-cnt { color: #ccfbf1; }
     .tier-toggle-chip.tt-trial.is-on {
       background: rgba(245, 158, 11, 0.16); border-color: rgba(251, 191, 36, 0.52); color: #fde68a;
     }
@@ -296,9 +349,20 @@
       border-bottom: 1px solid var(--border); background: rgba(30, 41, 59, 0.55); font-size: 11.4px;
       white-space: nowrap;
     }
+    table.acc-table th.th-sortable {
+      cursor: pointer; user-select: none; transition: color 0.14s ease, background 0.14s ease;
+    }
+    table.acc-table th.th-sortable:hover { color: #e2e8f0; background: rgba(56, 189, 248, 0.10); }
+    table.acc-table th.th-sortable.is-sorted-gem {
+      color: #7dd3fc; background: rgba(14, 165, 233, 0.14); box-shadow: inset 0 -2px 0 #38bdf8;
+    }
+    table.acc-table th.th-sortable.is-sorted-cl {
+      color: #c4b5fd; background: rgba(139, 92, 246, 0.14); box-shadow: inset 0 -2px 0 #a78bfa;
+    }
     table.acc-table td { padding: 6px 8px; border-bottom: 1px solid rgba(38, 52, 73, 0.55); vertical-align: middle; }
     table.acc-table tr:last-child td { border-bottom: none; }
     table.acc-table tr.active-row { background: rgba(14, 165, 233, 0.10); }
+    table.acc-table tr.claude-stream-row { background: rgba(139, 92, 246, 0.08); }
     table.acc-table tr.disabled-row td:not(.col-actions):not(.col-status) { opacity: 0.58; }
     table.acc-table th.col-actions,
     table.acc-table td.col-actions {
@@ -320,6 +384,7 @@
       .tier-badge { min-width: 50px; padding: 0 4px; font-size: 10px; }
       .fam-badge { padding: 0 4px; font-size: 9.6px; }
       .qbar-wrap { min-width: 82px; max-width: 114px; }
+      .btn-slot { padding: 2.5px 4.5px; font-size: 10px; }
       .qbar-top { font-size: 10.1px; gap: 3px; }
       .q-rst { font-size: 9.5px; }
       table.acc-table .badge, table.acc-table button.badge-enable-pill { padding: 3px 6px; font-size: 10.3px; }
@@ -467,7 +532,7 @@
             </label>
           </div>
           <div class="cfg-tier-bar" id="tierAllowBar">
-            <span class="cfg-tier-label" title="Bật hoặc Tắt độc lập từng loại gói đăng ký (thứ tự ưu tiên: ULTRA → PRO → TRIAL → FREE)">🎟️ Gói:</span>
+            <span class="cfg-tier-label" title="Bật hoặc Tắt độc lập từng loại gói đăng ký (thứ tự ưu tiên: ULTRA → PRO → PLUS → TRIAL → FREE)">🎟️ Gói:</span>
             <div class="cfg-tier-chips">
               <label class="tier-toggle-chip tt-ultra is-on" id="tileAllowUltra" title="Bật/Tắt sử dụng tài khoản gói Google AI Ultra">
                 <input type="checkbox" id="cfgAllowUltra" checked onchange="onConfigControlChange()">
@@ -480,6 +545,12 @@
                 <span class="tt-state" id="ttStatePro">✓</span>
                 <span>● PRO</span>
                 <span class="tt-cnt" id="tierCntPro">0</span>
+              </label>
+              <label class="tier-toggle-chip tt-plus is-on" id="tileAllowPlus" title="Bật/Tắt sử dụng tài khoản gói Google AI Plus (g1-plus-tier)">
+                <input type="checkbox" id="cfgAllowPlus" checked onchange="onConfigControlChange()">
+                <span class="tt-state" id="ttStatePlus">✓</span>
+                <span>◈ PLUS</span>
+                <span class="tt-cnt" id="tierCntPlus">0</span>
               </label>
               <label class="tier-toggle-chip tt-trial is-on" id="tileAllowTrial" title="Bật/Tắt sử dụng tài khoản gói Google AI Pro · Trial (Jio / Dùng thử)">
                 <input type="checkbox" id="cfgAllowTrial" checked onchange="onConfigControlChange()">
@@ -494,7 +565,7 @@
                 <span class="tt-cnt" id="tierCntFree">0</span>
               </label>
             </div>
-            <div class="tier-off-warn" id="tierAllOffWarn">⚠️ Bạn đang TẮT toàn bộ 4 loại gói — hãy bật ít nhất 1 loại gói để hệ thống có thể chọn &amp; luân chuyển tài khoản.</div>
+            <div class="tier-off-warn" id="tierAllOffWarn">⚠️ Bạn đang TẮT toàn bộ 5 loại gói — hãy bật ít nhất 1 loại gói để hệ thống có thể chọn &amp; luân chuyển tài khoản.</div>
           </div>
         </div>
         <div class="cfg-param-bar">
@@ -506,24 +577,47 @@
               <option value="fiveh_first">⚡ Nhiều 5h → Tuần</option>
             </select>
           </label>
+          <label class="param-group" title="Chọn kiến trúc phân luồng tài khoản: Tách riêng 2 luồng (Gemini & Claude·GPT độc lập song song — khuyên dùng) hoặc Gộp chung 1 tài khoản (mọi chat đi qua cùng 1 email trên IDE, tự nhận diện Gemini / Claude / cả hai)">
+            <span>🎯 Chế độ xoay:</span>
+            <select id="cfgPoolMode" onchange="poolModeEditedByUser=true;onConfigControlChange()" style="padding:3px 7px;font-size:11.6px;">
+              <option value="split" selected title="2 luồng tài khoản ĐỘC LẬP chạy song song: request Gemini dùng tài khoản IDE, request Claude·GPT dùng tài khoản riêng; tận dụng 100% quota từng cột & gói FREE/PLUS, chạy đa Agent/Subagent không đụng độ.">🔀 Tách riêng 2 luồng (Khuyên dùng)</option>
+              <option value="auto" title="1 tài khoản dùng chung cho mọi chat (1 giá trị chung cho cả IDE, không phải từng chat); hệ thống tự nhận diện đang gọi Gemini, Claude·GPT hay cả hai cùng lúc.">🔗 Gộp chung 1 tài khoản (Theo IDE)</option>
+            </select>
+          </label>
           <div class="param-group" id="thresholdControlGroup">
             <span style="color:#7dd3fc;font-weight:700;" title="Ngưỡng tự động chuyển theo lượng Quota Giờ (chu kỳ 5h ngắn hạn): chuyển sang tài khoản khác chờ hồi khi bình 5h chạm mức này">⏱️ Giờ (5h) ≤</span>
             <div class="stepper-box">
-              <button type="button" class="step-btn" id="btnThrDec" onclick="stepThreshold(-2)" title="Giảm ngưỡng Quota Giờ (5h) 2%">−</button>
-              <input type="number" id="cfgThresholdPct" min="2" max="95" step="0.5" value="20" aria-label="Ngưỡng phần trăm đổi tài khoản theo Quota Giờ 5h">
+              <button type="button" class="step-btn" id="btnThrDec" onclick="stepThreshold(-2)" title="Giảm ngưỡng Quota Giờ (5h) (bước 2%, hoặc 0.1% khi ≤ 2%)">−</button>
+              <input type="number" id="cfgThresholdPct" min="0.1" max="95" step="0.1" value="20" aria-label="Ngưỡng phần trăm đổi tài khoản theo Quota Giờ 5h">
               <span class="step-unit">%</span>
-              <button type="button" class="step-btn" id="btnThrInc" onclick="stepThreshold(2)" title="Tăng ngưỡng Quota Giờ (5h) 2%">+</button>
+              <button type="button" class="step-btn" id="btnThrInc" onclick="stepThreshold(2)" title="Tăng ngưỡng Quota Giờ (5h) (bước 2%, hoặc 0.1% khi < 2%)">+</button>
             </div>
           </div>
           <div class="param-group" id="weeklyThresholdControlGroup">
             <span style="color:#6ee7b7;font-weight:700;" title="Ngưỡng tự động chuyển theo tổng Quota Tuần (chu kỳ 7 ngày dài hạn): giữ phiên không bị đổi sớm khi bình 5h vẫn còn">📅 Tuần ≤</span>
             <div class="stepper-box weekly-stepper">
-              <button type="button" class="step-btn" id="btnWeeklyThrDec" onclick="stepWeeklyThreshold(-1)" title="Giảm ngưỡng Quota Tuần 1%">−</button>
-              <input type="number" id="cfgWeeklyThresholdPct" min="1" max="95" step="0.5" value="2" aria-label="Ngưỡng phần trăm đổi tài khoản theo Quota Tuần">
+              <button type="button" class="step-btn" id="btnWeeklyThrDec" onclick="stepWeeklyThreshold(-1)" title="Giảm ngưỡng Quota Tuần (bước 1%, hoặc 0.1% khi ≤ 1%)">−</button>
+              <input type="number" id="cfgWeeklyThresholdPct" min="0.1" max="95" step="0.1" value="2" aria-label="Ngưỡng phần trăm đổi tài khoản theo Quota Tuần">
               <span class="step-unit">%</span>
-              <button type="button" class="step-btn" id="btnWeeklyThrInc" onclick="stepWeeklyThreshold(1)" title="Tăng ngưỡng Quota Tuần 1%">+</button>
+              <button type="button" class="step-btn" id="btnWeeklyThrInc" onclick="stepWeeklyThreshold(1)" title="Tăng ngưỡng Quota Tuần (bước 1%, hoặc 0.1% khi < 1%)">+</button>
             </div>
           </div>
+          <label class="param-group" title="Tự động kích hoạt ngầm đồng hồ Giờ (5h) cho CẢ 2 nhánh Gemini & Claude·GPT (mặc định Tất cả = luôn giữ 100% tài khoản trả phí đang bật chạy sẵn đồng hồ 5h sau mỗi chu kỳ hồi)">
+            <span>🔥 Tự mồi 5h:</span>
+            <select id="cfgPreWarm5hCount" onchange="onConfigControlChange()" style="padding:3px 7px;font-size:11.6px;">
+              <option value="999" selected>⚡ Tất cả</option>
+              <option value="15">15 tk đầu</option>
+              <option value="10">10 tk đầu</option>
+              <option value="8">8 tk đầu</option>
+              <option value="5">5 tk đầu</option>
+              <option value="4">4 tk đầu</option>
+              <option value="3">3 tk đầu</option>
+              <option value="2">2 tk đầu</option>
+              <option value="1">1 tk đầu</option>
+              <option value="0">Tắt (0)</option>
+            </select>
+          </label>
+          <div id="poolModeHelp" aria-live="polite"></div>
         </div>
       </div>
     </div>
@@ -533,6 +627,7 @@
         <div>
           <h2 style="margin:0;">📊 Danh sách Tài khoản (<span id="authCount">0</span>)</h2>
           <p class="desc" style="margin:2px 0 0;font-size:11.6px;" id="rankingDescLabel">Xếp hạng: <b style="color:#7dd3fc;">🔥 Sắp Reset trước (Đệm 5h)</b>.</p>
+          <p class="desc" style="margin:2px 0 0;font-size:11.6px;" id="poolTotalsBar" title="Tổng lượng % hạn mức cộng dồn còn lại của toàn kho (tài khoản đang BẬT, không bị chặn): Tổng % Tuần / Trần % · Tổng % Giờ (5h) / Trần % (kèm % trung bình TB)"></p>
         </div>
         <div class="toolbar-tabs">
           <button class="btn-primary" id="btnAddAccountDrawer" style="padding:5px 11px;font-size:12px;" onclick="toggleAddAccountDrawer()" title="Thêm tài khoản mới qua Google OAuth 1-Click, nạp Refresh Token hoặc quét Profile trình duyệt">
@@ -642,8 +737,8 @@
               <th>#</th>
               <th>Tài khoản</th>
               <th>Gói</th>
-              <th>Gemini (Tuần / 5h)</th>
-              <th>Claude·GPT (Tuần / 5h)</th>
+              <th id="thSortGemini" class="th-sortable" onclick="toggleTableSortPool('gemini')" title="Bấm để sắp xếp bảng xem nhanh theo hạn mức cột Gemini (bấm lần nữa để về xếp hạng thông minh mặc định)">Gemini (Tuần / 5h) <span id="thSortGemArrow" style="font-size:10px;opacity:0.65;">⇅</span></th>
+              <th id="thSortClaude" class="th-sortable" onclick="toggleTableSortPool('claude')" title="Bấm để sắp xếp bảng xem nhanh theo hạn mức cột Claude·GPT (bấm lần nữa để về xếp hạng thông minh mặc định)">Claude·GPT (Tuần / 5h) <span id="thSortClArrow" style="font-size:10px;opacity:0.65;">⇅</span></th>
               <th class="col-credits" title="Số dư Google One AI Credits mua thêm (dùng khi vượt hạn mức gói)">AI Credits</th>
               <th class="col-status">Trạng thái</th>
               <th class="col-actions" style="text-align:right;">Thao tác</th>
@@ -786,10 +881,87 @@
     let configSaveQueued = false;
     let currentFhThresholdPct = 20;
     let currentWkThresholdPct = 2;
+    let serverQuotaPoolMode = 'split';
+    let poolModeEditedByUser = false;
+    let tableSortPool = '';
+    let latestStatusPayload = null;
     const thrInput = document.getElementById('cfgThresholdPct');
     const weeklyThrInput = document.getElementById('cfgWeeklyThresholdPct');
     const stratInput = document.getElementById('cfgRankStrategy');
-    [thrInput, weeklyThrInput, stratInput].forEach(el => {
+    const poolModeInput = document.getElementById('cfgPoolMode');
+    const POOL_MODE_HELP = {
+      split: '<b>🔀 Tách riêng 2 luồng (Khuyên dùng)</b> — <b>2 luồng tài khoản ĐỘC LẬP</b> chạy cùng lúc (<b style="color:#7dd3fc;">✦ Luồng Gemini</b> trên IDE · <b style="color:#c4b5fd;">◆ Luồng Claude·GPT</b> qua proxy). Dùng 1 model thì nhánh kia nằm nghỉ; dùng đa Agent/Subagent cả 2 họ model cùng lúc thì 0 đụng độ, tận dụng 100% tài khoản chỉ còn 1 nhánh &amp; gói <b>FREE / PLUS</b>. <i>(Mẹo: bấm tiêu đề cột Gemini hoặc Claude·GPT bên dưới để đổi chiều sắp xếp bảng xem nhanh).</i>',
+      auto: '<b>🔗 Gộp chung 1 tài khoản (Theo IDE)</b> — <b>1 tài khoản dùng chung</b> cho mọi chat (1 email chung cho cả IDE, <b>không phải từng chat</b>). Hệ thống tự nhận diện thực tế đang gọi <b>Gemini</b>, <b>Claude·GPT</b> hay <b>cả hai cùng lúc</b> để xoay sang tài khoản đáp ứng đủ; phù hợp khi bạn bắt buộc mọi request trong IDE đi qua cùng 1 email duy nhất.',
+      gemini: '<b>🔗 Gộp chung 1 tài khoản</b> <i>(đang giữ cấu hình API khóa nhánh Gemini)</i> — chọn lại chế độ bên trên nếu muốn chuyển sang Tách riêng 2 luồng hoặc Tự động.',
+      claude: '<b>🔗 Gộp chung 1 tài khoản</b> <i>(đang giữ cấu hình API khóa nhánh Claude·GPT)</i> — chọn lại chế độ bên trên nếu muốn chuyển sang Tách riêng 2 luồng hoặc Tự động.',
+      both: '<b>🔗 Gộp chung 1 tài khoản</b> <i>(đã gộp chế độ Cả hai vào Tự động nhận diện)</i>.'
+    };
+    function renderPoolModeHelp(mode) {
+      const el = document.getElementById('poolModeHelp');
+      if (!el) return;
+      const m = Object.prototype.hasOwnProperty.call(POOL_MODE_HELP, mode) ? mode : 'split';
+      el.innerHTML = POOL_MODE_HELP[m];
+    }
+    function syncTableSortHeaders() {
+      const thGem = document.getElementById('thSortGemini');
+      const thCl = document.getElementById('thSortClaude');
+      const arGem = document.getElementById('thSortGemArrow');
+      const arCl = document.getElementById('thSortClArrow');
+      if (thGem) thGem.classList.toggle('is-sorted-gem', tableSortPool === 'gemini');
+      if (thCl) thCl.classList.toggle('is-sorted-cl', tableSortPool === 'claude');
+      if (arGem) { arGem.textContent = tableSortPool === 'gemini' ? '▼' : '⇅'; arGem.style.opacity = tableSortPool === 'gemini' ? '1' : '0.65'; }
+      if (arCl) { arCl.textContent = tableSortPool === 'claude' ? '▼' : '⇅'; arCl.style.opacity = tableSortPool === 'claude' ? '1' : '0.65'; }
+    }
+    function toggleTableSortPool(pool) {
+      tableSortPool = (tableSortPool === pool) ? '' : pool;
+      syncTableSortHeaders();
+      lastTbodySignature = '';
+      refreshStatus();
+    }
+    function sortAccountRowsForDisplay(rows, pool, gemEmail, clEmail, isSplit, preferHighWk) {
+      if (!pool || !Array.isArray(rows) || rows.length <= 1) return rows;
+      const copy = rows.slice();
+      const isPinned = (a) => {
+        const em = String(a.email || '').toLowerCase();
+        if (a.is_active) return 2;
+        if (em && (em === gemEmail || (isSplit && em === clEmail))) return 1;
+        return 0;
+      };
+      const metric = (a) => {
+        const grp = canonicalTierGroupJs(a.tier);
+        const disabled = a.status === 'off' || !!a.is_forbidden || a.quota_status === 'Forbidden' || a.quota_status === 'VerifyRequired';
+        if (pool === 'claude') {
+          const hasCl = !((grp === 'FREE' || grp === 'PLUS' || grp === 'TRIAL') && !a.has_claude_quota);
+          if (disabled || !hasCl) return { ok: 0, p1: -1, p2: -1 };
+          const wk = Number(a.claude_weekly_fraction ?? 0);
+          const fh = Number(a.claude_five_hour_fraction ?? 0);
+          return { ok: (wk > 0 && fh > 0) ? 2 : 1, p1: preferHighWk ? wk : fh, p2: preferHighWk ? fh : wk };
+        }
+        if (disabled) return { ok: 0, p1: -1, p2: -1 };
+        const freeWk = isFreeWeeklyOnlyGeminiJs(a);
+        const wk = Number(a.weekly_fraction ?? 0);
+        const fh = freeWk ? wk : Number(a.five_hour_fraction ?? 0);
+        return { ok: (wk > 0 && fh > 0) ? 2 : 1, p1: preferHighWk ? wk : fh, p2: preferHighWk ? fh : wk };
+      };
+      copy.sort((a, b) => {
+        const pa = isPinned(a), pb = isPinned(b);
+        if (pa !== pb) return pb - pa;
+        const ma = metric(a), mb = metric(b);
+        if (ma.ok !== mb.ok) return mb.ok - ma.ok;
+        if (Math.abs(ma.p1 - mb.p1) > 1e-6) return mb.p1 - ma.p1;
+        if (Math.abs(ma.p2 - mb.p2) > 1e-6) return mb.p2 - ma.p2;
+        return 0;
+      });
+      return copy;
+    }
+    if (poolModeInput) {
+      poolModeInput.addEventListener('change', () => {
+        poolModeEditedByUser = true;
+        renderPoolModeHelp(poolModeInput.value);
+      });
+      renderPoolModeHelp(poolModeInput.value);
+    }
+    [thrInput, weeklyThrInput, stratInput, poolModeInput].forEach(el => {
       if (el) {
         el.addEventListener('focus', () => { configDirty = true; });
         el.addEventListener('mousedown', () => { configDirty = true; });
@@ -850,7 +1022,7 @@
     function clampThresholdInput(writeBack) {
       if (!thrInput) return 20;
       let v = roundPctInput(thrInput.value || '20', 20);
-      v = Math.max(2, Math.min(95, v));
+      v = Math.max(0.1, Math.min(95, v));
       if (writeBack !== false && document.activeElement !== thrInput) {
         thrInput.value = v;
       } else if (writeBack === true) {
@@ -863,7 +1035,7 @@
     function clampWeeklyThresholdInput(writeBack) {
       if (!weeklyThrInput) return 2;
       let v = roundPctInput(weeklyThrInput.value || '2', 2);
-      v = Math.max(1, Math.min(95, v));
+      v = Math.max(0.1, Math.min(95, v));
       if (writeBack !== false && document.activeElement !== weeklyThrInput) {
         weeklyThrInput.value = v;
       } else if (writeBack === true) {
@@ -877,9 +1049,10 @@
 
     function canonicalTierGroupJs(tierRaw) {
       const t = (tierRaw || 'PRO').toUpperCase();
-      if (t === 'ULTRA' || t === 'ENTERPRISE') return 'ULTRA';
-      if (t === 'PRO_TRIAL' || t === 'TRIAL') return 'TRIAL';
-      if (t === 'FREE') return 'FREE';
+      if (t === 'ULTRA' || t === 'ENTERPRISE' || t.indexOf('ULTRA') >= 0) return 'ULTRA';
+      if (t === 'PLUS' || t.indexOf('PLUS') >= 0) return 'PLUS';
+      if (t === 'PRO_TRIAL' || t === 'TRIAL' || t.indexOf('TRIAL') >= 0) return 'TRIAL';
+      if (t === 'FREE' || t.indexOf('FREE') >= 0 || t.indexOf('STARTER') >= 0) return 'FREE';
       return 'PRO';
     }
 
@@ -887,15 +1060,21 @@
       if (!cfg) return true;
       const g = canonicalTierGroupJs(tierRaw);
       if (g === 'ULTRA') return cfg.allow_ultra !== false;
+      if (g === 'PLUS') return cfg.allow_plus !== false;
       if (g === 'TRIAL') return cfg.allow_trial !== false;
       if (g === 'FREE') return cfg.allow_free !== false;
       return cfg.allow_pro !== false;
     }
 
     function isFreeWeeklyOnlyGeminiJs(acc) {
-      if (!acc || canonicalTierGroupJs(acc.tier) !== 'FREE') return false;
+      if (!acc) return false;
       if (acc.five_hour_reset && String(acc.five_hour_reset).trim() !== '') return false;
-      return Math.abs(Number(acc.five_hour_fraction ?? 0) - Number(acc.weekly_fraction ?? 0)) <= 1e-6;
+      const grp = canonicalTierGroupJs(acc.tier);
+      if (grp === 'FREE') return true;
+      if (grp === 'PLUS') {
+        return Math.abs(Number(acc.five_hour_fraction ?? 0) - Number(acc.weekly_fraction ?? 0)) <= 1e-6;
+      }
+      return false;
     }
 
     function syncSwitchTileVisuals() {
@@ -913,6 +1092,7 @@
       [
         ['tileAllowUltra', 'cfgAllowUltra', 'ttStateUltra'],
         ['tileAllowPro', 'cfgAllowPro', 'ttStatePro'],
+        ['tileAllowPlus', 'cfgAllowPlus', 'ttStatePlus'],
         ['tileAllowTrial', 'cfgAllowTrial', 'ttStateTrial'],
         ['tileAllowFree', 'cfgAllowFree', 'ttStateFree']
       ].forEach(([tileId, chkId, stateId]) => {
@@ -1000,14 +1180,19 @@
       if (!thrInput) return;
       configDirty = true;
       const cur = roundPctInput(thrInput.value || '20', 20) || 20;
-      thrInput.value = Math.max(2, Math.min(95, Math.round((cur + delta) * 10) / 10));
+      const fine = delta < 0 ? cur <= 2 + 1e-9 : cur < 2 - 1e-9;
+      let next = fine
+        ? Math.round((cur + Math.sign(delta) * 0.1) * 10) / 10
+        : Math.round((cur + delta) * 10) / 10;
+      if (delta > 0 && cur < 2 && next > 2) next = 2;
+      thrInput.value = Math.max(0.1, Math.min(95, next));
       scheduleSaveSwitcherConfig(120);
     }
 
     function setThresholdPreset(pct) {
       if (!thrInput) return;
       configDirty = true;
-      thrInput.value = Math.max(2, Math.min(95, pct));
+      thrInput.value = Math.max(0.1, Math.min(95, pct));
       scheduleSaveSwitcherConfig(0);
     }
 
@@ -1015,14 +1200,19 @@
       if (!weeklyThrInput) return;
       configDirty = true;
       const cur = roundPctInput(weeklyThrInput.value || '2', 2) || 2;
-      weeklyThrInput.value = Math.max(1, Math.min(95, Math.round((cur + delta) * 10) / 10));
+      // Fine-grained 0.1% steps inside the deep-drain zone (<= 1%), 1% steps above it
+      const fine = delta < 0 ? cur <= 1 + 1e-9 : cur < 1 - 1e-9;
+      const stepSize = fine ? 0.1 : 1;
+      let next = Math.round((cur + Math.sign(delta) * stepSize) * 10) / 10;
+      if (delta > 0 && cur < 1 && next > 1) next = 1;
+      weeklyThrInput.value = Math.max(0.1, Math.min(95, next));
       scheduleSaveSwitcherConfig(120);
     }
 
     function setWeeklyThresholdPreset(pct) {
       if (!weeklyThrInput) return;
       configDirty = true;
-      weeklyThrInput.value = Math.max(1, Math.min(95, pct));
+      weeklyThrInput.value = Math.max(0.1, Math.min(95, pct));
       scheduleSaveSwitcherConfig(0);
     }
 
@@ -1061,6 +1251,8 @@
       let base = '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>';
       if (grp === 'ULTRA') {
         base = '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>';
+      } else if (grp === 'PLUS') {
+        base = '<span class="tier-badge tier-plus" title="Google AI Plus (g1-plus-tier)">◈ PLUS</span>';
       } else if (grp === 'TRIAL') {
         base = '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>';
       } else if (grp === 'FREE') {
@@ -1128,8 +1320,6 @@
       const tenth = Math.round(raw * 10) / 10;
       if (tenth === 0) return '0.1';
       if (tenth >= 100) return '100';
-      if (tenth < 15) return tenth.toFixed(1);
-      if (Math.abs(tenth - Math.round(tenth)) < 1e-9) return String(Math.round(tenth));
       return tenth.toFixed(1);
     }
 
@@ -1181,7 +1371,7 @@
     }
 
     function describeLowQuotaWindowBadge(acc, effPool, wkThrFrac, fhThrFrac) {
-      const poolLabel = effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : 'Gemini');
+      const poolLabel = effPool === 'claude' ? 'Claude' : (effPool === 'both' ? 'Gem/Claude' : (effPool === 'split' ? 'Gem & Claude' : 'Gemini'));
       const freeWeeklyOnly = isFreeWeeklyOnlyGeminiJs(acc);
       const gemWkLow = (acc.weekly_fraction ?? 0) <= wkThrFrac + 1e-9;
       const gemFhLow = !freeWeeklyOnly && ((acc.five_hour_fraction ?? 0) <= fhThrFrac + 1e-9);
@@ -1194,6 +1384,11 @@
       } else if (effPool === 'both') {
         wkLow = gemWkLow || cldWkLow;
         fhLow = gemFhLow || cldFhLow;
+      } else if (effPool === 'split') {
+        // Tach rieng song song: chi canh bao khi CA HAI nhanh cung cham nguong (FREE khong co Claude tinh theo Gemini)
+        const hasCl = !!acc.has_claude_quota;
+        wkLow = gemWkLow && (!hasCl || cldWkLow);
+        fhLow = !wkLow && (gemWkLow || gemFhLow) && (!hasCl || cldWkLow || cldFhLow);
       } else {
         wkLow = gemWkLow;
         fhLow = gemFhLow;
@@ -1369,6 +1564,14 @@
         });
         const activeEmail = sw.active_email || cr.email || '(Chưa phát hiện phiên Antigravity)';
         document.getElementById('activeEmailLabel').textContent = activeEmail;
+        // Two independent streams: ✦ Gemini always rides the IDE-bound account; ◆ Claude·GPT rides the dedicated split slot
+        // (when split mode has assigned one) or shares the IDE account in every other mode.
+        const pStatsStreams = sw.proxy_stats || {};
+        const isSplitModeLive = String((sw.config || {}).quota_pool_mode || '').toLowerCase() === 'split';
+        const ideEmailLower = String(sw.active_email || cr.email || '').trim().toLowerCase();
+        const gemStreamEmail = ideEmailLower;
+        const claudeTargetLower = String(pStatsStreams.claude_target_email || '').trim().toLowerCase();
+        const claudeStreamEmail = (isSplitModeLive && claudeTargetLower) ? claudeTargetLower : ideEmailLower;
         const activeAcc = list.find(a => a.is_active || (a.email && a.email.toLowerCase() === activeEmail.toLowerCase()));
         const tierBadgeWrap = document.getElementById('activeTierBadge');
         if (tierBadgeWrap) {
@@ -1438,35 +1641,73 @@
           currentWkThresholdPct = roundPctInput((weeklyThrInput && weeklyThrInput.value) || String(currentWkThresholdPct), currentWkThresholdPct);
         }
 
+        const btnSmartEl = document.getElementById('btnSmartSwitch');
+        if (btnSmartEl) {
+          btnSmartEl.textContent = isSplitModeLive ? '⚡ Đổi cả 2' : '⚡ Đổi ngay';
+          btnSmartEl.setAttribute('onclick', isSplitModeLive ? "switchAccount('', this, 'both')" : "switchAccount('')");
+          btnSmartEl.title = isSplitModeLive
+            ? 'Đổi đồng thời cả 2 luồng (ưu tiên nick khỏe cả 2; nếu kho hết lệch nhánh sẽ tự tách sang nick Gemini tốt nhất + nick Claude tốt nhất)'
+            : 'Chọn và chuyển ngay sang tài khoản tối ưu nhất theo cấu hình bên phải';
+        }
         const qPillsWrap = document.getElementById('activeQuotaPills');
         if (qPillsWrap) {
-          const activeBlocked = activeAcc && (
-            activeAcc.quota_status === 'VerifyRequired' ||
-            activeAcc.skip_reason === 'verify_required' ||
-            !!activeAcc.is_forbidden ||
-            activeAcc.quota_status === 'Forbidden' ||
-            activeAcc.skip_reason === 'forbidden_or_tos'
+          const isBlockedAcc = acc => !!acc && (
+            acc.quota_status === 'VerifyRequired' ||
+            acc.skip_reason === 'verify_required' ||
+            !!acc.is_forbidden ||
+            acc.quota_status === 'Forbidden' ||
+            acc.skip_reason === 'forbidden_or_tos'
           );
-          if (activeAcc && !activeBlocked) {
-            const gWkNum = quotaPctValue(activeAcc.weekly_fraction ?? 0);
-            const gWkTxt = formatQuotaPct(activeAcc.weekly_fraction ?? 0);
-            const actGrp = canonicalTierGroupJs(activeAcc.tier);
-            const actFreeWkOnly = isFreeWeeklyOnlyGeminiJs(activeAcc);
-            let pillsHtml = actFreeWkOnly
-              ? '<span class="mini-qpill" title="Gói Free xét theo ngưỡng Tuần ≤ ' + currentWkThresholdPct + '%">Gemini: <b style="color:' + barColor(gWkNum, currentWkThresholdPct) + ';">Tuần ' + gWkTxt + '%</b></span>'
-              : (function() {
-                  const g5hNum = quotaPctValue(activeAcc.five_hour_fraction ?? 0);
-                  const g5hTxt = formatQuotaPct(activeAcc.five_hour_fraction ?? 0);
-                  return '<span class="mini-qpill" title="Ngưỡng chuyển: Giờ (5h) ≤ ' + currentFhThresholdPct + '% · Tuần ≤ ' + currentWkThresholdPct + '%">Gemini: <b style="color:' + barColor(gWkNum, currentWkThresholdPct) + ';">Tuần ' + gWkTxt + '%</b> · <b style="color:' + barColor(g5hNum, currentFhThresholdPct) + ';">Giờ (5h) ' + g5hTxt + '%</b></span>';
-                })();
-            if ((actGrp !== 'FREE' && actGrp !== 'TRIAL') || activeAcc.has_claude_quota) {
-              const cWkNum = quotaPctValue(activeAcc.claude_weekly_fraction ?? 1);
-              const cWkTxt = formatQuotaPct(activeAcc.claude_weekly_fraction ?? 1);
-              const c5hNum = quotaPctValue(activeAcc.claude_five_hour_fraction ?? 1);
-              const c5hTxt = formatQuotaPct(activeAcc.claude_five_hour_fraction ?? 1);
-              pillsHtml += '<span class="mini-qpill" title="Ngưỡng chuyển: Giờ (5h) ≤ ' + currentFhThresholdPct + '% · Tuần ≤ ' + currentWkThresholdPct + '%">Claude·GPT: <b style="color:' + barColor(cWkNum, currentWkThresholdPct) + ';">Tuần ' + cWkTxt + '%</b> · <b style="color:' + barColor(c5hNum, currentFhThresholdPct) + ';">Giờ (5h) ' + c5hTxt + '%</b></span>';
+          const findAccByEmail = em => em ? list.find(x => (x.email || '').toLowerCase() === em) : null;
+          const gemAcc = findAccByEmail(gemStreamEmail) || activeAcc;
+          const clAcc = findAccByEmail(claudeStreamEmail) || activeAcc;
+          const escHtml = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+          const thrTitle = 'Ngưỡng chuyển: Giờ (5h) ≤ ' + currentFhThresholdPct + '% · Tuần ≤ ' + currentWkThresholdPct + '%';
+          const gemQuotaHtml = acc => {
+            if (!acc) return '<span class="stream-shared">Chưa có dữ liệu</span>';
+            if (isBlockedAcc(acc)) return '<span class="stream-shared">⚠️ Tài khoản cần Verify / bị chặn</span>';
+            const wkNum = quotaPctValue(acc.weekly_fraction ?? 0);
+            const wkTxt = formatQuotaPct(acc.weekly_fraction ?? 0);
+            if (isFreeWeeklyOnlyGeminiJs(acc)) {
+              return '<span class="stream-q" title="Gói Free xét theo ngưỡng Tuần ≤ ' + currentWkThresholdPct + '%"><b style="color:' + barColor(wkNum, currentWkThresholdPct) + ';">Tuần ' + wkTxt + '%</b></span>';
             }
-            qPillsWrap.innerHTML = pillsHtml;
+            const fhNum = quotaPctValue(acc.five_hour_fraction ?? 0);
+            const fhTxt = formatQuotaPct(acc.five_hour_fraction ?? 0);
+            return '<span class="stream-q" title="' + thrTitle + '"><b style="color:' + barColor(wkNum, currentWkThresholdPct) + ';">Tuần ' + wkTxt + '%</b> · <b style="color:' + barColor(fhNum, currentFhThresholdPct) + ';">Giờ (5h) ' + fhTxt + '%</b></span>';
+          };
+          const clQuotaHtml = acc => {
+            if (!acc) return '<span class="stream-shared">Chưa có dữ liệu</span>';
+            if (isBlockedAcc(acc)) return '<span class="stream-shared">⚠️ Tài khoản cần Verify / bị chặn</span>';
+            const grp = canonicalTierGroupJs(acc.tier);
+            if ((grp === 'FREE' || grp === 'PLUS' || grp === 'TRIAL') && !acc.has_claude_quota) {
+              return '<span class="stream-shared">🔒 Gói ' + grp + ' không có hạn mức Claude·GPT</span>';
+            }
+            const wkNum = quotaPctValue(acc.claude_weekly_fraction ?? 1);
+            const wkTxt = formatQuotaPct(acc.claude_weekly_fraction ?? 1);
+            const fhNum = quotaPctValue(acc.claude_five_hour_fraction ?? 1);
+            const fhTxt = formatQuotaPct(acc.claude_five_hour_fraction ?? 1);
+            return '<span class="stream-q" title="' + thrTitle + '"><b style="color:' + barColor(wkNum, currentWkThresholdPct) + ';">Tuần ' + wkTxt + '%</b> · <b style="color:' + barColor(fhNum, currentFhThresholdPct) + ';">Giờ (5h) ' + fhTxt + '%</b></span>';
+          };
+          if (gemAcc || clAcc) {
+            const gemEmailTxt = (gemAcc && gemAcc.email) || gemStreamEmail;
+            const clEmailTxt = (clAcc && clAcc.email) || claudeStreamEmail;
+            const clShared = !isSplitModeLive || claudeStreamEmail === gemStreamEmail;
+            const gemQuickBtn = isSplitModeLive
+              ? '<button type="button" class="stream-quick-btn" ' + (switchingBusy ? 'disabled' : '') + ' onclick="switchAccount(\'\', this, \'gemini\')" title="Chọn tự động tài khoản tối ưu nhất cho riêng ✦ Luồng Gemini (giữ nguyên luồng Claude·GPT)">⚡ Đổi Gem</button>'
+              : '';
+            const clQuickBtn = isSplitModeLive
+              ? '<button type="button" class="stream-quick-btn" ' + (switchingBusy ? 'disabled' : '') + ' onclick="switchAccount(\'\', this, \'claude\')" title="Chọn tự động tài khoản tối ưu nhất cho riêng ◆ Luồng Claude·GPT trong 0ms (giữ nguyên IDE)">⚡ Đổi Claude</button>'
+              : '';
+            const gemBox = '<span class="stream-box stream-gem" title="Luồng Gemini: mọi request model Gemini đang chạy qua tài khoản IDE này">' +
+              '<span class="stream-title">✦ Luồng Gemini</span>' +
+              '<span class="stream-acc">' + escHtml(gemEmailTxt) + '</span>' + gemQuotaHtml(gemAcc) + gemQuickBtn + '</span>';
+            const clBox = '<span class="stream-box stream-cl" title="' + (isSplitModeLive ? 'Luồng Claude·GPT chạy song song, độc lập với luồng Gemini' : 'Chế độ hiện tại dùng chung 1 tài khoản cho cả 2 luồng') + '">' +
+              '<span class="stream-title">◆ Luồng Claude·GPT</span>' +
+              (clShared
+                ? '<span class="stream-shared">dùng chung tài khoản IDE</span>'
+                : '<span class="stream-acc">' + escHtml(clEmailTxt) + '</span>') +
+              clQuotaHtml(clAcc) + clQuickBtn + '</span>';
+            qPillsWrap.innerHTML = gemBox + clBox;
           } else {
             qPillsWrap.innerHTML = '';
           }
@@ -1532,6 +1773,8 @@
           if (allowUltraEl) allowUltraEl.checked = sw.config.allow_ultra !== false;
           const allowProEl = document.getElementById('cfgAllowPro');
           if (allowProEl) allowProEl.checked = sw.config.allow_pro !== false;
+          const allowPlusEl = document.getElementById('cfgAllowPlus');
+          if (allowPlusEl) allowPlusEl.checked = sw.config.allow_plus !== false;
           const allowTrialEl = document.getElementById('cfgAllowTrial');
           if (allowTrialEl) allowTrialEl.checked = sw.config.allow_trial !== false;
           const allowFreeEl = document.getElementById('cfgAllowFree');
@@ -1545,6 +1788,25 @@
           if (stratEl) {
             stratEl.value = sw.config.smart_burn_rate ? 'smart_burn' : (sw.config.prefer_high_weekly ? 'weekly_first' : 'fiveh_first');
           }
+          const poolEl = document.getElementById('cfgPoolMode');
+          if (poolEl) {
+            const pm = String(sw.config.quota_pool_mode || 'split').toLowerCase();
+            serverQuotaPoolMode = pm;
+            poolModeEditedByUser = false;
+            poolEl.value = (pm === 'split') ? 'split' : 'auto';
+            renderPoolModeHelp(pm);
+          }
+          const preWarmEl = document.getElementById('cfgPreWarm5hCount');
+          if (preWarmEl && typeof sw.config.pre_warm_5h_count === 'number') {
+            const pwVal = String(Math.max(0, Math.min(999, Math.round(sw.config.pre_warm_5h_count))));
+            if (!Array.from(preWarmEl.options).some(o => o.value === pwVal)) {
+              const dynOpt = document.createElement('option');
+              dynOpt.value = pwVal;
+              dynOpt.textContent = pwVal + ' tk đầu';
+              preWarmEl.appendChild(dynOpt);
+            }
+            preWarmEl.value = pwVal;
+          }
           syncSwitchTileVisuals();
         }
         const effCfg = Object.assign({}, sw.config || {});
@@ -1554,6 +1816,7 @@
           effCfg.prefer_ultra = !!(document.getElementById('cfgPreferUltra') && document.getElementById('cfgPreferUltra').checked);
           effCfg.allow_ultra = document.getElementById('cfgAllowUltra') ? document.getElementById('cfgAllowUltra').checked : true;
           effCfg.allow_pro = document.getElementById('cfgAllowPro') ? document.getElementById('cfgAllowPro').checked : true;
+          effCfg.allow_plus = document.getElementById('cfgAllowPlus') ? document.getElementById('cfgAllowPlus').checked : true;
           effCfg.allow_trial = document.getElementById('cfgAllowTrial') ? document.getElementById('cfgAllowTrial').checked : true;
           effCfg.allow_free = document.getElementById('cfgAllowFree') ? document.getElementById('cfgAllowFree').checked : true;
           effCfg.smart_burn_rate = stratNow === 'smart_burn';
@@ -1567,36 +1830,67 @@
             : (effCfg.allow_ultra !== false ? ' · <span style="color:#94a3b8;">ULTRA = PRO theo hạn Reset</span>' : '');
           const enTiers = [];
           const disTiers = [];
-          [['ULTRA', effCfg.allow_ultra !== false], ['PRO', effCfg.allow_pro !== false], ['TRIAL', effCfg.allow_trial !== false], ['FREE', effCfg.allow_free !== false]].forEach(([nm, ok]) => {
+          [['ULTRA', effCfg.allow_ultra !== false], ['PRO', effCfg.allow_pro !== false], ['PLUS', effCfg.allow_plus !== false], ['TRIAL', effCfg.allow_trial !== false], ['FREE', effCfg.allow_free !== false]].forEach(([nm, ok]) => {
             if (ok) enTiers.push(nm); else disTiers.push(nm);
           });
           const tierChainTag = enTiers.length === 0
-            ? ' · <b style="color:#fbbf24;">⚠️ Tắt cả 4 gói</b>'
+            ? ' · <b style="color:#fbbf24;">⚠️ Tắt cả 5 gói</b>'
             : (' · <span style="color:#a7f3d0;">Bật: <b>' + enTiers.join(' → ') + '</b></span>');
+          const colSortTag = tableSortPool === 'gemini'
+            ? ' · <b style="color:#7dd3fc;cursor:pointer;" onclick="toggleTableSortPool(\'gemini\')" title="Bấm để quay về thứ tự mặc định">▼ Đang xem theo cột Gemini ✕</b>'
+            : (tableSortPool === 'claude'
+              ? ' · <b style="color:#c4b5fd;cursor:pointer;" onclick="toggleTableSortPool(\'claude\')" title="Bấm để quay về thứ tự mặc định">▼ Đang xem theo cột Claude·GPT ✕</b>'
+              : '');
           if (effCfg.smart_burn_rate) {
-            descEl.innerHTML = '<b style="color:#38bdf8;">🔥 Sắp Reset trước</b>' + (effCfg.last_mile_drain ? ' (Vét ~6%)' : '') + ultraTag + tierChainTag;
+            descEl.innerHTML = '<b style="color:#38bdf8;">🔥 Sắp Reset trước</b>' + (effCfg.last_mile_drain ? ' (Vét ~6%)' : '') + ultraTag + tierChainTag + colSortTag;
           } else if (effCfg.prefer_high_weekly) {
-            descEl.innerHTML = '<b style="color:#7dd3fc;">📊 Nhiều Tuần → 5h</b>' + ultraTag + tierChainTag;
+            descEl.innerHTML = '<b style="color:#7dd3fc;">📊 Nhiều Tuần → 5h</b>' + ultraTag + tierChainTag + colSortTag;
           } else {
-            descEl.innerHTML = '<b style="color:#7dd3fc;">⚡ Nhiều 5h → Tuần</b>' + ultraTag + tierChainTag;
+            descEl.innerHTML = '<b style="color:#7dd3fc;">⚡ Nhiều 5h → Tuần</b>' + ultraTag + tierChainTag + colSortTag;
           }
         }
 
         document.getElementById('authCount').textContent = list.length;
         document.getElementById('draftCount').textContent = drafts.length;
         const ultraCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'ULTRA').length;
+        const plusCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'PLUS').length;
         const freeCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'FREE').length;
         const trialCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'TRIAL').length;
         const verifyCnt = list.filter(a => a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required').length;
         const isPaidProRow = a => canonicalTierGroupJs(a.tier) === 'PRO';
         const famOwnerCnt = list.filter(a => isPaidProRow(a) && (a.family_role || '').toLowerCase() === 'owner').length;
         const famMemberCnt = list.filter(a => isPaidProRow(a) && (a.family_role || '').toLowerCase() === 'member').length;
-        const proCnt = Math.max(0, list.length - ultraCnt - freeCnt - trialCnt);
+        const proCnt = Math.max(0, list.length - ultraCnt - plusCnt - freeCnt - trialCnt);
         const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
         setTxt('tierCntUltra', ultraCnt);
         setTxt('tierCntPro', proCnt);
+        setTxt('tierCntPlus', plusCnt);
         setTxt('tierCntTrial', trialCnt);
         setTxt('tierCntFree', freeCnt);
+        const totalsEl = document.getElementById('poolTotalsBar');
+        if (totalsEl) {
+          const pt = sw.pool_totals || {};
+          const fmtPool = (label, color, t) => {
+            if (!t || !t.accounts) return '';
+            const wkAvg = Number(t.weekly_pct || 0).toFixed(1);
+            const wkTotRaw = (typeof t.weekly_total_pct === 'number') ? t.weekly_total_pct : (Number(t.weekly_equiv || 0) * 100);
+            const wkMaxRaw = (typeof t.weekly_max_pct === 'number' && t.weekly_max_pct > 0) ? t.weekly_max_pct : (Number(t.accounts || 0) * 100);
+            const wkTot = Number(wkTotRaw).toFixed(1);
+            const wkMax = Math.round(Number(wkMaxRaw));
+            let fhPart = '';
+            if (t.five_hour_accounts) {
+              const fhAvg = Number(t.five_hour_pct || 0).toFixed(1);
+              const fhTotRaw = (typeof t.five_hour_total_pct === 'number') ? t.five_hour_total_pct : (Number(t.five_hour_equiv || 0) * 100);
+              const fhMaxRaw = (typeof t.five_hour_max_pct === 'number' && t.five_hour_max_pct > 0) ? t.five_hour_max_pct : (Number(t.five_hour_accounts || 0) * 100);
+              const fhTot = Number(fhTotRaw).toFixed(1);
+              const fhMax = Math.round(Number(fhMaxRaw));
+              fhPart = ' · Giờ (5h) <b>' + fhTot + '%</b><span style="color:#64748b;">/' + fhMax + '% (TB ' + fhAvg + '% · ' + t.five_hour_accounts + ' tk)</span>';
+            }
+            return '<span style="color:' + color + ';font-weight:700;">' + label + '</span>: Tuần <b>' + wkTot + '%</b><span style="color:#64748b;">/' + wkMax + '% (TB ' + wkAvg + '% · ' + t.accounts + ' tk)</span>' + fhPart;
+          };
+          const parts = [fmtPool('✦ Gemini', '#7dd3fc', pt.gemini), fmtPool('◆ Claude·GPT', '#c4b5fd', pt.claude)].filter(Boolean);
+          totalsEl.innerHTML = parts.length ? ('Σ Tổng quota · ' + parts.join(' &nbsp;|&nbsp; ')) : '';
+        }
         let tierParts = [];
         if (ultraCnt > 0) tierParts.push('💎 ' + ultraCnt + ' ULTRA');
         if (proCnt > 0 || (list.length === 0 && ultraCnt === 0)) {
@@ -1609,10 +1903,11 @@
           }
           tierParts.push(proBreakdown);
         }
+        if (plusCnt > 0) tierParts.push(plusCnt + ' PLUS');
         if (verifyCnt > 0) tierParts.push(verifyCnt + ' Cần Verify');
         if (trialCnt > 0) tierParts.push(trialCnt + ' TRIAL');
         if (freeCnt > 0) tierParts.push(freeCnt + ' FREE');
-        const tierLabel = (ultraCnt === 0 && trialCnt === 0 && freeCnt === 0 && verifyCnt === 0)
+        const tierLabel = (ultraCnt === 0 && plusCnt === 0 && trialCnt === 0 && freeCnt === 0 && verifyCnt === 0)
           ? (list.length + ' Tài khoản PRO')
           : tierParts.join(' · ');
         document.getElementById('summaryBadge').textContent = drafts.length > 0
@@ -1627,17 +1922,21 @@
         const tbody = document.getElementById('accountsTbody');
         const cfgSnap = effCfg;
         const pendingTargetLower = pendingTargetRaw.toLowerCase();
+        syncTableSortHeaders();
+        const displayList = sortAccountRowsForDisplay(list, tableSortPool, gemStreamEmail, claudeStreamEmail, isSplitModeLive, cfgSnap.prefer_high_weekly !== false);
         const sig = JSON.stringify({
           busy: switchingBusy,
           st: rawState,
           pTarget: pendingTargetLower,
           pMode: pendingModeRaw,
           pool: effPool,
+          colSort: tableSortPool,
+          streams: [gemStreamEmail, claudeStreamEmail],
           smart: !!(cfgSnap.smart_burn_rate),
-          tiers: [cfgSnap.allow_ultra !== false, cfgSnap.allow_pro !== false, cfgSnap.allow_trial !== false, cfgSnap.allow_free !== false],
+          tiers: [cfgSnap.allow_ultra !== false, cfgSnap.allow_pro !== false, cfgSnap.allow_plus !== false, cfgSnap.allow_trial !== false, cfgSnap.allow_free !== false],
           fhThr: currentFhThresholdPct,
           wkThr: currentWkThresholdPct,
-          rows: list.map(a => [
+          rows: displayList.map(a => [
             a.email, a.tier, a.status, a.is_active, a.eligible,
             a.family_role || '', a.family_owner || '', a.family_note || '',
             formatQuotaPct(a.weekly_fraction ?? 0),
@@ -1666,21 +1965,38 @@
         }
         if (sig !== lastTbodySignature && !switchingBusy && Date.now() >= pointerDownUntil) {
           lastTbodySignature = sig;
-          if (list.length === 0) {
+          if (displayList.length === 0) {
             tbody.innerHTML = '<tr><td colspan="8" style="color:#64748b;text-align:center;padding:18px;">Chưa có tài khoản nào trong kho.</td></tr>';
           } else {
-            tbody.innerHTML = list.map((a, idx) => {
+            tbody.innerHTML = displayList.map((a, idx) => {
               const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
               const th = healthMap[(a.email || '').toLowerCase()] || {};
               const tierNorm = (a.tier || 'PRO').toUpperCase();
               const tierGroupLabel = canonicalTierGroupJs(tierNorm);
               const isUltraTier = tierGroupLabel === 'ULTRA';
+              const isPlusTier = tierGroupLabel === 'PLUS';
               const isFreeTier = tierGroupLabel === 'FREE';
               const isProTrial = tierGroupLabel === 'TRIAL';
               const isRowTierAllowed = isTierAllowedInCfgJs(tierNorm, cfgSnap) && (!canApplyServerConfig || a.skip_reason !== 'tier_disabled');
               const isVerifyReq = a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required';
               const isForbiddenOrTos = !isVerifyReq && (!!a.is_forbidden || a.quota_status === 'Forbidden' || a.skip_reason === 'forbidden_or_tos');
               const isRevoked = th.status === 'revoked';
+              const rowEmailLower = (a.email || '').toLowerCase();
+              const isGemStreamRow = rowEmailLower !== '' && rowEmailLower === gemStreamEmail;
+              const isClStreamRow = rowEmailLower !== '' && rowEmailLower === claudeStreamEmail;
+              const rowFreeWeeklyOnly = isFreeWeeklyOnlyGeminiJs(a);
+              const gemWkFrac = Number(a.weekly_fraction ?? 0);
+              const gemFhFrac = rowFreeWeeklyOnly ? gemWkFrac : Number(a.five_hour_fraction ?? 0);
+              const gemZero = gemWkFrac <= 1e-9 || (!rowFreeWeeklyOnly && gemFhFrac <= 1e-9);
+              const gemLow = !gemZero && (gemWkFrac <= rawWkThr + 1e-9 || (!rowFreeWeeklyOnly && gemFhFrac <= rawFhThr + 1e-9));
+              const gemReady = !gemZero && !gemLow;
+              const clSupported = !((isFreeTier || isPlusTier || isProTrial) && !a.has_claude_quota);
+              const clWkFrac = clSupported ? Number(a.claude_weekly_fraction ?? 1) : 0;
+              const clFhFrac = clSupported ? Number(a.claude_five_hour_fraction ?? 1) : 0;
+              const clZero = !clSupported || clWkFrac <= 1e-9 || clFhFrac <= 1e-9;
+              const clLow = clSupported && !clZero && (clWkFrac <= rawWkThr + 1e-9 || clFhFrac <= rawFhThr + 1e-9);
+              const clReady = clSupported && !clZero && !clLow;
+              const rowCanServeClaude = !isVerifyReq && !isForbiddenOrTos && !isRevoked && a.status !== 'off' && isRowTierAllowed && clSupported && !clZero;
               const isRowPendingTarget = !a.is_active && rawState === 'WAITING_IDLE' && pendingTargetLower !== '' && (a.email || '').toLowerCase() === pendingTargetLower;
               const enablePillHtml = '<button type="button" class="badge badge-muted badge-enable-pill" onclick="toggleAccount(\'' + safeEmail + '\', \'on\', this)" title="Tài khoản đang tắt — Nhấn để bật lại ngay vào danh sách luân chuyển">⏸️ Đã tắt · ▶️ Bật</button>';
               let stBadgeHtml = '';
@@ -1699,7 +2015,30 @@
               } else if (a.is_active && !isRowTierAllowed) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-muted" style="margin-left:3px;">⏸️ Đã tắt gói ' + tierGroupLabel + '</span>';
               } else if (a.is_active) {
-                stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
+                if (isSplitModeLive) {
+                  if (isClStreamRow) {
+                    const bothWarn = (gemZero || gemLow) && (clZero || clLow)
+                      ? ' <span class="badge badge-warn" style="margin-left:3px;" title="Cả 2 nhánh trên tài khoản đang chạy đều đã chạm ngưỡng">⚠️ Cả 2 chạm ngưỡng</span>'
+                      : ((gemZero || gemLow)
+                          ? ' <span class="badge badge-warn" style="margin-left:3px;" title="Nhánh Gemini đã chạm ngưỡng, nhánh Claude vẫn còn">⚠️ Hết Gem</span>'
+                          : ((clZero || clLow)
+                              ? ' <span class="badge badge-warn" style="margin-left:3px;" title="Nhánh Claude đã chạm ngưỡng, nhánh Gemini vẫn còn">⚠️ Hết Claude</span>'
+                              : ''));
+                    stBadgeHtml = '<span class="badge badge-ok" title="Tài khoản này đang gánh đồng thời cả 2 luồng Gemini &amp; Claude·GPT">✦+◆ Đang chạy cả 2</span>' + bothWarn;
+                  } else {
+                    const gemWarn = (gemZero || gemLow)
+                      ? ' <span class="badge badge-warn" style="margin-left:3px;" title="Nhánh Gemini trên tài khoản này đã chạm ngưỡng">⚠️ Chạm ngưỡng Gem</span>'
+                      : '';
+                    stBadgeHtml = '<span class="badge badge-ok" title="Đang gánh riêng luồng ✦ Gemini (IDE); luồng Claude·GPT đang tách sang tài khoản khác">✦ Đang chạy Gem</span>' + gemWarn;
+                  }
+                } else {
+                  stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span>';
+                }
+              } else if (isSplitModeLive && isClStreamRow && a.status !== 'off' && !isRevoked && !isVerifyReq && !isForbiddenOrTos && isRowTierAllowed) {
+                const clWarn = (clZero || clLow)
+                  ? ' <span class="badge badge-warn" style="margin-left:3px;" title="Nhánh Claude trên tài khoản này đã chạm ngưỡng">⚠️ Chạm ngưỡng Claude</span>'
+                  : '';
+                stBadgeHtml = '<span class="badge" style="background:rgba(167,139,250,0.2);color:#ddd6fe;border:1px solid rgba(167,139,250,0.55);" title="Đang gánh riêng luồng model Claude·GPT song song (độc lập với tài khoản chính IDE)">◆ Đang chạy Claude</span>' + clWarn;
               } else if (isRevoked && a.status === 'off') {
                 stBadgeHtml = enablePillHtml + ' <span class="badge badge-danger" style="margin-left:3px;cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
               } else if (isRevoked) {
@@ -1722,6 +2061,16 @@
                 stBadgeHtml = '<span class="badge badge-muted" title="Loại gói ' + tierGroupLabel + ' đang TẮT trên thanh Cho phép dùng gói — bật lại gói ' + tierGroupLabel + ' để sử dụng">⏸️ Đã tắt gói ' + tierGroupLabel + '</span>';
               } else if (a.skip_reason === 'free_tier') {
                 stBadgeHtml = '<span class="badge badge-muted" title="Đã tắt gói Free">⏸️ Đã tắt gói FREE</span>';
+              } else if (isSplitModeLive && a.eligible) {
+                if (gemReady && clReady) {
+                  stBadgeHtml = '<span class="badge" title="Cả 2 nhánh Gemini và Claude·GPT đều trên ngưỡng — có thể chạy riêng từng nhánh hoặc gộp cả 2">✓ Sẵn sàng cả 2</span>';
+                } else if (gemReady) {
+                  stBadgeHtml = '<span class="badge" style="color:#7dd3fc;border-color:rgba(56,189,248,0.4);" title="Nhánh Gemini còn khỏe; nhánh Claude·GPT đã chạm ngưỡng hoặc không hỗ trợ">✦ Chỉ còn Gem</span>';
+                } else if (clReady) {
+                  stBadgeHtml = '<span class="badge" style="color:#ddd6fe;border-color:rgba(167,139,250,0.45);" title="Nhánh Claude·GPT còn khỏe; nhánh Gemini đã chạm ngưỡng/hết">◆ Chỉ còn Claude</span>';
+                } else {
+                  stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
+                }
               } else if (a.eligible) {
                 stBadgeHtml = '<span class="badge">✓ Sẵn sàng</span>';
               } else if (a.skip_reason === 'no_claude_on_trial' || a.skip_reason === 'no_claude_on_free') {
@@ -1750,35 +2099,64 @@
               const toggleBtnClass = a.status === 'off' ? 'btn-success' : 'btn-secondary';
               const toggleTip = a.status === 'off' ? 'Bật lại tài khoản vào danh sách luân chuyển' : 'Tạm tắt tài khoản khỏi danh sách luân chuyển';
               const isPrimaryReEnable = !isRowPendingTarget && !a.is_active && !isRevoked && !isVerifyReq && !isForbiddenOrTos && a.status === 'off';
+              const splitGemSlotBtn = isGemStreamRow
+                ? ((gemZero || gemLow)
+                    ? '<button type="button" class="btn-slot btn-slot-gem-on-warn" disabled title="Đang chạy ✦ Luồng Gemini trên tài khoản này nhưng hạn mức Gemini đã chạm ngưỡng/hết">✦ Gem: Đang dùng ⚠️</button>'
+                    : '<button type="button" class="btn-slot btn-slot-gem-on" disabled title="Đang chạy ✦ Luồng Gemini (tài khoản chính IDE) — hạn mức khỏe">✦ Gem: Đang dùng</button>')
+                : (gemZero
+                    ? '<button type="button" class="btn-slot btn-slot-cl-na" disabled title="Hạn mức Gemini trên tài khoản này đã cạn 0%">✦ Hết Gem</button>'
+                    : (gemLow
+                        ? '<button type="button" class="btn-slot btn-slot-low" ' + (switchingBusy ? 'disabled' : '') + ' title="Gemini dưới ngưỡng tự đổi — vẫn có thể ép chuyển riêng ✦ Luồng Gemini sang ' + safeEmail + ' để vét nốt (giữ nguyên luồng Claude)" onclick="switchAccount(\'' + safeEmail + '\', this, \'gemini\')">✦ Gem ≤Ngưỡng</button>'
+                        : '<button type="button" class="btn-slot btn-slot-gem-sw" ' + (switchingBusy ? 'disabled' : '') + ' title="Chuyển riêng ✦ Luồng Gemini (IDE) sang ' + safeEmail + ' — giữ nguyên luồng Claude·GPT" onclick="switchAccount(\'' + safeEmail + '\', this, \'gemini\')">✦ Chuyển Gem</button>'));
+              const splitClSlotBtn = isClStreamRow
+                ? ((clZero || clLow)
+                    ? '<button type="button" class="btn-slot btn-slot-cl-on-warn" disabled title="Đang chạy ◆ Luồng Claude·GPT trên tài khoản này nhưng hạn mức Claude đã chạm ngưỡng/hết">◆ Claude: Đang dùng ⚠️</button>'
+                    : '<button type="button" class="btn-slot btn-slot-cl-on" disabled title="Đang chạy ◆ Luồng Claude·GPT song song — hạn mức khỏe">◆ Claude: Đang dùng</button>')
+                : (!clSupported
+                    ? '<button type="button" class="btn-slot btn-slot-cl-na" disabled title="Gói ' + tierGroupLabel + ' không được cấp hạn mức model Claude·GPT">◆ Ko Claude</button>'
+                    : (clZero
+                        ? '<button type="button" class="btn-slot btn-slot-cl-na" disabled title="Hạn mức Claude·GPT trên tài khoản này đã cạn 0%">◆ Hết Claude</button>'
+                        : (clLow
+                            ? '<button type="button" class="btn-slot btn-slot-low" ' + (switchingBusy ? 'disabled' : '') + ' title="Claude·GPT dưới ngưỡng tự đổi — vẫn có thể chuyển riêng ◆ Luồng Claude sang ' + safeEmail + ' trong 0ms để vét nốt" onclick="switchAccount(\'' + safeEmail + '\', this, \'claude\')">◆ Claude ≤Ngưỡng</button>'
+                            : '<button type="button" class="btn-slot btn-slot-cl-sw" ' + (switchingBusy ? 'disabled' : '') + ' title="Chuyển riêng ◆ Luồng Claude·GPT sang ' + safeEmail + ' trong 0ms — giữ nguyên tài khoản chính IDE" onclick="switchAccount(\'' + safeEmail + '\', this, \'claude\')">◆ Chuyển Claude</button>')));
+              const splitBothBtn = (!isGemStreamRow && !isClStreamRow && gemReady && clReady)
+                ? ' <button type="button" class="btn-slot btn-slot-both-sw" ' + (switchingBusy ? 'disabled' : '') + ' title="Gộp chuyển đồng thời CẢ 2 luồng (✦ Gemini + ◆ Claude·GPT) về chung tài khoản ' + safeEmail + ' (cả 2 nhánh đều còn khỏe)" onclick="switchAccount(\'' + safeEmail + '\', this, \'both\')">⚡ Cả 2</button>'
+                : '';
               const swBtn = isRowPendingTarget
                 ? ('<button class="btn-primary" style="padding:4px 8px;font-size:11.2px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="forceSwitchAccount(\'' + safeEmail + '\', this)" title="Ép đổi nóng ngay lập tức sang ' + safeEmail + ' (sẽ cảnh báo xác nhận nếu đang có Agent chạy)">⚡ Ép đổi</button>' +
-                   (pendingModeRaw === 'manual' ? ' <button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="cancelPendingSwitch(this)" title="Hủy chờ chuyển sang tài khoản này">✕</button>' : ''))
+                   (pendingModeRaw === 'manual' ? ' <button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="cancelPendingSwitch(this)" title="Hủy chờ chuyển sang tài khoản này">✕</button>' : '') +
+                   (isSplitModeLive ? (' ' + splitClSlotBtn) : ''))
                 : ((a.is_active && a.status === 'off')
                 ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">Đang sơ tán</button>'
                 : (isRevoked
                     ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#ef4444,#dc2626);border-color:#ef4444;color:#fff;" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc để cấp lại quyền OAuth cho ' + safeEmail + '">🔑 Re-OAuth</button>'
                     : (isVerifyReq
                         ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="openVerifyAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc vào thẳng trang Verify của Google">🔐 Mở Verify</button>'
-                        : (a.is_active
-                            ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">Đang dùng</button>'
-                            : (isForbiddenOrTos
-                                ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.65;" title="Tài khoản bị chặn 403 Forbidden / ToS">🚫 Bị chặn</button>'
-                                : (a.status === 'off'
-                                    ? '<button type="button" class="btn-success" style="padding:4px 9px;font-size:11.5px;" onclick="toggleAccount(\'' + safeEmail + '\', \'on\', this)" title="Bật lại tài khoản vào danh sách luân chuyển">▶️ Bật lại</button>'
-                                    : (!isRowTierAllowed
-                                        ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.75;" title="Loại gói ' + tierGroupLabel + ' đang TẮT — hãy bật lại gói ' + tierGroupLabel + ' trên thanh cấu hình để chuyển">Tắt gói</button>'
-                                        : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>')))))));
+                        : (isForbiddenOrTos
+                            ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.65;" title="Tài khoản bị chặn 403 Forbidden / ToS">🚫 Bị chặn</button>'
+                            : (a.status === 'off'
+                                ? '<button type="button" class="btn-success" style="padding:4px 9px;font-size:11.5px;" onclick="toggleAccount(\'' + safeEmail + '\', \'on\', this)" title="Bật lại tài khoản vào danh sách luân chuyển">▶️ Bật lại</button>'
+                                : (!isRowTierAllowed
+                                    ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.75;" title="Loại gói ' + tierGroupLabel + ' đang TẮT — hãy bật lại gói ' + tierGroupLabel + ' trên thanh cấu hình để chuyển">Tắt gói</button>'
+                                    : (isSplitModeLive
+                                        ? (splitGemSlotBtn + ' ' + splitClSlotBtn + splitBothBtn)
+                                        : (a.is_active
+                                            ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">Đang dùng</button>'
+                                            : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'))))))));
+              const splitClBtnOnActive = '';
               const secondaryToggleBtn = isPrimaryReEnable
                 ? ''
                 : '<button type="button" class="' + toggleBtnClass + '" style="padding:4px 7px;font-size:11px;" title="' + toggleTip + '" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\', this)">' + toggleLabel + '</button>';
 
               const baseTierHtml = isUltraTier
                 ? '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>'
-                : (isProTrial
-                    ? '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>'
-                    : (isFreeTier
-                        ? '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — được phép sử dụng &amp; tự động dự phòng sau gói trả phí, có thể Bật/Tắt theo gói)">○ FREE</span>'
-                        : '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>'));
+                : (isPlusTier
+                    ? '<span class="tier-badge tier-plus" title="Google AI Plus (g1-plus-tier)">◈ PLUS</span>'
+                    : (isProTrial
+                        ? '<span class="tier-badge tier-trial" title="Google AI Pro · Trial (Jio / Dùng thử): mở Gemini 4 Hydrogen &amp; Flash, khóa Carbon / Neon / Claude">◐ TRIAL</span>'
+                        : (isFreeTier
+                            ? '<span class="tier-badge tier-free" title="Antigravity Starter Quota (Gói Miễn phí — được phép sử dụng &amp; tự động dự phòng sau gói trả phí, có thể Bật/Tắt theo gói)">○ FREE</span>'
+                            : '<span class="tier-badge tier-pro" title="Google AI Pro — Mở đầy đủ toàn bộ model Gemini 4 &amp; Claude">● PRO</span>')));
               const famBadgeHtml = renderFamilyBadgeHtml(a, true);
               const tierHtml = famBadgeHtml ? ('<span class="tier-cell-wrap">' + baseTierHtml + famBadgeHtml + '</span>') : baseTierHtml;
               const verifyActionMsg = isFreeTier
@@ -1797,21 +2175,30 @@
                     ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;">Bị chặn 403</span>'
                     : ((isFreeTier && !a.has_claude_quota)
                         ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Free không được cấp hạn mức Claude·GPT">Không hỗ trợ (Free)</span>'
-                        : ((isProTrial && !a.has_claude_quota)
-                            ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
-                            : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status))));
-              const rowClass = a.is_active ? 'active-row' : ((a.status === 'off' || !isRowTierAllowed) ? 'disabled-row' : '');
+                        : ((isPlusTier && !a.has_claude_quota)
+                            ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Google AI Plus không được cấp hạn mức Claude·GPT">Không hỗ trợ (Plus)</span>'
+                            : ((isProTrial && !a.has_claude_quota)
+                                ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
+                                : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status)))));
+              const gemTdHtml = isGemStreamRow
+                ? '<td class="stream-gem-live" title="Luồng Gemini đang chạy trên tài khoản này"><span class="stream-tag gem">▶ Luồng Gemini</span>' + gemCellHtml + '</td>'
+                : '<td>' + gemCellHtml + '</td>';
+              const clTdHtml = isClStreamRow
+                ? '<td class="stream-cl-live" title="Luồng Claude·GPT đang chạy trên tài khoản này"><span class="stream-tag cl">▶ Luồng Claude·GPT</span>' + claudeCellHtml + '</td>'
+                : '<td>' + claudeCellHtml + '</td>';
+              const rowClass = a.is_active ? 'active-row' : ((isSplitModeLive && isClStreamRow) ? 'claude-stream-row' : ((a.status === 'off' || !isRowTierAllowed) ? 'disabled-row' : ''));
               return '<tr class="' + rowClass + '">' +
                 '<td style="color:#64748b;font-weight:700;white-space:nowrap;width:24px;">' + (idx + 1) + '</td>' +
                 '<td class="col-email" style="font-weight:600;white-space:nowrap;" title="' + safeEmail + '">' + safeEmail + '</td>' +
                 '<td style="white-space:nowrap;width:86px;">' + tierHtml + '</td>' +
-                '<td>' + gemCellHtml + '</td>' +
-                '<td>' + claudeCellHtml + '</td>' +
+                gemTdHtml +
+                clTdHtml +
                 '<td class="col-credits" style="white-space:nowrap;">' + aiCrHtml + '</td>' +
                 '<td class="col-status" style="white-space:nowrap;">' + stBadgeHtml + '</td>' +
                 '<td class="col-actions" style="text-align:right;white-space:nowrap;">' +
                   '<div style="display:inline-flex;gap:4px;align-items:center;">' +
                     swBtn +
+                    splitClBtnOnActive +
                     secondaryToggleBtn +
                     '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota">🔄</button>' +
                     '<button class="btn-danger" style="padding:4px 7px;font-size:11px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá">🗑️</button>' +
@@ -1866,20 +2253,33 @@
       const pct = clampThresholdInput(false);
       const wkPct = clampWeeklyThresholdInput(false);
       const strat = (document.getElementById('cfgRankStrategy') || {}).value || 'smart_burn';
+      const poolModeVal = (document.getElementById('cfgPoolMode') || {}).value || 'split';
+      const effectiveSavePoolMode = (!poolModeEditedByUser && ['gemini', 'claude', 'both'].includes(serverQuotaPoolMode))
+        ? serverQuotaPoolMode
+        : poolModeVal;
+      const preWarmEl = document.getElementById('cfgPreWarm5hCount');
       const payload = {
         auto_switch_enabled: document.getElementById('cfgAutoSwitch').checked,
         prefer_ultra: !!(document.getElementById('cfgPreferUltra') && document.getElementById('cfgPreferUltra').checked),
         allow_ultra: document.getElementById('cfgAllowUltra') ? document.getElementById('cfgAllowUltra').checked : true,
         allow_pro: document.getElementById('cfgAllowPro') ? document.getElementById('cfgAllowPro').checked : true,
+        allow_plus: document.getElementById('cfgAllowPlus') ? document.getElementById('cfgAllowPlus').checked : true,
         allow_trial: document.getElementById('cfgAllowTrial') ? document.getElementById('cfgAllowTrial').checked : true,
         allow_free: document.getElementById('cfgAllowFree') ? document.getElementById('cfgAllowFree').checked : true,
         smart_burn_rate: strat === 'smart_burn',
         prefer_high_weekly: strat !== 'fiveh_first',
         last_mile_drain: document.getElementById('cfgLastMileDrain').checked,
         auto_resume_stalled: document.getElementById('cfgAutoResume').checked,
-        quota_threshold: Math.max(0.02, Math.min(0.95, pct / 100.0)),
-        weekly_quota_threshold: Math.max(0.01, Math.min(0.95, wkPct / 100.0))
+        quota_threshold: Math.max(0.001, Math.min(0.95, pct / 100.0)),
+        weekly_quota_threshold: Math.max(0.001, Math.min(0.95, wkPct / 100.0)),
+        quota_pool_mode: effectiveSavePoolMode
       };
+      if (preWarmEl && preWarmEl.value !== '') {
+        const pwParsed = parseInt(preWarmEl.value, 10);
+        if (!isNaN(pwParsed)) {
+          payload.pre_warm_5h_count = Math.max(0, Math.min(999, pwParsed));
+        }
+      }
       try {
         const res = await fetch('/api/switcher/config', {
           method: 'POST',
@@ -1913,7 +2313,7 @@
           saveSwitcherConfig();
           return;
         }
-        const isEditingControl = document.activeElement === thrInput || document.activeElement === weeklyThrInput || document.activeElement === stratInput;
+        const isEditingControl = document.activeElement === thrInput || document.activeElement === weeklyThrInput || document.activeElement === stratInput || document.activeElement === poolModeInput;
         if (saveSeq === configEditSeq && !configSaveTimer && !configSaveQueued) {
           if (!isEditingControl) {
             configDirty = false;
@@ -1960,24 +2360,34 @@
       }
     }
 
-    async function switchAccount(email, btnEl) {
+    async function switchAccount(email, btnEl, pool) {
       if (switchingBusy) return;
       switchingBusy = true;
+      const poolNorm = String(pool || '').trim().toLowerCase();
       document.getElementById('btnSmartSwitch').disabled = true;
       if (btnEl) {
         btnEl.disabled = true;
-        btnEl.textContent = '⏳ Đang gửi...';
+        btnEl.textContent = '⏳...';
       }
-      showToast(email ? ('⚡ Đang yêu cầu chuyển sang ' + email + '...') : '⚡ Đang chọn tài khoản tối ưu nhất theo Chiến lược ưu tiên...', false);
+      const streamLabel = poolNorm === 'claude'
+        ? 'luồng ◆ Claude·GPT'
+        : (poolNorm === 'gemini'
+            ? 'luồng ✦ Gemini (IDE)'
+            : (poolNorm === 'both' ? 'cả 2 luồng (✦ Gemini + ◆ Claude·GPT)' : 'tài khoản'));
+      showToast(email ? ('⚡ Đang yêu cầu chuyển ' + streamLabel + ' sang ' + email + '...') : '⚡ Đang chọn tài khoản tối ưu nhất theo Chiến lược ưu tiên...', false);
       try {
         const res = await fetch('/api/switcher/switch', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ email: email || '', async_when_busy: true })
+          body: JSON.stringify({ email: email || '', pool: poolNorm, async_when_busy: poolNorm !== 'claude' })
         });
         const data = await res.json();
         if (!res.ok) {
           showToast('❌ ' + (data.error || 'Chuyển tài khoản thất bại'), true);
+          return;
+        }
+        if (poolNorm === 'claude') {
+          showToast('◆ Đã chuyển riêng luồng Claude·GPT sang ' + data.to_email + ' (' + (data.duration_ms || 0) + 'ms) — tài khoản chính IDE giữ nguyên!', false);
           return;
         }
         if (data.queued) {
@@ -2341,6 +2751,7 @@
       const tierAllowState = {
         ULTRA: !document.getElementById('cfgAllowUltra') || document.getElementById('cfgAllowUltra').checked,
         PRO: !document.getElementById('cfgAllowPro') || document.getElementById('cfgAllowPro').checked,
+        PLUS: !document.getElementById('cfgAllowPlus') || document.getElementById('cfgAllowPlus').checked,
         TRIAL: !document.getElementById('cfgAllowTrial') || document.getElementById('cfgAllowTrial').checked,
         FREE: !document.getElementById('cfgAllowFree') || document.getElementById('cfgAllowFree').checked
       };

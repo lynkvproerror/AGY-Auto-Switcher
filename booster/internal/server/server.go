@@ -501,6 +501,7 @@ func (s *Server) Handler() http.Handler {
 			PreferUltra            *bool    `json:"prefer_ultra"`
 			AllowUltra             *bool    `json:"allow_ultra"`
 			AllowPro               *bool    `json:"allow_pro"`
+			AllowPlus              *bool    `json:"allow_plus"`
 			AllowTrial             *bool    `json:"allow_trial"`
 			AllowFree              *bool    `json:"allow_free"`
 			SmartBurnRate          *bool    `json:"smart_burn_rate"`
@@ -520,15 +521,23 @@ func (s *Server) Handler() http.Handler {
 				cur.AutoSwitchEnabled = *patch.AutoSwitchEnabled
 			}
 			if patch.FiveHourQuotaThreshold != nil {
-				cur.QuotaThreshold = *patch.FiveHourQuotaThreshold
+				fh := *patch.FiveHourQuotaThreshold
+				if fh < switcher.MinFiveHourQuotaThreshold {
+					fh = switcher.MinFiveHourQuotaThreshold
+				}
+				cur.QuotaThreshold = fh
 			}
 			if patch.QuotaThreshold != nil {
-				cur.QuotaThreshold = *patch.QuotaThreshold
+				fh := *patch.QuotaThreshold
+				if fh < switcher.MinFiveHourQuotaThreshold {
+					fh = switcher.MinFiveHourQuotaThreshold
+				}
+				cur.QuotaThreshold = fh
 			}
 			if patch.WeeklyQuotaThreshold != nil {
 				wk := *patch.WeeklyQuotaThreshold
-				if wk < 0.01 {
-					wk = 0.01
+				if wk < switcher.MinWeeklyQuotaThreshold {
+					wk = switcher.MinWeeklyQuotaThreshold
 				}
 				cur.WeeklyQuotaThreshold = wk
 			}
@@ -560,6 +569,11 @@ func (s *Server) Handler() http.Handler {
 					cur.AllowPro = true
 				}
 			}
+			if patch.AllowPlus != nil {
+				cur.AllowPlus = *patch.AllowPlus
+				cur.TiersConfigured = true
+				cur.PlusConfigured = true
+			}
 			if patch.AllowTrial != nil {
 				cur.AllowTrial = *patch.AllowTrial
 				cur.TiersConfigured = true
@@ -585,6 +599,7 @@ func (s *Server) Handler() http.Handler {
 			}
 			if patch.PreWarm5hCount != nil {
 				cur.PreWarm5hCount = *patch.PreWarm5hCount
+				cur.PreWarm5hConfigured = true
 			}
 			if patch.PollIntervalSec != nil {
 				cur.PollIntervalSec = *patch.PollIntervalSec
@@ -595,8 +610,17 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+		if s.switcherEngine != nil {
+			// Immediately clear or rotate any split-mode Claude slot invalidated by a mode or tier toggle
+			sCtx, cancelS := context.WithTimeout(context.WithoutCancel(r.Context()), 8*time.Second)
+			_, _ = s.switcherEngine.EvacuateSplitClaudeSlotIfInvalid(sCtx, "config_updated")
+			cancelS()
+			if updated.AutoPrimeTimers && (patch.PreWarm5hCount != nil || patch.QuotaPoolMode != nil || patch.AutoPrimeTimers != nil || patch.AllowUltra != nil || patch.AllowPro != nil || patch.AllowPlus != nil || patch.AllowTrial != nil) {
+				s.switcherEngine.TriggerAutoPrimeAsync()
+			}
+		}
 		if updated.AutoSwitchEnabled && s.switcherEngine != nil {
-			anyTierDisabled := !updated.AllowUltra || !updated.AllowPro || !updated.AllowTrial || !updated.AllowFree
+			anyTierDisabled := !updated.AllowUltra || !updated.AllowPro || !updated.AllowPlus || !updated.AllowTrial || !updated.AllowFree
 			needUltraPromo := updated.PreferUltra && updated.AllowUltra
 			if anyTierDisabled || needUltraPromo {
 				go func(checkDisabled, checkUltra bool) {
@@ -630,12 +654,26 @@ func (s *Server) Handler() http.Handler {
 			Email         string `json:"email"`
 			Force         bool   `json:"force"`
 			AsyncWhenBusy bool   `json:"async_when_busy"`
+			Pool          string `json:"pool"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		target := strings.TrimSpace(req.Email)
+		pool := strings.ToLower(strings.TrimSpace(req.Pool))
+		if pool == switcher.PoolModeClaude {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+			defer cancel()
+			res, err := s.switcherEngine.SwitchClaudePoolManual(ctx, target)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
 		if req.AsyncWhenBusy && !req.Force {
 			res, queued, err := s.switcherEngine.QueueOrExecuteManualSwitch(r.Context(), target, switcher.ManualSwitchOptions{
 				Force: req.Force,
+				Pool:  pool,
 			}, 100*time.Millisecond)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -663,6 +701,7 @@ func (s *Server) Handler() http.Handler {
 		defer cancel()
 		res, err := s.switcherEngine.SwitchManualWithOptions(ctx, target, switcher.ManualSwitchOptions{
 			Force: req.Force,
+			Pool:  pool,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -708,6 +747,10 @@ func (s *Server) Handler() http.Handler {
 		}
 		evacuating := false
 		if strings.EqualFold(strings.TrimSpace(req.Status), "off") && s.switcherEngine != nil {
+			// If the disabled account was holding the parallel Claude·GPT slot, evacuate ONLY the Claude slot immediately
+			sCtx, cancelS := context.WithTimeout(context.WithoutCancel(r.Context()), 8*time.Second)
+			_, _ = s.switcherEngine.EvacuateSplitClaudeSlotIfInvalid(sCtx, "account_toggled_off")
+			cancelS()
 			if s.switcherEngine.IsActiveEmail(req.Email) {
 				evacuating = true
 				targetOff := req.Email
@@ -817,9 +860,29 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Switcher Engine chưa được khởi tạo"})
 			return
 		}
+		opts := switcher.PrimeOptions{
+			Manual:        true,
+			IncludeActive: true,
+		}
+		if r.Body != nil {
+			var req struct {
+				Pool          string `json:"pool"`
+				Count         *int   `json:"count"`
+				IncludeActive *bool  `json:"include_active"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				opts.Pool = strings.TrimSpace(req.Pool)
+				if req.Count != nil && *req.Count > 0 {
+					opts.CountOverride = *req.Count
+				}
+				if req.IncludeActive != nil {
+					opts.IncludeActive = *req.IncludeActive
+				}
+			}
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), s.switcherEngine.RecommendedPrimeTimeout())
 		defer cancel()
-		rep, err := s.switcherEngine.PrimeUntouchedTimers(ctx, true)
+		rep, err := s.switcherEngine.PrimeTimersWithOptions(ctx, opts)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return

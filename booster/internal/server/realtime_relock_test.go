@@ -207,15 +207,14 @@ func TestUISyncRealtimeQuota_ControlCenterSubPercentPrecisionPreservingWholeInte
 
 	js := html[startIdx:endIdx] + `
 const assert = require('assert');
-// Fractional values >= 15% MUST render 0.1% precision so real-time token burn is immediately visible!
+// Every value in (0%, 100%) — including whole numbers >= 15% — MUST render uniform xx.x% 1-decimal precision (0% and 100% stay clean)!
 assert.strictEqual(formatQuotaPct(0.6964), '69.6');
 assert.strictEqual(formatQuotaPct(0.3328), '33.3');
 assert.strictEqual(formatQuotaPct(0.9994), '99.9');
-// Whole numbers >= 15% and 0% / 100% MUST preserve clean integer strings!
-assert.strictEqual(formatQuotaPct(0.87), '87');
+assert.strictEqual(formatQuotaPct(0.87), '87.0');
+assert.strictEqual(formatQuotaPct(0.25), '25.0');
 assert.strictEqual(formatQuotaPct(1.0), '100');
 assert.strictEqual(formatQuotaPct(0.0), '0');
-// Sub-15% values MUST preserve 1-decimal formatting including X.0 (e.g. '8.0', '5.2', '0.1')!
 assert.strictEqual(formatQuotaPct(0.08), '8.0');
 assert.strictEqual(formatQuotaPct(0.052), '5.2');
 assert.strictEqual(formatQuotaPct(0.0002), '0.1');

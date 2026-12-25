@@ -15,24 +15,31 @@ const (
 	PoolModeGemini = "gemini"
 	PoolModeClaude = "claude"
 	PoolModeBoth   = "both"
+	// PoolModeSplit routes Claude·GPT generation steps through a dedicated parallel proxy slot that rotates by
+	// Claude quota, while the primary (IDE-bound) slot serves Gemini and all other traffic ranked by Gemini quota.
+	PoolModeSplit = "split"
 )
 
 // Canonical subscription tier group identifiers exposed for per-tier enable/disable controls.
 const (
 	TierGroupUltra = "ULTRA"
 	TierGroupPro   = "PRO"
+	TierGroupPlus  = "PLUS"
 	TierGroupTrial = "TRIAL"
 	TierGroupFree  = "FREE"
 )
 
-// CanonicalTierGroup maps raw Cloud Code / stored tier names into the 4 Control Center tier groups.
+// CanonicalTierGroup maps raw Cloud Code / stored tier names into the 5 Control Center tier groups.
 func CanonicalTierGroup(tier string) string {
-	switch strings.ToUpper(strings.TrimSpace(tier)) {
-	case "ULTRA", "ENTERPRISE":
+	up := strings.ToUpper(strings.TrimSpace(tier))
+	switch {
+	case up == "ULTRA" || up == "ENTERPRISE" || strings.Contains(up, "ULTRA"):
 		return TierGroupUltra
-	case "PRO_TRIAL", "TRIAL":
+	case up == "PLUS" || strings.Contains(up, "PLUS"):
+		return TierGroupPlus
+	case up == "PRO_TRIAL" || up == "TRIAL" || strings.Contains(up, "TRIAL"):
 		return TierGroupTrial
-	case "FREE":
+	case up == "FREE" || strings.Contains(up, "FREE") || strings.Contains(up, "STARTER"):
 		return TierGroupFree
 	default:
 		return TierGroupPro
@@ -42,6 +49,18 @@ func CanonicalTierGroup(tier string) string {
 // DefaultWeeklyQuotaThreshold is the recommended deep-drain threshold (2%) for the 7-day Weekly quota window
 // when separated from the short-term 5-hour (QuotaThreshold) window.
 const DefaultWeeklyQuotaThreshold = 0.02
+
+// MinWeeklyQuotaThreshold is the lowest configurable 7-day Weekly quota switch threshold (0.1%).
+const MinWeeklyQuotaThreshold = 0.001
+
+// MinFiveHourQuotaThreshold is the lowest configurable short-term 5-hour quota switch threshold (0.1%).
+const MinFiveHourQuotaThreshold = 0.001
+
+// MaxPreWarm5hCount is the upper ceiling for Config.PreWarm5hCount; PreWarm5hAll (999) pre-warms all eligible paid accounts.
+const (
+	MaxPreWarm5hCount = 999
+	PreWarm5hAll      = 999
+)
 
 // Config holds dynamic runtime settings for the Pure-Go account switcher.
 // QuotaThreshold governs the short-term 5-hour (Hourly) quota window across all accounts, while
@@ -55,15 +74,19 @@ type Config struct {
 	PreferUltra          bool    `json:"prefer_ultra"`
 	AllowUltra           bool    `json:"allow_ultra"`
 	AllowPro             bool    `json:"allow_pro"`
+	AllowPlus            bool    `json:"allow_plus"`
 	AllowTrial           bool    `json:"allow_trial"`
 	AllowFree            bool    `json:"allow_free"`
 	TiersConfigured      bool    `json:"tiers_configured,omitempty"`
+	PlusConfigured       bool    `json:"plus_configured,omitempty"`
 	SmartBurnRate        bool    `json:"smart_burn_rate"`
 	LastMileDrain        bool    `json:"last_mile_drain"`
 	QuotaPoolMode        string  `json:"quota_pool_mode"`
+	PoolModeV2Migrated   bool    `json:"pool_mode_v2_migrated,omitempty"`
 	AutoResumeStalled    bool    `json:"auto_resume_stalled"`
 	AutoPrimeTimers      bool    `json:"auto_prime_timers"`
 	PreWarm5hCount       int     `json:"pre_warm_5h_count"`
+	PreWarm5hConfigured  bool    `json:"pre_warm_5h_configured,omitempty"`
 	PollIntervalSec      int     `json:"poll_interval_sec"`
 }
 
@@ -77,28 +100,31 @@ func DefaultConfig() Config {
 		PreferUltra:         true,
 		AllowUltra:          true,
 		AllowPro:            true,
+		AllowPlus:           true,
 		AllowTrial:          true,
 		AllowFree:           true,
 		TiersConfigured:     true,
+		PlusConfigured:      true,
 		SmartBurnRate:       true,
 		LastMileDrain:       true,
 		QuotaPoolMode:       PoolModeAuto,
 		AutoResumeStalled:   true,
 		AutoPrimeTimers:     true,
-		PreWarm5hCount:      3,
+		PreWarm5hCount:      PreWarm5hAll,
+		PreWarm5hConfigured: true,
 		PollIntervalSec:     180,
 	}
 }
 
-// EffectiveFiveHourThreshold returns the clamped short-term 5-hour (Hourly) quota switch threshold (2%..95%, defaulting to 20%),
+// EffectiveFiveHourThreshold returns the clamped short-term 5-hour (Hourly) quota switch threshold (0.1%..95%, defaulting to 20%),
 // applied uniformly across all accounts regardless of subscription tier.
 func (c Config) EffectiveFiveHourThreshold() float64 {
 	base := c.QuotaThreshold
 	if base <= 0 {
 		base = 0.20
 	}
-	if base < 0.02 {
-		return 0.02
+	if base < MinFiveHourQuotaThreshold {
+		return MinFiveHourQuotaThreshold
 	}
 	if base > 0.95 {
 		return 0.95
@@ -106,15 +132,15 @@ func (c Config) EffectiveFiveHourThreshold() float64 {
 	return base
 }
 
-// EffectiveWeeklyThreshold returns the clamped 7-day Weekly quota switch threshold (1%..95%) when WeeklyQuotaThreshold
+// EffectiveWeeklyThreshold returns the clamped 7-day Weekly quota switch threshold (0.1%..95%) when WeeklyQuotaThreshold
 // is configured, or inherits EffectiveFiveHourThreshold() when WeeklyQuotaThreshold is unset (0). Applied uniformly across all accounts.
 func (c Config) EffectiveWeeklyThreshold() float64 {
 	if c.WeeklyQuotaThreshold < 0 {
-		return 0.01
+		return MinWeeklyQuotaThreshold
 	}
 	if c.WeeklyQuotaThreshold > 0 {
-		if c.WeeklyQuotaThreshold < 0.01 {
-			return 0.01
+		if c.WeeklyQuotaThreshold < MinWeeklyQuotaThreshold {
+			return MinWeeklyQuotaThreshold
 		}
 		if c.WeeklyQuotaThreshold > 0.95 {
 			return 0.95
@@ -124,17 +150,19 @@ func (c Config) EffectiveWeeklyThreshold() float64 {
 	return c.EffectiveFiveHourThreshold()
 }
 
-// IsTierEnabled reports whether accounts belonging to tier ("ULTRA", "PRO", "PRO_TRIAL"/"TRIAL", "FREE")
+// IsTierEnabled reports whether accounts belonging to tier ("ULTRA", "PRO", "PLUS", "PRO_TRIAL"/"TRIAL", "FREE")
 // are currently allowed to participate in candidate selection and automatic switching.
-// Uninitialized Go Config{} struct literals (where TiersConfigured and all 4 Allow* fields are false)
-// default to allowing all 4 tiers for backward compatibility.
+// Uninitialized Go Config{} struct literals (where TiersConfigured and all 5 Allow* fields are false)
+// default to allowing all 5 tiers for backward compatibility.
 func (c Config) IsTierEnabled(tier string) bool {
-	if !c.TiersConfigured && !c.AllowUltra && !c.AllowPro && !c.AllowTrial && !c.AllowFree {
+	if !c.TiersConfigured && !c.AllowUltra && !c.AllowPro && !c.AllowPlus && !c.AllowTrial && !c.AllowFree {
 		return true
 	}
 	switch CanonicalTierGroup(tier) {
 	case TierGroupUltra:
 		return c.AllowUltra
+	case TierGroupPlus:
+		return c.AllowPlus
 	case TierGroupTrial:
 		return c.AllowTrial
 	case TierGroupFree:
@@ -152,28 +180,37 @@ func normalizePoolMode(mode string) string {
 		return PoolModeClaude
 	case PoolModeBoth, "all":
 		return PoolModeBoth
+	case PoolModeSplit, "dual", "parallel":
+		return PoolModeSplit
 	default:
 		return PoolModeAuto
 	}
 }
 
 func normalizeConfig(c Config) Config {
-	if !c.TiersConfigured && !c.AllowUltra && !c.AllowPro && !c.AllowTrial && !c.AllowFree {
+	if !c.TiersConfigured && !c.AllowUltra && !c.AllowPro && !c.AllowPlus && !c.AllowTrial && !c.AllowFree {
 		c.AllowUltra = true
 		c.AllowPro = true
+		c.AllowPlus = true
 		c.AllowTrial = true
 		c.AllowFree = true
 		c.TiersConfigured = true
-	} else if c.AllowUltra || c.AllowPro || c.AllowTrial || c.AllowFree {
+		c.PlusConfigured = true
+	} else if c.AllowUltra || c.AllowPro || c.AllowPlus || c.AllowTrial || c.AllowFree {
 		c.TiersConfigured = true
 	}
-	if c.QuotaThreshold < 0.02 {
-		c.QuotaThreshold = 0.02
+	if c.TiersConfigured {
+		c.PlusConfigured = true
+	}
+	if c.QuotaThreshold <= 0 {
+		c.QuotaThreshold = 0.20
+	} else if c.QuotaThreshold < MinFiveHourQuotaThreshold {
+		c.QuotaThreshold = MinFiveHourQuotaThreshold
 	} else if c.QuotaThreshold > 0.95 {
 		c.QuotaThreshold = 0.95
 	}
-	if c.WeeklyQuotaThreshold < 0 || (c.WeeklyQuotaThreshold > 0 && c.WeeklyQuotaThreshold < 0.01) {
-		c.WeeklyQuotaThreshold = 0.01
+	if c.WeeklyQuotaThreshold < 0 || (c.WeeklyQuotaThreshold > 0 && c.WeeklyQuotaThreshold < MinWeeklyQuotaThreshold) {
+		c.WeeklyQuotaThreshold = MinWeeklyQuotaThreshold
 	} else if c.WeeklyQuotaThreshold > 0.95 {
 		c.WeeklyQuotaThreshold = 0.95
 	}
@@ -185,8 +222,8 @@ func normalizeConfig(c Config) Config {
 	c.QuotaPoolMode = normalizePoolMode(c.QuotaPoolMode)
 	if c.PreWarm5hCount < 0 {
 		c.PreWarm5hCount = 0
-	} else if c.PreWarm5hCount > 10 {
-		c.PreWarm5hCount = 10
+	} else if c.PreWarm5hCount > MaxPreWarm5hCount {
+		c.PreWarm5hCount = MaxPreWarm5hCount
 	}
 	if c.PollIntervalSec < 30 {
 		c.PollIntervalSec = 30
@@ -214,14 +251,24 @@ func NewConfigStore(path string) *ConfigStore {
 			loaded := DefaultConfig()
 			if json.Unmarshal(raw, &loaded) == nil {
 				var legacy struct {
-					Quota  *float64 `json:"quota_threshold"`
-					Weekly *float64 `json:"weekly_quota_threshold"`
-					FiveHr *float64 `json:"five_hour_quota_threshold"`
-					Ultra  *float64 `json:"ultra_quota_threshold"`
+					Quota               *float64 `json:"quota_threshold"`
+					Weekly              *float64 `json:"weekly_quota_threshold"`
+					FiveHr              *float64 `json:"five_hour_quota_threshold"`
+					Ultra               *float64 `json:"ultra_quota_threshold"`
+					AllowPlus           *bool    `json:"allow_plus"`
+					PreWarm5hCount      *int     `json:"pre_warm_5h_count"`
+					PreWarm5hConfigured *bool    `json:"pre_warm_5h_configured"`
 				}
+				migratedPreWarm := false
 				if json.Unmarshal(raw, &legacy) == nil {
 					if legacy.Quota == nil && legacy.FiveHr != nil {
 						loaded.QuotaThreshold = *legacy.FiveHr
+					}
+					if legacy.Quota != nil && *legacy.Quota <= 0 {
+						loaded.QuotaThreshold = MinFiveHourQuotaThreshold
+					}
+					if legacy.AllowPlus == nil {
+						loaded.AllowPlus = true
 					}
 					if legacy.Weekly != nil {
 						if *legacy.Weekly <= 0 {
@@ -232,8 +279,21 @@ func NewConfigStore(path string) *ConfigStore {
 					} else if legacy.Ultra != nil && *legacy.Ultra > 0 {
 						loaded.WeeklyQuotaThreshold = *legacy.Ultra
 					}
+					hasExplicitPreWarmFlag := legacy.PreWarm5hConfigured != nil && *legacy.PreWarm5hConfigured
+					if !hasExplicitPreWarmFlag {
+						if legacy.PreWarm5hCount == nil || *legacy.PreWarm5hCount == 3 {
+							loaded.PreWarm5hCount = PreWarm5hAll
+							loaded.PreWarm5hConfigured = true
+							migratedPreWarm = true
+						} else {
+							loaded.PreWarm5hConfigured = true
+						}
+					}
 				}
 				cs.cfg = normalizeConfig(loaded)
+				if migratedPreWarm {
+					_ = writeJSONAtomicFile(path, cs.cfg)
+				}
 			}
 		}
 	}
@@ -250,6 +310,7 @@ func (cs *ConfigStore) Get() Config {
 // Update validates, applies, and persists a new configuration to disk atomically.
 func (cs *ConfigStore) Update(next Config) (Config, error) {
 	return cs.Modify(func(_ Config) Config {
+		next.PreWarm5hConfigured = true
 		return next
 	})
 }
@@ -267,6 +328,29 @@ func (cs *ConfigStore) Modify(fn func(Config) Config) (Config, error) {
 		}
 	}
 	return norm, nil
+}
+
+// EnsureRecommendedSplitDefault performs a one-time production upgrade from legacy shared-account modes
+// ("auto" / "both" / "") to the streamlined Option-A recommended default ("split": 2 independent parallel streams),
+// setting PoolModeV2Migrated=true so any subsequent explicit user choice (e.g. back to "auto") is permanently honored.
+func (cs *ConfigStore) EnsureRecommendedSplitDefault() (Config, bool) {
+	if cs == nil {
+		return DefaultConfig(), false
+	}
+	upgraded := false
+	next, _ := cs.Modify(func(cur Config) Config {
+		if cur.PoolModeV2Migrated {
+			return cur
+		}
+		cur.PoolModeV2Migrated = true
+		mode := normalizePoolMode(cur.QuotaPoolMode)
+		if mode == PoolModeAuto || mode == PoolModeBoth {
+			cur.QuotaPoolMode = PoolModeSplit
+			upgraded = true
+		}
+		return cur
+	})
+	return next, upgraded
 }
 
 func writeJSONAtomicFile(path string, v any) error {

@@ -197,8 +197,8 @@ func TestTierDowngrade_DetectionAndStoreSync_AndDisabledAccountQuotaRefresh(t *t
 	})
 
 	disDrop := byEmail["disabled_drop@example.com"]
-	if disDrop.Tier != "FREE" || disDrop.Status != "off" {
-		t.Fatalf("expected disabled_drop@example.com Tier=FREE and Status=off, got %+v", disDrop)
+	if disDrop.Tier != "PLUS" || disDrop.Status != "off" {
+		t.Fatalf("expected disabled_drop@example.com (g1-plus-tier) Tier=PLUS and Status=off, got %+v", disDrop)
 	}
 	if math.Abs(disDrop.WeeklyFraction-0.64) > 0.001 {
 		t.Fatalf("expected disabled_drop@example.com WeeklyFraction=0.64 updated while off, got %v", disDrop.WeeklyFraction)
@@ -224,8 +224,8 @@ func TestTierDowngrade_DetectionAndStoreSync_AndDisabledAccountQuotaRefresh(t *t
 	if storeMap["enabled_drop@example.com"].Tier != "FREE" || storeMap["enabled_drop@example.com"].Status != "on" {
 		t.Fatalf("expected on-disk store Tier=FREE Status=on for enabled_drop, got %+v", storeMap["enabled_drop@example.com"])
 	}
-	if storeMap["disabled_drop@example.com"].Tier != "FREE" || storeMap["disabled_drop@example.com"].Status != "off" {
-		t.Fatalf("expected on-disk store Tier=FREE Status=off for disabled_drop, got %+v", storeMap["disabled_drop@example.com"])
+	if storeMap["disabled_drop@example.com"].Tier != "PLUS" || storeMap["disabled_drop@example.com"].Status != "off" {
+		t.Fatalf("expected on-disk store Tier=PLUS Status=off for disabled_drop (g1-plus-tier), got %+v", storeMap["disabled_drop@example.com"])
 	}
 
 	// 3. Verify HydrateFromDisk preserves 0% Claude on FREE accounts across restarts

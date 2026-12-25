@@ -22,7 +22,7 @@ func TestConfigAutoPrimeDefaults(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "switcher_config.json")
 
-	// Legacy config file lacking auto_prime_timers and pre_warm_5h_count should inherit defaults (true, 3)
+	// Legacy config file lacking auto_prime_timers and pre_warm_5h_count should inherit defaults (true, PreWarm5hAll=999)
 	legacyJSON := `{"auto_switch_enabled":true,"quota_threshold":0.20,"smart_burn_rate":true}`
 	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o600); err != nil {
 		t.Fatalf("write legacy config: %v", err)
@@ -33,8 +33,8 @@ func TestConfigAutoPrimeDefaults(t *testing.T) {
 	if !got.AutoPrimeTimers {
 		t.Fatalf("expected AutoPrimeTimers=true by default for legacy config, got false")
 	}
-	if got.PreWarm5hCount != 3 {
-		t.Fatalf("expected PreWarm5hCount=3 by default, got %d", got.PreWarm5hCount)
+	if got.PreWarm5hCount != switcher.PreWarm5hAll {
+		t.Fatalf("expected PreWarm5hCount=%d by default, got %d", switcher.PreWarm5hAll, got.PreWarm5hCount)
 	}
 
 	updated, err := cs.Update(switcher.Config{
@@ -373,29 +373,39 @@ func TestPrimeUntouchedTimers_WeeklyAndStandby5hAndTierProtection(t *testing.T) 
 		t.Fatalf("PrimeUntouchedTimers failed: %v", err)
 	}
 
-	// Expected primes:
+	// Expected primes (ALL accounts including status="off" disabled@example.com get Weekly clocks anchored while keeping Status="off",
+	// and top-1 standby1@example.com gets Gemini + Claude 5h pre-warmed under PreWarm5hCount=1):
 	// 1. active@example.com -> Claude Weekly (1)
 	// 2. fresh_pro@example.com -> Gemini Weekly (1) + Claude Weekly (1)
-	// 3. free@example.com -> Gemini Weekly (1) (FREE status="on" weekly clock anchored!)
-	// 4. standby1@example.com -> top-1 standby Gemini 5h pre-warm (1)
-	// Total PrimedGemini = 3 (fresh_pro weekly + free weekly + standby1 5h), PrimedClaude = 2 (active + fresh_pro), PreWarmed5h = 1
-	if rep.PrimedGemini != 3 || rep.PrimedClaude != 2 || rep.PreWarmed5h != 1 {
+	// 3. disabled@example.com (status="off") -> Gemini Weekly (1) + Claude Weekly (1) (still excluded from rotation!)
+	// 4. free@example.com -> Gemini Weekly (1)
+	// 5. standby1@example.com -> top-1 standby Gemini 5h pre-warm (1) + top-1 standby Claude 5h pre-warm (1)
+	// Total PrimedGemini = 4, PrimedClaude = 4, PreWarmed5h = 2
+	if rep.PrimedGemini != 4 || rep.PrimedClaude != 4 || rep.PreWarmed5h != 2 {
 		t.Fatalf("unexpected PrimeReport: %+v (calls=%+v)", rep, genCalls)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
 	sawFreePrime := false
+	sawDisabledPrime := false
 	for _, c := range genCalls {
 		if c.token == "tok-free" {
 			sawFreePrime = true
 		}
-		if c.token == "tok-disabled" || c.token == "tok-depleted" || c.token == "tok-low-wk" || c.token == "tok-standby2" {
+		if c.token == "tok-disabled" {
+			sawDisabledPrime = true
+		}
+		if c.token == "tok-depleted" || c.token == "tok-low-wk" || c.token == "tok-standby2" {
 			t.Fatalf("forbidden/unintended prime call fired on %+v", c)
 		}
 	}
-	if !sawFreePrime {
-		t.Fatalf("expected FREE account (status=on) weekly timer to be primed, calls=%+v", genCalls)
+	if !sawFreePrime || !sawDisabledPrime {
+		t.Fatalf("expected both FREE and status=off PRO accounts to be primed, free=%v disabled=%v calls=%+v", sawFreePrime, sawDisabledPrime, genCalls)
+	}
+	disCred, errDis := vStore.GetAccountCredential("disabled@example.com")
+	if errDis != nil || !strings.EqualFold(disCred.Status, "off") {
+		t.Fatalf("expected disabled@example.com to remain status=off after priming, got %+v err=%v", disCred, errDis)
 	}
 
 	// Verify QuotaStore now holds anchored reset timestamps for fresh_pro, free, and standby1!
@@ -810,8 +820,8 @@ func TestPrimeUntouchedTimers_FreeAndUntickedTiersStillAnchorWeekly_AndModelFall
 	if err != nil {
 		t.Fatalf("PrimeUntouchedTimers failed: %v", err)
 	}
-	if rep.PrimedGemini != 2 || rep.PreWarmed5h != 0 || len(rep.Errors) > 0 {
-		t.Fatalf("expected 2 weekly Gemini primes (free.unticked + trial.unticked.fresh) and 0 5h pre-warms, got rep=%+v calls=%+v", rep, genCalls)
+	if rep.PrimedGemini != 4 || rep.PreWarmed5h != 1 || len(rep.Errors) > 0 {
+		t.Fatalf("expected 3 weekly Gemini primes (free.unticked + trial.unticked.fresh + free.off) and 1 5h pre-warm (trial.unticked.standby5h), got rep=%+v calls=%+v", rep, genCalls)
 	}
 	if qFree, _ := qs.Get("free.unticked@example.com"); qFree.WeeklyReset == "" {
 		t.Fatalf("expected free.unticked@example.com WeeklyReset anchored even with AllowFree=false, got %+v", qFree)
@@ -819,10 +829,13 @@ func TestPrimeUntouchedTimers_FreeAndUntickedTiersStillAnchorWeekly_AndModelFall
 	if qTrial, _ := qs.Get("trial.unticked.fresh@example.com"); qTrial.WeeklyReset == "" {
 		t.Fatalf("expected trial.unticked.fresh@example.com WeeklyReset anchored even with AllowTrial=false, got %+v", qTrial)
 	}
-	if qTrial5h, _ := qs.Get("trial.unticked.standby5h@example.com"); qTrial5h.FiveHourReset != "" {
-		t.Fatalf("expected unticked tier trial.unticked.standby5h@example.com 5h clock NOT pre-warmed, got %+v", qTrial5h)
+	if qTrial5h, _ := qs.Get("trial.unticked.standby5h@example.com"); qTrial5h.FiveHourReset == "" {
+		t.Fatalf("expected unticked tier trial.unticked.standby5h@example.com 5h clock ALSO pre-warmed, got %+v", qTrial5h)
 	}
-	if qOff, _ := qs.Get("free.off@example.com"); qOff.WeeklyReset != "" {
-		t.Fatalf("expected status=off free.off@example.com NOT primed, got %+v", qOff)
+	if qOff, _ := qs.Get("free.off@example.com"); qOff.WeeklyReset == "" || qOff.FiveHourReset != "" {
+		t.Fatalf("expected status=off free.off@example.com WeeklyReset anchored (without fake 5h reset), got %+v", qOff)
+	}
+	if offCred, _ := vStore.GetAccountCredential("free.off@example.com"); !strings.EqualFold(offCred.Status, "off") {
+		t.Fatalf("expected free.off@example.com to keep status=off after priming, got %+v", offCred)
 	}
 }

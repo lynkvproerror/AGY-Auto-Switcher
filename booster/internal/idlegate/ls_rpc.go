@@ -1000,7 +1000,7 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 		if comb == "" {
 			return true
 		}
-		return strings.Contains(comb, "FREE") || strings.Contains(comb, "STARTER") || strings.Contains(comb, "PLUS")
+		return strings.Contains(comb, "FREE") || strings.Contains(comb, "STARTER")
 	}
 	for _, tier := range []*rawTierInfo{parsed.UserStatus.PaidTier, parsed.UserStatus.UserTier, parsed.UserStatus.CurrentTier} {
 		if tier == nil {

@@ -26,9 +26,12 @@ const DefaultMountPrefix = "/cloudcode-pa"
 const DefaultResponseHeaderTimeout = 5 * time.Minute
 
 // MaxFailoverAttempts bounds consecutive per-step account failovers across large multi-tier pools.
-const MaxFailoverAttempts = 12
+const MaxFailoverAttempts = 24
 
 const maxBufferedRequestBytes = 64 * 1024 * 1024 // 64 MiB cap for multi-file LLM context envelopes
+
+// PoolClaude identifies the dedicated Claude·GPT generation slot used when split-pool routing is enabled.
+const PoolClaude = "claude"
 
 // TargetAccount represents the active OAuth identity and Cloud Code project stamped onto new LLM steps.
 type TargetAccount struct {
@@ -53,15 +56,24 @@ type Config struct {
 	OnGenerationStep         func(email string, modelID string, phase string)
 	OnLoadCodeAssistDone     func(statusCode int)
 	OnActivity               func()
+	// SplitPoolRouting reports (per request) whether Claude·GPT generation steps use a dedicated parallel slot.
+	SplitPoolRouting func() bool
+	// ClassifyRequestPool maps a request model ID to "claude" or "gemini".
+	ClassifyRequestPool func(modelID string) string
+	// FailoverPoolAccount rotates ONLY the given pool slot (never the primary IDE identity).
+	FailoverPoolAccount func(ctx context.Context, pool string, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
+	// ValidatePoolTarget validates a target for a pool slot right before a generation step.
+	ValidatePoolTarget func(ctx context.Context, pool string, target TargetAccount, modelID string) (reason string, ok bool)
 }
 
 // Stats exposes live per-step proxy telemetry for /api/status observability.
 type Stats struct {
-	TargetEmail     string    `json:"target_email,omitempty"`
-	TargetProjectID string    `json:"target_project_id,omitempty"`
-	ForwardedSteps  uint64    `json:"forwarded_steps"`
-	FailoverRescues uint64    `json:"failover_rescues"`
-	LastActivityAt  time.Time `json:"last_activity_at,omitempty"`
+	TargetEmail       string    `json:"target_email,omitempty"`
+	TargetProjectID   string    `json:"target_project_id,omitempty"`
+	ClaudeTargetEmail string    `json:"claude_target_email,omitempty"`
+	ForwardedSteps    uint64    `json:"forwarded_steps"`
+	FailoverRescues   uint64    `json:"failover_rescues"`
+	LastActivityAt    time.Time `json:"last_activity_at,omitempty"`
 }
 
 // Proxy intercepts loopback Cloud Code PA requests at per-step HTTP boundaries and stamps the active TargetAccount.
@@ -77,6 +89,12 @@ type Proxy struct {
 	onGenerationStep         atomic.Pointer[func(email string, modelID string, phase string)]
 	onLoadCodeAssistDone     atomic.Pointer[func(statusCode int)]
 	onActivity               atomic.Pointer[func()]
+
+	splitPoolRouting    func() bool
+	classifyRequestPool func(modelID string) string
+	failoverPoolAccount func(ctx context.Context, pool string, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
+	validatePoolTarget  func(ctx context.Context, pool string, target TargetAccount, modelID string) (string, bool)
+	claudeTarget        atomic.Pointer[TargetAccount]
 
 	target               atomic.Pointer[TargetAccount]
 	forwardedSteps       atomic.Uint64
@@ -122,6 +140,10 @@ func New(cfg Config) *Proxy {
 		resolveProject:           cfg.ResolveProjectID,
 		failoverAccount:          cfg.FailoverAccount,
 		validateGenerationTarget: cfg.ValidateGenerationTarget,
+		splitPoolRouting:         cfg.SplitPoolRouting,
+		classifyRequestPool:      cfg.ClassifyRequestPool,
+		failoverPoolAccount:      cfg.FailoverPoolAccount,
+		validatePoolTarget:       cfg.ValidatePoolTarget,
 	}
 	if cfg.OnStepIdle != nil {
 		p.SetOnStepIdle(cfg.OnStepIdle)
@@ -213,7 +235,8 @@ func (p *Proxy) emitLoadCodeAssistDone(statusCode int) {
 	(*cbPtr)(statusCode)
 }
 
-// UpdateTargetCreditsPolicyIfEmail atomically updates SuppressAICredits (and ProjectID if non-empty) when email is still the active proxy target.
+// UpdateTargetCreditsPolicyIfEmail atomically updates SuppressAICredits (and ProjectID if non-empty) on every slot
+// (primary and Claude·GPT split slot) whose active target is still email.
 func (p *Proxy) UpdateTargetCreditsPolicyIfEmail(email string, projectID string, suppressAICredits bool) bool {
 	if p == nil {
 		return false
@@ -222,8 +245,14 @@ func (p *Proxy) UpdateTargetCreditsPolicyIfEmail(email string, projectID string,
 	if want == "" {
 		return false
 	}
+	primary := updateSlotCreditsPolicy(&p.target, want, projectID, suppressAICredits)
+	claude := updateSlotCreditsPolicy(&p.claudeTarget, want, projectID, suppressAICredits)
+	return primary || claude
+}
+
+func updateSlotCreditsPolicy(slot *atomic.Pointer[TargetAccount], want string, projectID string, suppressAICredits bool) bool {
 	for {
-		cur := p.target.Load()
+		cur := slot.Load()
 		if cur == nil || !strings.EqualFold(strings.TrimSpace(cur.Email), want) {
 			return false
 		}
@@ -236,10 +265,59 @@ func (p *Proxy) UpdateTargetCreditsPolicyIfEmail(email string, projectID string,
 		if next.ProjectID == cur.ProjectID && next.SuppressAICredits == cur.SuppressAICredits {
 			return true
 		}
-		if p.target.CompareAndSwap(cur, &next) {
+		if slot.CompareAndSwap(cur, &next) {
 			return true
 		}
 	}
+}
+
+// SetPoolTarget sets the dedicated split-pool slot target (currently only PoolClaude); other pools set the primary target.
+func (p *Proxy) SetPoolTarget(pool string, acc TargetAccount) {
+	if p == nil {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(pool), PoolClaude) {
+		p.SetTarget(acc)
+		return
+	}
+	acc.Email = strings.ToLower(strings.TrimSpace(acc.Email))
+	acc.AccessToken = strings.TrimSpace(acc.AccessToken)
+	acc.ProjectID = strings.TrimSpace(acc.ProjectID)
+	if acc.Email == "" && acc.AccessToken == "" {
+		p.claudeTarget.Store(nil)
+		return
+	}
+	cp := acc
+	p.claudeTarget.Store(&cp)
+}
+
+// CurrentPoolTarget returns the dedicated split-pool slot target if one has been assigned.
+func (p *Proxy) CurrentPoolTarget(pool string) (TargetAccount, bool) {
+	if p == nil {
+		return TargetAccount{}, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(pool), PoolClaude) {
+		return p.CurrentTarget()
+	}
+	ptr := p.claudeTarget.Load()
+	if ptr == nil || (ptr.Email == "" && ptr.AccessToken == "") {
+		return TargetAccount{}, false
+	}
+	return *ptr, true
+}
+
+// splitActive reports whether split-pool routing is currently enabled, clearing any stale Claude slot when it is not.
+func (p *Proxy) splitActive() bool {
+	if p == nil || p.splitPoolRouting == nil || p.classifyRequestPool == nil {
+		return false
+	}
+	if !p.splitPoolRouting() {
+		if p.claudeTarget.Load() != nil {
+			p.claudeTarget.Store(nil)
+		}
+		return false
+	}
+	return true
 }
 
 // SetTarget atomically swaps the account stamped onto all subsequent CCPA HTTP steps (0ms, zero effect on in-flight SSE streams).
@@ -286,6 +364,9 @@ func (p *Proxy) SnapshotStats() Stats {
 	if cur, ok := p.CurrentTarget(); ok {
 		st.TargetEmail = cur.Email
 		st.TargetProjectID = cur.ProjectID
+	}
+	if ct, ok := p.CurrentPoolTarget(PoolClaude); ok {
+		st.ClaudeTargetEmail = ct.Email
 	}
 	st.ForwardedSteps = p.forwardedSteps.Load()
 	st.FailoverRescues = p.failoverRescues.Load()
@@ -588,6 +669,16 @@ func RewriteEnvelopeForTarget(rawBody []byte, isGzip bool, targetProject string,
 }
 
 func (p *Proxy) prepareFreshTarget(ctx context.Context, cur TargetAccount, triedFailover map[string]bool) TargetAccount {
+	return p.prepareFreshTargetWith(ctx, cur, triedFailover, p.SetTarget, p.failoverAccount)
+}
+
+func (p *Proxy) prepareFreshTargetWith(
+	ctx context.Context,
+	cur TargetAccount,
+	triedFailover map[string]bool,
+	setTarget func(TargetAccount),
+	failoverFn func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool),
+) TargetAccount {
 	if cur.Email == "" {
 		return cur
 	}
@@ -598,12 +689,12 @@ func (p *Proxy) prepareFreshTarget(ctx context.Context, cur TargetAccount, tried
 				refreshed.ProjectID = cur.ProjectID
 			}
 			cur = refreshed
-			p.SetTarget(cur)
-		} else if err != nil && (strings.TrimSpace(cur.AccessToken) == "" || (!cur.Expiry.IsZero() && time.Until(cur.Expiry) <= 30*time.Second)) && p.failoverAccount != nil {
+			setTarget(cur)
+		} else if err != nil && (strings.TrimSpace(cur.AccessToken) == "" || (!cur.Expiry.IsZero() && time.Until(cur.Expiry) <= 30*time.Second)) && failoverFn != nil {
 			if triedFailover != nil {
 				triedFailover[strings.ToLower(cur.Email)] = true
 			}
-			if nextAcc, ok := p.failoverAccount(ctx, cur.Email, http.StatusUnauthorized, "pre_request_refresh_failed"); ok && strings.TrimSpace(nextAcc.Email) != "" {
+			if nextAcc, ok := failoverFn(ctx, cur.Email, http.StatusUnauthorized, "pre_request_refresh_failed"); ok && strings.TrimSpace(nextAcc.Email) != "" {
 				if triedFailover == nil || !triedFailover[strings.ToLower(nextAcc.Email)] {
 					if triedFailover != nil {
 						triedFailover[strings.ToLower(nextAcc.Email)] = true
@@ -617,7 +708,7 @@ func (p *Proxy) prepareFreshTarget(ctx context.Context, cur TargetAccount, tried
 							cur = ref2
 						}
 					}
-					p.SetTarget(cur)
+					setTarget(cur)
 					p.failoverRescues.Add(1)
 				}
 			}
@@ -626,7 +717,7 @@ func (p *Proxy) prepareFreshTarget(ctx context.Context, cur TargetAccount, tried
 	if strings.TrimSpace(cur.ProjectID) == "" && cur.AccessToken != "" && p.resolveProject != nil {
 		if resolved, err := p.resolveProject(ctx, cur.Email, cur.AccessToken); err == nil && strings.TrimSpace(resolved) != "" {
 			cur.ProjectID = strings.TrimSpace(resolved)
-			p.SetTarget(cur)
+			setTarget(cur)
 		}
 	}
 	return cur
@@ -732,12 +823,47 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	refreshedCurrentOnce := false
 	retriedSuppressCreditsSameAcc := false
 	triedFailoverEmails := map[string]bool{}
-	curTarget, hasTarget := p.CurrentTarget()
+
+	// Split-pool routing: Claude·GPT generation steps use a dedicated parallel slot that rotates independently
+	// from the primary (IDE-bound) slot. All other traffic, and every request when split is off, uses the primary slot.
+	slot := ""
+	if p.splitActive() && isGeneration && strings.EqualFold(p.classifyRequestPool(reqModelID), PoolClaude) {
+		slot = PoolClaude
+	}
+	getTarget := p.CurrentTarget
+	setTarget := p.SetTarget
+	failoverFn := p.failoverAccount
+	validateFn := p.validateGenerationTarget
+	if slot == PoolClaude {
+		getTarget = func() (TargetAccount, bool) {
+			if t, ok := p.CurrentPoolTarget(PoolClaude); ok {
+				return t, true
+			}
+			// Lazy seeding: fall back to the primary slot until the Claude slot is first assigned
+			return p.CurrentTarget()
+		}
+		setTarget = func(acc TargetAccount) { p.SetPoolTarget(PoolClaude, acc) }
+		if p.failoverPoolAccount != nil {
+			failoverFn = func(ctx context.Context, failedEmail string, statusCode int, reason string) (TargetAccount, bool) {
+				return p.failoverPoolAccount(ctx, PoolClaude, failedEmail, statusCode, reason)
+			}
+		}
+		if p.validatePoolTarget != nil {
+			validateFn = func(ctx context.Context, target TargetAccount, modelID string) (string, bool) {
+				return p.validatePoolTarget(ctx, PoolClaude, target, modelID)
+			}
+		}
+	}
+	prepare := func(ctx context.Context, cur TargetAccount) TargetAccount {
+		return p.prepareFreshTargetWith(ctx, cur, triedFailoverEmails, setTarget, failoverFn)
+	}
+
+	curTarget, hasTarget := getTarget()
 	if hasTarget {
 		if curTarget.Email != "" {
 			triedFailoverEmails[strings.ToLower(curTarget.Email)] = true
 		}
-		curTarget = p.prepareFreshTarget(r.Context(), curTarget, triedFailoverEmails)
+		curTarget = prepare(r.Context(), curTarget)
 		if curTarget.Email != "" {
 			triedFailoverEmails[strings.ToLower(curTarget.Email)] = true
 		}
@@ -750,7 +876,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.emitGenerationStep(startEmail, reqModelID, "start")
 		defer func() {
 			doneEmail := ""
-			if latest, ok := p.CurrentTarget(); ok && latest.Email != "" {
+			if latest, ok := getTarget(); ok && latest.Email != "" {
 				doneEmail = latest.Email
 			} else if hasTarget {
 				doneEmail = curTarget.Email
@@ -761,15 +887,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var resp *http.Response
 	for attempt := 0; attempt < MaxFailoverAttempts; attempt++ {
-		if isGeneration && hasTarget && curTarget.Email != "" && attempt+1 < MaxFailoverAttempts && p.validateGenerationTarget != nil && p.failoverAccount != nil {
-			if invalidReason, okValid := p.validateGenerationTarget(r.Context(), curTarget, reqModelID); !okValid {
+		if isGeneration && hasTarget && curTarget.Email != "" && attempt+1 < MaxFailoverAttempts && validateFn != nil && failoverFn != nil {
+			if invalidReason, okValid := validateFn(r.Context(), curTarget, reqModelID); !okValid {
 				if strings.TrimSpace(invalidReason) == "" {
 					invalidReason = withModelReason("pre_gen_exhausted")
 				}
-				if nextAcc, okNext := p.failoverAccount(r.Context(), curTarget.Email, http.StatusTooManyRequests, invalidReason); okNext && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
+				if nextAcc, okNext := failoverFn(r.Context(), curTarget.Email, http.StatusTooManyRequests, invalidReason); okNext && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
 					triedFailoverEmails[strings.ToLower(nextAcc.Email)] = true
-					curTarget = p.prepareFreshTarget(r.Context(), nextAcc, triedFailoverEmails)
-					p.SetTarget(curTarget)
+					curTarget = prepare(r.Context(), nextAcc)
+					setTarget(curTarget)
 					refreshedCurrentOnce = false
 					retriedSuppressCreditsSameAcc = false
 					p.failoverRescues.Add(1)
@@ -847,17 +973,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							refreshed.ProjectID = curTarget.ProjectID
 						}
 						curTarget = refreshed
-						p.SetTarget(curTarget)
+						setTarget(curTarget)
 						continue
 					}
 				}
-				if p.failoverAccount != nil && curTarget.Email != "" {
-					if nextAcc, ok := p.failoverAccount(r.Context(), curTarget.Email, http.StatusUnauthorized, withModelReason("auth_unauthorized")); ok && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
+				if failoverFn != nil && curTarget.Email != "" {
+					if nextAcc, ok := failoverFn(r.Context(), curTarget.Email, http.StatusUnauthorized, withModelReason("auth_unauthorized")); ok && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
 						_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
 						_ = upResp.Body.Close()
 						triedFailoverEmails[strings.ToLower(nextAcc.Email)] = true
-						curTarget = p.prepareFreshTarget(r.Context(), nextAcc, triedFailoverEmails)
-						p.SetTarget(curTarget)
+						curTarget = prepare(r.Context(), nextAcc)
+						setTarget(curTarget)
 						refreshedCurrentOnce = false
 						retriedSuppressCreditsSameAcc = false
 						p.failoverRescues.Add(1)
@@ -877,7 +1003,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
 					_ = upResp.Body.Close()
 					curTarget.SuppressAICredits = true
-					p.SetTarget(curTarget)
+					setTarget(curTarget)
 					p.failoverRescues.Add(1)
 					continue
 				}
@@ -885,7 +1011,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					upResp.StatusCode == http.StatusForbidden ||
 					(upResp.StatusCode == http.StatusNotFound && isGeneration && reqModelID != "") ||
 					isCredits2008
-				if shouldFailover && p.failoverAccount != nil && curTarget.Email != "" {
+				if shouldFailover && failoverFn != nil && curTarget.Email != "" {
 					failStatus := upResp.StatusCode
 					failReason := withModelReason("quota_429")
 					if isCredits2008 {
@@ -896,12 +1022,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					} else if upResp.StatusCode == http.StatusNotFound {
 						failReason = withModelReason("model_404")
 					}
-					if nextAcc, ok := p.failoverAccount(r.Context(), curTarget.Email, failStatus, failReason); ok && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
+					if nextAcc, ok := failoverFn(r.Context(), curTarget.Email, failStatus, failReason); ok && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
 						_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
 						_ = upResp.Body.Close()
 						triedFailoverEmails[strings.ToLower(nextAcc.Email)] = true
-						curTarget = p.prepareFreshTarget(r.Context(), nextAcc, triedFailoverEmails)
-						p.SetTarget(curTarget)
+						curTarget = prepare(r.Context(), nextAcc)
+						setTarget(curTarget)
 						refreshedCurrentOnce = false
 						retriedSuppressCreditsSameAcc = false
 						p.failoverRescues.Add(1)

@@ -304,7 +304,7 @@ func isEligibleFor5hPreWarm(q AccountQuota) bool {
 		return false
 	}
 	tier := strings.ToUpper(strings.TrimSpace(q.Tier))
-	return tier == "PRO" || tier == "PRO_TRIAL" || tier == "TRIAL" || tier == "ULTRA" || tier == "ENTERPRISE"
+	return tier == "PRO" || tier == "PLUS" || tier == "PRO_TRIAL" || tier == "TRIAL" || tier == "ULTRA" || tier == "ENTERPRISE"
 }
 
 // RecommendedPrimeTimeout computes a dynamic upper bound for a full-pool timer priming or quota refresh pass,
@@ -376,10 +376,27 @@ func (e *Engine) TriggerAutoPrimeAsync() {
 	}()
 }
 
+// PrimeOptions customizes a manual or automatic quota timer priming pass.
+type PrimeOptions struct {
+	Manual        bool
+	Pool          string // "" = follow runtime/config mode; "gemini" | "claude" | "both" = explicit pool override
+	CountOverride int    // >0 overrides Config.PreWarm5hCount for Pass 2
+	IncludeActive bool   // also warm the currently active Gemini / split-Claude account if its 5h clock is untouched
+}
+
 // PrimeUntouchedTimers inspects enabled PRO/ULTRA accounts and safely anchors:
 //  1) All untouched 100% Weekly timers across both Gemini and Claude·GPT pools (locking the 7-day rolling window so 30-day plans yield 5 weekly cycles),
-//  2) Up to Config.PreWarm5hCount top-ranked standby 5h timers when Antigravity is running (enabling Double-Tap 5h throughput without touching idle tail accounts).
+//  2) Up to Config.PreWarm5hCount top-ranked standby 5h timers per active stream (including parallel Claude·GPT in split/both/dual-auto modes).
 func (e *Engine) PrimeUntouchedTimers(ctx context.Context, manual bool) (PrimeReport, error) {
+	return e.PrimeTimersWithOptions(ctx, PrimeOptions{
+		Manual:        manual,
+		IncludeActive: true,
+	})
+}
+
+// PrimeTimersWithOptions executes Weekly anchoring (Pass 1) and per-stream 5h pre-warming (Pass 2) with explicit options.
+func (e *Engine) PrimeTimersWithOptions(ctx context.Context, opts PrimeOptions) (PrimeReport, error) {
+	manual := opts.Manual
 	start := time.Now()
 	var rep PrimeReport
 	if e == nil || e.deps.Store == nil || e.deps.Quotas == nil {
@@ -448,14 +465,15 @@ func (e *Engine) PrimeUntouchedTimers(ctx context.Context, manual bool) (PrimeRe
 		return p
 	}
 
-	// Pass 1: Weekly Anchor for ALL enabled ("on") non-forbidden accounts (including FREE & unticked auto-switch tiers)
-	// with 100% untouched weekly buckets so every active account starts ticking its 7-day rolling reset checkpoint.
+	// Pass 1: Weekly Anchor for ALL stored non-forbidden accounts (including status="off", FREE & unticked auto-switch tiers)
+	// with 100% untouched weekly buckets so every account in the vault keeps its 7-day rolling reset checkpoint ticking
+	// (while preserving status="off" so disabled accounts never rotate into chat).
 	for _, c := range creds {
 		if ctx.Err() != nil {
 			break
 		}
 		em := strings.ToLower(strings.TrimSpace(c.Email))
-		if em == "" || !strings.EqualFold(c.Status, "on") {
+		if em == "" {
 			rep.SkippedAccounts++
 			continue
 		}
@@ -494,50 +512,163 @@ func (e *Engine) PrimeUntouchedTimers(ctx context.Context, manual bool) (PrimeRe
 		}
 	}
 
-	// Pass 2: Pre-warm 5h bucket ONLY for the top PreWarm5hCount ranked standby paid candidates (with enabled tier toggle) while IDE session is active
-	activeEmail, activePool := e.currentActiveContext()
-	if cfg.PreWarm5hCount > 0 && activeEmail != "" {
-		effPool := ResolveEffectivePool(cfg.QuotaPoolMode, activePool)
-		ranked, rErr := e.rankCandidates(activeEmail, activePool)
-		if rErr == nil && len(ranked) > 0 {
-			inspected := 0
+	// Pass 2: Pre-warm 5h buckets independently for Gemini and Claude·GPT streams up to targetCount slots
+	activeEmail, _ := e.currentActiveContext()
+	claudeActiveEmail := activeEmail
+	if normalizePoolMode(cfg.QuotaPoolMode) == PoolModeSplit {
+		_, pStats := e.proxyTelemetrySnapshot()
+		if clSlot := strings.ToLower(strings.TrimSpace(pStats.ClaudeTargetEmail)); clSlot != "" {
+			claudeActiveEmail = clSlot
+		}
+	}
+
+	targetCount := cfg.PreWarm5hCount
+	if opts.CountOverride > 0 {
+		targetCount = opts.CountOverride
+	} else if targetCount == 0 && strings.TrimSpace(opts.Pool) != "" && manual {
+		targetCount = PreWarm5hAll
+	}
+	if targetCount > MaxPreWarm5hCount {
+		targetCount = MaxPreWarm5hCount
+	}
+
+	warmGemini, warmClaude := false, false
+	switch strings.ToLower(strings.TrimSpace(opts.Pool)) {
+	case PoolModeBoth:
+		warmGemini, warmClaude = true, true
+	case PoolModeGemini:
+		warmGemini = true
+	case PoolModeClaude:
+		warmClaude = true
+	default:
+		switch normalizePoolMode(cfg.QuotaPoolMode) {
+		case PoolModeGemini:
+			warmGemini = true
+		case PoolModeClaude:
+			warmClaude = true
+		default:
+			// In PoolModeAuto, PoolModeBoth, and PoolModeSplit, automatically keep BOTH Gemini & Claude·GPT 5h clocks
+			// ticking across eligible paid accounts without requiring any manual button or IDE default model flip.
+			warmGemini, warmClaude = true, true
+		}
+	}
+
+	minPreWarmWk := math.Min(0.95, cfg.EffectiveWeeklyThreshold()+0.05)
+	maybeWarmAccount5h := func(em string, pool string) {
+		em = strings.ToLower(strings.TrimSpace(em))
+		if em == "" {
+			return
+		}
+		c, okCred := credByEmail[em]
+		q, okQ := e.deps.Quotas.Get(em)
+		if !okCred || !okQ || !isEligibleFor5hPreWarm(q) {
+			return
+		}
+		if pool == PoolModeClaude {
+			if q.HasClaudeQuota && q.ClaudeFiveHourReset == "" && q.ClaudeFiveHourFraction >= 0.999 && q.ClaudeWeeklyFraction >= minPreWarmWk {
+				p := ensurePlan(c, q.ProjectID)
+				if !p.needClaude {
+					p.needClaude = true
+					p.clIs5hWarm = true
+				}
+			}
+			return
+		}
+		if q.FiveHourReset == "" && q.FiveHourFraction >= 0.999 && q.WeeklyFraction >= minPreWarmWk {
+			p := ensurePlan(c, q.ProjectID)
+			if !p.needGemini {
+				p.needGemini = true
+				p.gemIs5hWarm = true
+			}
+		}
+	}
+
+	if opts.IncludeActive && (targetCount > 0 || strings.TrimSpace(opts.Pool) != "") {
+		if warmGemini && activeEmail != "" {
+			maybeWarmAccount5h(activeEmail, PoolModeGemini)
+		}
+		if warmClaude && claudeActiveEmail != "" {
+			maybeWarmAccount5h(claudeActiveEmail, PoolModeClaude)
+		}
+	}
+
+	planPoolStandby5h := func(pool string, streamActiveEmail string) {
+		if targetCount <= 0 {
+			return
+		}
+		seen := make(map[string]bool, len(credByEmail))
+		if sNorm := strings.ToLower(strings.TrimSpace(streamActiveEmail)); sNorm != "" {
+			seen[sNorm] = true
+		}
+		inspected := 0
+
+		// 1) Prioritize active-queue ("on" + enabled-tier) standby candidates first when targetCount is bounded
+		rankCfg := cfg
+		rankCfg.QuotaPoolMode = pool
+		if ranked, rErr := e.rankCandidatesWithConfig(rankCfg, streamActiveEmail, pool); rErr == nil {
 			for _, cand := range ranked {
 				if cand.IsActive || !cand.Eligible {
 					continue
 				}
 				em := strings.ToLower(strings.TrimSpace(cand.Email))
-				c, okCred := credByEmail[em]
-				q, okQ := e.deps.Quotas.Get(em)
-				if !okCred || !okQ || !isEligibleFor5hPreWarm(q) || !cfg.IsTierEnabled(q.Tier) {
+				if em == "" || seen[em] {
 					continue
 				}
-				// Only inspect the literal top PreWarm5hCount standby slots at the head of the queue!
-				if inspected >= cfg.PreWarm5hCount {
+				_, okCred := credByEmail[em]
+				q, okQ := e.deps.Quotas.Get(em)
+				if !okCred || !okQ || !isEligibleFor5hPreWarm(q) {
+					continue
+				}
+				if pool == PoolModeClaude && !q.HasClaudeQuota {
+					continue
+				}
+				seen[em] = true
+				if inspected >= targetCount {
 					break
 				}
 				inspected++
-
-				minPreWarmWk := math.Min(0.95, cfg.EffectiveWeeklyThreshold()+0.05)
-				if effPool == PoolModeGemini || effPool == PoolModeBoth {
-					if q.FiveHourReset == "" && q.FiveHourFraction >= 0.999 && q.WeeklyFraction >= minPreWarmWk {
-						p := ensurePlan(c, q.ProjectID)
-						if !p.needGemini {
-							p.needGemini = true
-							p.gemIs5hWarm = true
-						}
-					}
-				}
-				if effPool == PoolModeClaude || effPool == PoolModeBoth {
-					if q.HasClaudeQuota && q.ClaudeFiveHourReset == "" && q.ClaudeFiveHourFraction >= 0.999 && q.ClaudeWeeklyFraction >= minPreWarmWk {
-						p := ensurePlan(c, q.ProjectID)
-						if !p.needClaude {
-							p.needClaude = true
-							p.clIs5hWarm = true
-						}
-					}
-				}
+				maybeWarmAccount5h(em, pool)
 			}
 		}
+
+		// 2) Fill remaining targetCount budget (all accounts under default PreWarm5hAll=999) across status="off"
+		//    and unticked-tier paid accounts so every stored account keeps its 5h clock ticking while staying locked out of rotation.
+		if inspected >= targetCount {
+			return
+		}
+		tailEmails := make([]string, 0, len(credByEmail))
+		for em := range credByEmail {
+			if !seen[em] {
+				tailEmails = append(tailEmails, em)
+			}
+		}
+		sort.Strings(tailEmails)
+		for _, em := range tailEmails {
+			if inspected >= targetCount {
+				break
+			}
+			q, okQ := e.deps.Quotas.Get(em)
+			if !okQ || !isEligibleFor5hPreWarm(q) {
+				continue
+			}
+			if pool == PoolModeClaude {
+				if !q.HasClaudeQuota || q.ClaudeWeeklyFraction < minPreWarmWk {
+					continue
+				}
+			} else if q.WeeklyFraction < minPreWarmWk {
+				continue
+			}
+			seen[em] = true
+			inspected++
+			maybeWarmAccount5h(em, pool)
+		}
+	}
+
+	if warmGemini {
+		planPoolStandby5h(PoolModeGemini, activeEmail)
+	}
+	if warmClaude {
+		planPoolStandby5h(PoolModeClaude, claudeActiveEmail)
 	}
 
 	stepDelay := e.deps.PrimeStepDelay

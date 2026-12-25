@@ -464,7 +464,6 @@ func TestControlCenterUI_UnifiedRefreshButton(t *testing.T) {
 		"Gemini (RAM):",
 		"Claude·GPT (RAM):",
 		"Pool kiểm tra:",
-		`id="cfgPoolMode"`,
 	} {
 		if strings.Contains(html, removed) {
 			t.Fatalf("expected redundant UI element %q to be removed from Control Center HTML", removed)
@@ -589,6 +588,270 @@ func TestServer_PrimeTimersAndConfigPatchEndpoint(t *testing.T) {
 	uiHTML := buf.String()
 	if strings.Contains(uiHTML, `id="btnPrimeTimers"`) || strings.Contains(uiHTML, "⏱️ Mồi đồng hồ") {
 		t.Fatalf("expected manual #btnPrimeTimers button to be removed from Control Center UI HTML")
+	}
+}
+
+func TestServer_RotationPoolSelector_APIAndControlCenterUI(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+		Email: "pool.active@example.com", AccessToken: "tok-pool", RefreshToken: "rt-pool",
+		Expiry: time.Now().Add(time.Hour), Tier: "PRO", ProjectID: "p", Status: "on",
+	})
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "pool.active@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.8, FiveHourFraction: 0.8, ClaudeWeeklyFraction: 0.9, ClaudeFiveHourFraction: 0.9, HasClaudeQuota: true})
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "pool.active@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. API: forcing quota_pool_mode=claude persists and /api/status reports effective_pool=claude even though IDE pool is gemini
+	resp, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"quota_pool_mode":"claude"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST quota_pool_mode failed: %v %v", resp, err)
+	}
+	var cfg switcher.Config
+	_ = json.NewDecoder(resp.Body).Decode(&cfg)
+	_ = resp.Body.Close()
+	if cfg.QuotaPoolMode != switcher.PoolModeClaude {
+		t.Fatalf("expected quota_pool_mode=claude, got %+v", cfg)
+	}
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Switcher struct {
+			EffectivePool string `json:"effective_pool"`
+		} `json:"switcher"`
+	}
+	_ = json.NewDecoder(stResp.Body).Decode(&st)
+	_ = stResp.Body.Close()
+	if st.Switcher.EffectivePool != switcher.PoolModeClaude {
+		t.Fatalf("expected effective_pool=claude after forcing pool mode, got %q", st.Switcher.EffectivePool)
+	}
+
+	// 2. UI: Control Center exposes the rotation pool selector and a 0.1%-capable weekly threshold input
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(uiResp.Body)
+	_ = uiResp.Body.Close()
+	html := buf.String()
+	for _, want := range []string{
+		`id="cfgPoolMode"`,
+		`<option value="split"`,
+		`<option value="auto"`,
+		`Chế độ xoay`,
+		`id="thSortGemini"`,
+		`id="thSortClaude"`,
+		`toggleTableSortPool('gemini')`,
+		`toggleTableSortPool('claude')`,
+		`quota_pool_mode: effectiveSavePoolMode`,
+		`sw.config.quota_pool_mode`,
+		`id="cfgWeeklyThresholdPct" min="0.1"`,
+		`step="0.1"`,
+		`Math.max(0.001, Math.min(0.95, wkPct / 100.0))`,
+		`Math.max(0.1, Math.min(95, v))`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected Control Center HTML to contain %q", want)
+		}
+	}
+	for _, redundant := range []string{
+		`<option value="gemini"`,
+		`<option value="claude"`,
+		`<option value="both"`,
+	} {
+		if strings.Contains(html, redundant) {
+			t.Fatalf("expected redundant Option-A-removed dropdown entry %q to be absent from #cfgPoolMode", redundant)
+		}
+	}
+	if strings.Contains(html, `id="cfgWeeklyThresholdPct" min="1"`) || strings.Contains(html, `Math.max(0.01, Math.min(0.95, wkPct / 100.0))`) {
+		t.Fatal("expected obsolete 1% weekly floor to be removed from Control Center HTML")
+	}
+}
+
+func TestServer_SplitPoolAndTotals_APIAndControlCenterUI(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"tot.a@example.com", "tot.b@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + em, RefreshToken: "rt-" + em,
+			Expiry: time.Now().Add(time.Hour), Tier: "PRO", ProjectID: "p", Status: "on",
+		})
+	}
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "tot.a@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.5, FiveHourFraction: 0.4, HasClaudeQuota: true, ClaudeWeeklyFraction: 1.0, ClaudeFiveHourFraction: 0.8})
+	qs.Set(switcher.AccountQuota{Email: "tot.b@example.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.3, FiveHourFraction: 0.2, HasClaudeQuota: true, ClaudeWeeklyFraction: 0.6, ClaudeFiveHourFraction: 0.4})
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "tot.a@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"quota_pool_mode":"split"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST split failed: %v %v", resp, err)
+	}
+	var cfg switcher.Config
+	_ = json.NewDecoder(resp.Body).Decode(&cfg)
+	_ = resp.Body.Close()
+	if cfg.QuotaPoolMode != switcher.PoolModeSplit {
+		t.Fatalf("expected quota_pool_mode=split, got %+v", cfg)
+	}
+
+	stResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Switcher struct {
+			PoolTotals switcher.PoolTotals `json:"pool_totals"`
+		} `json:"switcher"`
+	}
+	_ = json.NewDecoder(stResp.Body).Decode(&st)
+	_ = stResp.Body.Close()
+	if st.Switcher.PoolTotals.Gemini.Accounts != 2 || st.Switcher.PoolTotals.Gemini.WeeklyPct != 40.0 || st.Switcher.PoolTotals.Gemini.WeeklyTotalPct != 80.0 || st.Switcher.PoolTotals.Gemini.WeeklyMaxPct != 200.0 || st.Switcher.PoolTotals.Gemini.FiveHourTotalPct != 60.0 || st.Switcher.PoolTotals.Claude.FiveHourPct != 60.0 || st.Switcher.PoolTotals.Claude.FiveHourTotalPct != 120.0 {
+		t.Fatalf("expected /api/status pool_totals cumulative+avg (Gemini wk 80%%/200%% avg 40%%, 5h 60%%, Claude 5h 120%% avg 60%%), got %+v", st.Switcher.PoolTotals)
+	}
+
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(uiResp.Body)
+	_ = uiResp.Body.Close()
+	html := buf.String()
+	for _, want := range []string{
+		`<option value="split"`,
+		`id="poolTotalsBar"`,
+		`sw.pool_totals`,
+		`weekly_total_pct`,
+		`five_hour_total_pct`,
+		`claude_target_email`,
+		`effPool === 'split'`,
+		`Gem & Claude`,
+		// SDD 076 + 084: two independent stream panels, per-cell stream highlight, streamlined 2-mode Option A definitions & column sort
+		`stream-box stream-gem`,
+		`stream-box stream-cl`,
+		`Luồng Gemini`,
+		`Luồng Claude·GPT`,
+		`stream-gem-live`,
+		`stream-cl-live`,
+		`streams: [gemStreamEmail, claudeStreamEmail]`,
+		`id="poolModeHelp"`,
+		`function renderPoolModeHelp(`,
+		`const POOL_MODE_HELP`,
+		`không phải từng chat`,
+		`2 luồng tài khoản ĐỘC LẬP`,
+		`<option value="split"`,
+		`<option value="auto"`,
+		`id="thSortGemini"`,
+		`id="thSortClaude"`,
+		// SDD 077 + 078: per-stream active & switch buttons aware of asymmetric / simultaneous exhaustion
+		`◆ Đang chạy Claude`,
+		`✦ Đang chạy Gem`,
+		`✦+◆ Đang chạy cả 2`,
+		`✓ Sẵn sàng cả 2`,
+		`✦ Chỉ còn Gem`,
+		`◆ Chỉ còn Claude`,
+		`✦ Gem: Đang dùng`,
+		`✦ Chuyển Gem`,
+		`✦ Hết Gem`,
+		`◆ Claude: Đang dùng`,
+		`◆ Chuyển Claude`,
+		`◆ Hết Claude`,
+		`◆ Ko Claude`,
+		`⚡ Cả 2`,
+		`⚡ Đổi Gem`,
+		`⚡ Đổi Claude`,
+		`switchAccount(`,
+		`'claude'`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected Control Center HTML to contain %q", want)
+		}
+	}
+	if strings.Contains(html, `id="splitClaudeTargetLabel"`) {
+		t.Fatal("expected legacy #splitClaudeTargetLabel to be replaced by the Claude stream panel")
+	}
+
+	// SDD 077 API: attach CCPA proxy in split mode, switch ONLY Claude stream to tot.b via pool="claude",
+	// verify primary stays tot.a, then toggle tot.b OFF and verify Claude stream immediately evacuates off tot.b!
+	eng.AttachNewCloudCodeProxy("http://127.0.0.1:1")
+	swClResp, err := http.Post(ts.URL+"/api/switcher/switch", "application/json", strings.NewReader(`{"email":"tot.b@example.com","pool":"claude"}`))
+	if err != nil || swClResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/switch pool=claude failed: %v %v", swClResp, err)
+	}
+	_ = swClResp.Body.Close()
+
+	stAfterCl, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stSnap1 struct {
+		Switcher struct {
+			ActiveEmail string `json:"active_email"`
+			ProxyStats  struct {
+				ClaudeTargetEmail string `json:"claude_target_email"`
+			} `json:"proxy_stats"`
+		} `json:"switcher"`
+	}
+	_ = json.NewDecoder(stAfterCl.Body).Decode(&stSnap1)
+	_ = stAfterCl.Body.Close()
+	if stSnap1.Switcher.ActiveEmail != "tot.a@example.com" || stSnap1.Switcher.ProxyStats.ClaudeTargetEmail != "tot.b@example.com" {
+		t.Fatalf("expected active=tot.a and claude_target=tot.b, got %+v", stSnap1.Switcher)
+	}
+
+	offResp, err := http.Post(ts.URL+"/api/switcher/toggle-account", "application/json", strings.NewReader(`{"email":"tot.b@example.com","status":"off"}`))
+	if err != nil || offResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/toggle-account off failed: %v %v", offResp, err)
+	}
+	_ = offResp.Body.Close()
+
+	stAfterOff, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stSnap2 struct {
+		Switcher struct {
+			ActiveEmail string `json:"active_email"`
+			ProxyStats  struct {
+				ClaudeTargetEmail string `json:"claude_target_email"`
+			} `json:"proxy_stats"`
+		} `json:"switcher"`
+	}
+	_ = json.NewDecoder(stAfterOff.Body).Decode(&stSnap2)
+	_ = stAfterOff.Body.Close()
+	if stSnap2.Switcher.ActiveEmail != "tot.a@example.com" || strings.EqualFold(stSnap2.Switcher.ProxyStats.ClaudeTargetEmail, "tot.b@example.com") {
+		t.Fatalf("expected disabled Claude-slot account tot.b evicted immediately while primary tot.a stays untouched, got %+v", stSnap2.Switcher)
 	}
 }
 
@@ -1382,7 +1645,7 @@ func TestControlCenterUI_FullWidthAndUnifiedTierBadges(t *testing.T) {
 	if strings.Contains(html, "FREE ⬇️") || strings.Contains(html, "⬇️ Rớt FREE") {
 		t.Fatal("expected clashing emoji 'FREE ⬇️' / duplicate '⬇️ Rớt FREE' to be replaced with unified tier-badge system")
 	}
-	for _, cls := range []string{"tier-badge", "tier-ultra", "tier-pro", "tier-trial", "tier-free"} {
+	for _, cls := range []string{"tier-badge", "tier-ultra", "tier-pro", "tier-plus", "tier-trial", "tier-free"} {
 		if !strings.Contains(html, cls) {
 			t.Fatalf("expected unified tier badge class %q in Control Center HTML", cls)
 		}
@@ -2126,14 +2389,18 @@ func TestSwitcherConfigAPI_AndControlCenterUI_SeparateWeeklyAndHourlyQuotaThresh
 		t.Fatalf("expected 5h=0.12 & Weekly=0.015 preserved, got %+v", cFrac)
 	}
 
-	// 3. Explicit API 0 or sub-1% weekly_quota_threshold clamps safely to 0.01 (1%), never snapping up to 5h threshold!
-	for _, rawPatch := range []string{`{"weekly_quota_threshold":0.002}`, `{"weekly_quota_threshold":0}`} {
+	// 3. API keeps sub-1% weekly_quota_threshold down to 0.001 (0.1%), and clamps 0 / below-0.1% safely to 0.001!
+	for rawPatch, want := range map[string]float64{
+		`{"weekly_quota_threshold":0.002}`:  0.002,
+		`{"weekly_quota_threshold":0.0005}`: 0.001,
+		`{"weekly_quota_threshold":0}`:      0.001,
+	} {
 		rClamp, _ := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(rawPatch))
 		var cClamp switcher.Config
 		_ = json.NewDecoder(rClamp.Body).Decode(&cClamp)
 		_ = rClamp.Body.Close()
-		if cClamp.WeeklyQuotaThreshold != 0.01 {
-			t.Fatalf("expected API clamp %s -> 0.01, got %+v", rawPatch, cClamp)
+		if cClamp.WeeklyQuotaThreshold != want {
+			t.Fatalf("expected API %s -> %v, got %+v", rawPatch, want, cClamp)
 		}
 	}
 	_, _ = http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"quota_threshold":0.10,"weekly_quota_threshold":0.02}`))
@@ -2193,7 +2460,7 @@ func TestSwitcherConfigAPI_AndControlCenterUI_SeparateWeeklyAndHourlyQuotaThresh
 		`function formatQuotaPct(`,
 		`function quotaPctValue(`,
 		`.toFixed(1)`,
-		`formatQuotaPct(activeAcc.weekly_fraction`,
+		`formatQuotaPct(acc.weekly_fraction`,
 		`configEditSeq`,
 		`clampWeeklyThresholdInput(false)`,
 	} {
@@ -2855,7 +3122,7 @@ func TestServer_PerTierTogglesConfigEvacuationAndUI(t *testing.T) {
 	_, _ = buf.ReadFrom(respUI.Body)
 	_ = respUI.Body.Close()
 	html := buf.String()
-	for _, needle := range []string{`id="cfgAllowUltra"`, `id="cfgAllowPro"`, `id="cfgAllowTrial"`, `id="cfgAllowFree"`, `tier_disabled`, `Đã tắt gói`} {
+	for _, needle := range []string{`id="cfgAllowUltra"`, `id="cfgAllowPro"`, `id="cfgAllowPlus"`, `id="cfgAllowTrial"`, `id="cfgAllowFree"`, `tier_disabled`, `Đã tắt gói`} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("expected %q in Control Center HTML", needle)
 		}
@@ -2887,16 +3154,16 @@ func TestServer_PerTierTogglesConfigEvacuationAndUI(t *testing.T) {
 		t.Fatalf("expected free@example.com Eligible=true in /api/status, got %+v", stPayload.Switcher.Accounts)
 	}
 
-	// 3. POST /api/switcher/config disabling ULTRA, PRO, and TRIAL (leaving ONLY FREE enabled) immediately evacuates active pro@example.com onto free@example.com!
+	// 3. POST /api/switcher/config disabling ULTRA, PRO, PLUS, and TRIAL (leaving ONLY FREE enabled) immediately evacuates active pro@example.com onto free@example.com!
 	patchRes, err := http.Post(ts.URL+"/api/switcher/config", "application/json",
-		strings.NewReader(`{"allow_ultra":false,"allow_pro":false,"allow_trial":false,"allow_free":true}`))
+		strings.NewReader(`{"allow_ultra":false,"allow_pro":false,"allow_plus":false,"allow_trial":false,"allow_free":true}`))
 	if err != nil || patchRes.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/switcher/config failed: %v %v", patchRes, err)
 	}
 	var updatedCfg switcher.Config
 	_ = json.NewDecoder(patchRes.Body).Decode(&updatedCfg)
 	_ = patchRes.Body.Close()
-	if updatedCfg.AllowUltra || updatedCfg.AllowPro || updatedCfg.AllowTrial || !updatedCfg.AllowFree {
+	if updatedCfg.AllowUltra || updatedCfg.AllowPro || updatedCfg.AllowPlus || updatedCfg.AllowTrial || !updatedCfg.AllowFree {
 		t.Fatalf("unexpected updated config: %+v", updatedCfg)
 	}
 
@@ -2935,8 +3202,8 @@ func TestServer_PerTierTogglesConfigEvacuationAndUI(t *testing.T) {
 	}
 	_ = json.NewDecoder(allOffRes.Body).Decode(&updatedCfg)
 	_ = allOffRes.Body.Close()
-	if updatedCfg.AllowUltra || updatedCfg.AllowPro || updatedCfg.AllowTrial || updatedCfg.AllowFree {
-		t.Fatalf("expected all 4 tiers false when disabled, got %+v", updatedCfg)
+	if updatedCfg.AllowUltra || updatedCfg.AllowPro || updatedCfg.AllowPlus || updatedCfg.AllowTrial || updatedCfg.AllowFree {
+		t.Fatalf("expected all 5 tiers false when disabled, got %+v", updatedCfg)
 	}
 	stResp2, _ := http.Get(ts.URL + "/api/status")
 	_ = json.NewDecoder(stResp2.Body).Decode(&stPayload)
@@ -3215,18 +3482,19 @@ func TestServer_HeadlessChromiumDOM_PerTierTogglesRapidClickScanAndViewport430(t
 		t.Fatalf("expected Browser Scan drawer to surface prev.free@gmail.com with '➕ Nạp gói FREE' and enabled probe button, got %+v", initSnap)
 	}
 
-	// 2. Rapidly click all 4 tier toggle chips OFF in sequence while POST /api/switcher/config has 180ms server latency:
-	// configSaveQueued MUST coalesce and persist all 4 false without losing rapid clicks, #tierAllOffWarn must become visible,
+	// 2. Rapidly click all 5 tier toggle chips OFF in sequence while POST /api/switcher/config has 180ms server latency:
+	// configSaveQueued MUST coalesce and persist all 5 false without losing rapid clicks, #tierAllOffWarn must become visible,
 	// and prev.free@gmail.com must automatically hide from Browser Scan!
 	configDelayMs.Store(180)
 	if err := cdp.evalJSON(`
 		document.getElementById('tileAllowUltra').click();
 		document.getElementById('tileAllowPro').click();
+		document.getElementById('tileAllowPlus').click();
 		document.getElementById('tileAllowTrial').click();
 		document.getElementById('tileAllowFree').click();
 		return true;
 	`, nil); err != nil {
-		t.Fatalf("rapid click all 4 tier chips off: %v", err)
+		t.Fatalf("rapid click all 5 tier chips off: %v", err)
 	}
 
 	var allOffDOM struct {
@@ -3241,14 +3509,14 @@ func TestServer_HeadlessChromiumDOM_PerTierTogglesRapidClickScanAndViewport430(t
 		_ = cdp.evalJSON(`
 			return {
 				warnVisible: document.getElementById('tierAllOffWarn').classList.contains('visible'),
-				states: ['ttStateUltra','ttStatePro','ttStateTrial','ttStateFree'].map(id => document.getElementById(id).textContent).join(','),
+				states: ['ttStateUltra','ttStatePro','ttStatePlus','ttStateTrial','ttStateFree'].map(id => document.getElementById(id).textContent).join(','),
 				tableText: document.getElementById('accountsTbody').innerText,
 				scanCandCnt: document.getElementById('scanCandidateCount').textContent,
 				scanTblText: document.getElementById('browserScanTbody').innerText
 			};
 		`, &allOffDOM)
 		saved := cfgStore.Get()
-		if !saved.AllowUltra && !saved.AllowPro && !saved.AllowTrial && !saved.AllowFree &&
+		if !saved.AllowUltra && !saved.AllowPro && !saved.AllowPlus && !saved.AllowTrial && !saved.AllowFree &&
 			allOffDOM.WarnVisible && strings.Contains(allOffDOM.TableText, "Đã tắt gói FREE") &&
 			!strings.Contains(allOffDOM.ScanTblText, "prev.free@gmail.com") {
 			break
@@ -3256,11 +3524,11 @@ func TestServer_HeadlessChromiumDOM_PerTierTogglesRapidClickScanAndViewport430(t
 		time.Sleep(80 * time.Millisecond)
 	}
 	savedAllOff := cfgStore.Get()
-	if savedAllOff.AllowUltra || savedAllOff.AllowPro || savedAllOff.AllowTrial || savedAllOff.AllowFree {
-		t.Fatalf("RAPID CLICK RACE BUG: expected all 4 tiers persisted false in ConfigStore, got %+v", savedAllOff)
+	if savedAllOff.AllowUltra || savedAllOff.AllowPro || savedAllOff.AllowPlus || savedAllOff.AllowTrial || savedAllOff.AllowFree {
+		t.Fatalf("RAPID CLICK RACE BUG: expected all 5 tiers persisted false in ConfigStore, got %+v", savedAllOff)
 	}
-	if !allOffDOM.WarnVisible || allOffDOM.States != "✕,✕,✕,✕" {
-		t.Fatalf("expected #tierAllOffWarn visible and states ✕,✕,✕,✕, got %+v", allOffDOM)
+	if !allOffDOM.WarnVisible || allOffDOM.States != "✕,✕,✕,✕,✕" {
+		t.Fatalf("expected #tierAllOffWarn visible and states ✕,✕,✕,✕,✕, got %+v", allOffDOM)
 	}
 	if allOffDOM.ScanCandCnt != "0" || strings.Contains(allOffDOM.ScanTblText, "prev.free@gmail.com") {
 		t.Fatalf("expected prev.free@gmail.com hidden from Browser Scan when FREE toggled off, got %+v", allOffDOM)
@@ -4956,6 +5224,142 @@ func TestServer_StatusNeverBlocksOnSlowGetUserStatusRPC(t *testing.T) {
 		t.Fatalf("expected synthesized credits_status for linh25002@gmail.com while RPC slow, got %+v", payload.CreditsStatus)
 	}
 }
+
+func TestServer_PrimeTimersDual5hAndPreWarmSelector(t *testing.T) {
+	now := time.Now().UTC()
+	var mu sync.Mutex
+	var primedModels []string
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "aicode-consumers",
+				"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":generateContent"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			m, _ := body["model"].(string)
+			mu.Lock()
+			primedModels = append(primedModels, m)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{}})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			rst := now.Add(48 * time.Hour).Format(time.RFC3339)
+			fh := now.Add(4 * time.Hour).Format(time.RFC3339)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.99, "resetTime": rst, "description": "used"},
+							{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.99, "resetTime": fh, "description": "used"},
+						},
+					},
+					{
+						"displayName": "Claude and GPT models",
+						"buckets": []map[string]any{
+							{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.99, "resetTime": rst, "description": "used"},
+							{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.99, "resetTime": fh, "description": "used"},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"active.pro@example.com", "standby.pro@example.com"} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + em, RefreshToken: "rt-" + em,
+			Expiry: now.Add(time.Hour), Tier: "PRO", ProjectID: "aicode-consumers", Status: "on",
+		})
+	}
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), cloudSrv.URL)
+	wkRst := now.Add(48 * time.Hour).Format(time.RFC3339)
+	// Both accounts have Weekly anchored, 5h untouched ("") on BOTH Gemini & Claude!
+	for _, em := range []string{"active.pro@example.com", "standby.pro@example.com"} {
+		qs.Set(switcher.AccountQuota{
+			Email: em, Tier: "PRO", TierVerified: true, ProjectID: "aicode-consumers",
+			WeeklyFraction: 0.85, FiveHourFraction: 1.0, WeeklyReset: wkRst, FiveHourReset: "",
+			HasClaudeQuota: true, ClaudeWeeklyFraction: 0.50, ClaudeFiveHourFraction: 1.0, ClaudeWeeklyReset: wkRst, ClaudeFiveHourReset: "",
+		})
+	}
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		PrimeStepDelay:   time.Millisecond,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "active.pro@example.com", ActiveModelPool: "gemini"}
+		},
+	})
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	// 1. POST /api/switcher/config accepts pre_warm_5h_count=999 ("Tất cả") without clamping to 10
+	respCfg, err := http.Post(ts.URL+"/api/switcher/config", "application/json", strings.NewReader(`{"auto_prime_timers":false,"pre_warm_5h_count":999}`))
+	if err != nil || respCfg.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/config(999) failed: %v %v", respCfg, err)
+	}
+	var gotCfg switcher.Config
+	_ = json.NewDecoder(respCfg.Body).Decode(&gotCfg)
+	_ = respCfg.Body.Close()
+	if gotCfg.PreWarm5hCount != 999 {
+		t.Fatalf("expected PreWarm5hCount=999 preserved, got %d", gotCfg.PreWarm5hCount)
+	}
+
+	// 2. POST /api/switcher/prime-timers with {"pool":"both","include_active":true} warms BOTH Gemini & Claude 5h on active + standby!
+	respPrime, err := http.Post(ts.URL+"/api/switcher/prime-timers", "application/json", strings.NewReader(`{"pool":"both","include_active":true}`))
+	if err != nil || respPrime.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/switcher/prime-timers(both) failed: %v %v", respPrime, err)
+	}
+	var rep switcher.PrimeReport
+	_ = json.NewDecoder(respPrime.Body).Decode(&rep)
+	_ = respPrime.Body.Close()
+	if rep.PrimedGemini != 2 || rep.PrimedClaude != 2 || rep.PreWarmed5h != 4 {
+		t.Fatalf("expected 2 Gemini + 2 Claude 5h pre-warms (PreWarmed5h=4), got %+v", rep)
+	}
+
+	// 3. UI HTML exposes #cfgPreWarm5hCount selector (defaulting to 999 "Tất cả") and has ZERO manual prime button (#btnPrime5hNow removed!)
+	respUI, err := http.Get(ts.URL + "/")
+	if err != nil || respUI.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(respUI.Body)
+	_ = respUI.Body.Close()
+	html := buf.String()
+	for _, want := range []string{
+		`id="cfgPreWarm5hCount"`,
+		`<option value="999" selected>`,
+		`pre_warm_5h_count`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected UI HTML to contain %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		`id="btnPrime5hNow"`,
+		`primeTimersNow(`,
+		`Kích hoạt giờ 5h`,
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("expected manual 5h trigger %q to be removed (100%% automatic priming), still found in HTML", forbidden)
+		}
+	}
+}
+
 
 
 

@@ -448,6 +448,7 @@ func main() {
 	timelineDirs := guiwatch.DiscoverTimelineDirs(*repoRoot, stores...)
 	historyDirs := guiwatch.DiscoverActiveThreadHistoryDirs(*repoRoot, stores...)
 	cfgStore := switcher.NewConfigStore(filepath.Join(*repoRoot, "switcher_config.json"))
+	_, _ = cfgStore.EnsureRecommendedSplitDefault()
 	quotaStore := switcher.NewQuotaStore(filepath.Join(*repoRoot, "logs", "quota_log"), "")
 	continuityCoord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
 		HistoryDirs:         historyDirs,

@@ -21,8 +21,11 @@ import (
 
 func TestTierToggles_ConfigDefaultsLegacyAndAllOffPersistence(t *testing.T) {
 	def := switcher.DefaultConfig()
-	if !def.AllowUltra || !def.AllowPro || !def.AllowTrial || !def.AllowFree || !def.TiersConfigured {
-		t.Fatalf("expected DefaultConfig to enable all 4 tiers with TiersConfigured=true, got %+v", def)
+	if !def.AllowUltra || !def.AllowPro || !def.AllowPlus || !def.AllowTrial || !def.AllowFree || !def.TiersConfigured {
+		t.Fatalf("expected DefaultConfig to enable all 5 tiers (incl. PLUS) with TiersConfigured=true, got %+v", def)
+	}
+	if switcher.CanonicalTierGroup("PLUS") != switcher.TierGroupPlus {
+		t.Fatalf("expected CanonicalTierGroup(PLUS)=%q, got %q", switcher.TierGroupPlus, switcher.CanonicalTierGroup("PLUS"))
 	}
 	for _, tier := range []string{"ULTRA", "ENTERPRISE", "PRO", "PLUS", "STANDARD", "", "PRO_TRIAL", "TRIAL", "FREE"} {
 		if !def.IsTierEnabled(tier) {
@@ -45,7 +48,7 @@ func TestTierToggles_ConfigDefaultsLegacyAndAllOffPersistence(t *testing.T) {
 			onlyFreeCfg.IsTierEnabled("ULTRA"), onlyFreeCfg.IsTierEnabled("PRO"), onlyFreeCfg.IsTierEnabled("PRO_TRIAL"), onlyFreeCfg.IsTierEnabled("FREE"))
 	}
 
-	// Legacy JSON without allow_* fields inherits all 4 tiers enabled (including FREE!)
+	// Legacy JSON without allow_plus (even with tiers_configured=true) inherits AllowPlus=true!
 	cfgPath := filepath.Join(t.TempDir(), "switcher_config.json")
 	legacyJSON := `{"auto_switch_enabled":true,"quota_threshold":0.10,"weekly_quota_threshold":0.01,"prefer_ultra":true}`
 	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o600); err != nil {
@@ -53,14 +56,15 @@ func TestTierToggles_ConfigDefaultsLegacyAndAllOffPersistence(t *testing.T) {
 	}
 	cs := switcher.NewConfigStore(cfgPath)
 	loaded := cs.Get()
-	if !loaded.AllowUltra || !loaded.AllowPro || !loaded.AllowTrial || !loaded.AllowFree {
-		t.Fatalf("expected legacy config without allow_* fields to enable all 4 tiers, got %+v", loaded)
+	if !loaded.AllowUltra || !loaded.AllowPro || !loaded.AllowPlus || !loaded.AllowTrial || !loaded.AllowFree {
+		t.Fatalf("expected legacy config without allow_* fields to enable all 5 tiers, got %+v", loaded)
 	}
 
-	// Explicitly turning ALL 4 tiers OFF must persist and reload as all-false (never reset back to all-true!)
+	// Explicitly turning ALL 5 tiers OFF must persist and reload as all-false (never reset back to all-true!)
 	allOff, err := cs.Modify(func(cur switcher.Config) switcher.Config {
 		cur.AllowUltra = false
 		cur.AllowPro = false
+		cur.AllowPlus = false
 		cur.AllowTrial = false
 		cur.AllowFree = false
 		cur.TiersConfigured = true
@@ -69,13 +73,13 @@ func TestTierToggles_ConfigDefaultsLegacyAndAllOffPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Modify all tiers off failed: %v", err)
 	}
-	for _, tier := range []string{"ULTRA", "PRO", "PRO_TRIAL", "FREE"} {
+	for _, tier := range []string{"ULTRA", "PRO", "PLUS", "PRO_TRIAL", "FREE"} {
 		if allOff.IsTierEnabled(tier) {
 			t.Fatalf("expected allOff.IsTierEnabled(%q)=false", tier)
 		}
 	}
 	reloadedAllOff := switcher.NewConfigStore(cfgPath).Get()
-	for _, tier := range []string{"ULTRA", "PRO", "PRO_TRIAL", "FREE"} {
+	for _, tier := range []string{"ULTRA", "PRO", "PLUS", "PRO_TRIAL", "FREE"} {
 		if reloadedAllOff.IsTierEnabled(tier) {
 			t.Fatalf("expected reloadedAllOff.IsTierEnabled(%q)=false, got %+v", tier, reloadedAllOff)
 		}

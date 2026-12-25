@@ -1006,3 +1006,137 @@ func TestLoadCodeAssistDoneCallback_FiresOnlyOnLoadCodeAssistAfterCatalogInFligh
 
 
 
+
+func TestSplitPoolRouting_ClaudeAndGeminiUseIndependentSlotsAndFailover(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		raw, _ := io.ReadAll(r.Body)
+		model := ""
+		var env map[string]any
+		if json.Unmarshal(raw, &env) == nil {
+			model, _ = env["model"].(string)
+		}
+		mu.Lock()
+		calls = append(calls, strings.TrimPrefix(auth, "Bearer ")+"|"+model+"|"+r.URL.Path)
+		mu.Unlock()
+		if auth == "Bearer tok-claude-dead" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":429,"message":"quota"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"ok\":true}\n\n"))
+	}))
+	defer upstream.Close()
+
+	var split atomic.Bool
+	split.Store(true)
+	var primaryFailovers, poolFailovers atomic.Int32
+	p := ccpaproxy.New(ccpaproxy.Config{
+		UpstreamBaseURL:  upstream.URL,
+		SplitPoolRouting: func() bool { return split.Load() },
+		ClassifyRequestPool: func(modelID string) string {
+			if strings.Contains(strings.ToLower(modelID), "claude") {
+				return ccpaproxy.PoolClaude
+			}
+			return "gemini"
+		},
+		FailoverAccount: func(_ context.Context, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
+			primaryFailovers.Add(1)
+			return ccpaproxy.TargetAccount{}, false
+		},
+		FailoverPoolAccount: func(_ context.Context, pool string, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
+			poolFailovers.Add(1)
+			if pool != ccpaproxy.PoolClaude {
+				t.Errorf("expected pool failover for claude slot, got %q", pool)
+			}
+			return ccpaproxy.TargetAccount{Email: "claude-backup@example.com", AccessToken: "tok-claude-backup", ProjectID: "aicode-consumers", Expiry: time.Now().Add(time.Hour)}, true
+		},
+		ValidatePoolTarget: func(_ context.Context, pool string, target ccpaproxy.TargetAccount, modelID string) (string, bool) {
+			// Primary (gemini-only) account must NOT be used for Claude in split mode
+			if target.Email == "gemini-main@example.com" {
+				return "split_no_claude:" + modelID, false
+			}
+			return "", true
+		},
+	})
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	p.SetTarget(ccpaproxy.TargetAccount{Email: "gemini-main@example.com", AccessToken: "tok-gemini-main", ProjectID: "aicode-consumers", Expiry: time.Now().Add(time.Hour)})
+
+	post := func(model string) (int, string) {
+		resp, err := http.Post(srv.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse", "application/json",
+			strings.NewReader(`{"project":"x","model":"`+model+`","request":{"contents":[]}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(b)
+	}
+
+	// 1. Lazy seeding: first Claude request falls back to primary, validation rejects -> pool failover fills Claude slot only
+	if code, _ := post("claude-opus-5-5-high"); code != http.StatusOK {
+		t.Fatalf("expected Claude request 200 via claude slot, got %d", code)
+	}
+	if cur, _ := p.CurrentTarget(); cur.Email != "gemini-main@example.com" {
+		t.Fatalf("expected primary slot untouched by Claude failover, got %+v", cur)
+	}
+	if ct, ok := p.CurrentPoolTarget(ccpaproxy.PoolClaude); !ok || ct.Email != "claude-backup@example.com" {
+		t.Fatalf("expected claude slot = claude-backup@example.com, got %+v ok=%v", ct, ok)
+	}
+
+	// 2. Gemini request keeps using primary slot; Claude request uses claude slot (parallel independent)
+	_, _ = post("gemini-4-neon-high")
+	_, _ = post("claude-sonnet-5-5-high")
+	mu.Lock()
+	got := append([]string(nil), calls...)
+	mu.Unlock()
+	want := []string{
+		"tok-claude-backup|claude-opus-5-5-high|/v1internal:streamGenerateContent",
+		"tok-gemini-main|gemini-4-neon-high|/v1internal:streamGenerateContent",
+		"tok-claude-backup|claude-sonnet-5-5-high|/v1internal:streamGenerateContent",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("unexpected routing:\n got=%v\nwant=%v", got, want)
+	}
+	if primaryFailovers.Load() != 0 {
+		t.Fatalf("expected 0 primary failovers, got %d", primaryFailovers.Load())
+	}
+	st := p.SnapshotStats()
+	if st.TargetEmail != "gemini-main@example.com" || st.ClaudeTargetEmail != "claude-backup@example.com" {
+		t.Fatalf("expected stats to expose both slots, got %+v", st)
+	}
+
+	// 3. Upstream 429 on Claude slot rotates ONLY the Claude slot
+	p.SetPoolTarget(ccpaproxy.PoolClaude, ccpaproxy.TargetAccount{Email: "claude-dead@example.com", AccessToken: "tok-claude-dead", ProjectID: "aicode-consumers", Expiry: time.Now().Add(time.Hour)})
+	if code, _ := post("claude-opus-5-5-high"); code != http.StatusOK {
+		t.Fatalf("expected 429 on claude slot to be rescued via pool failover, got %d", code)
+	}
+	if ct, _ := p.CurrentPoolTarget(ccpaproxy.PoolClaude); ct.Email != "claude-backup@example.com" {
+		t.Fatalf("expected claude slot rotated to backup after 429, got %+v", ct)
+	}
+	if cur, _ := p.CurrentTarget(); cur.Email != "gemini-main@example.com" {
+		t.Fatalf("expected primary slot still untouched after claude 429, got %+v", cur)
+	}
+
+	// 4. Disabling split clears the Claude slot and routes Claude through primary again (legacy single-slot behaviour)
+	split.Store(false)
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	_, _ = post("claude-opus-5-5-high")
+	if _, ok := p.CurrentPoolTarget(ccpaproxy.PoolClaude); ok {
+		t.Fatal("expected claude slot cleared when split routing disabled")
+	}
+	mu.Lock()
+	gotLegacy := append([]string(nil), calls...)
+	mu.Unlock()
+	if len(gotLegacy) != 1 || !strings.HasPrefix(gotLegacy[0], "tok-gemini-main|claude-opus-5-5-high") {
+		t.Fatalf("expected Claude request on primary when split disabled, got %v", gotLegacy)
+	}
+}

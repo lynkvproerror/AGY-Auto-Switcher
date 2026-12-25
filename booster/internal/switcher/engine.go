@@ -75,6 +75,7 @@ type EngineStatus struct {
 	LastSwitchedAt   time.Time     `json:"last_switched_at,omitempty"`
 	Config           Config        `json:"config"`
 	Accounts         []Candidate   `json:"accounts"`
+	PoolTotals       PoolTotals    `json:"pool_totals"`
 	Events           []SwitchEvent `json:"events"`
 }
 
@@ -174,6 +175,8 @@ type Engine struct {
 	boundHubPIDs          map[uint32]string
 	proxyActiveEmail      string
 	pendingWinCredCommit  bool
+	geminiStepNano        atomic.Int64
+	claudeStepNano        atomic.Int64
 	pendingStepIdleRebind       atomic.Bool
 	hotSwapInFlight             atomic.Bool
 	uiSyncRelockSeq             atomic.Uint64
@@ -185,8 +188,9 @@ type Engine struct {
 	lastPostLoadCARelockNano    atomic.Int64
 	logDriftMu                  sync.Mutex
 	logDriftOffsets       map[string]int64
-	settlementMu          sync.Mutex
-	settlementSeq         map[string]uint64
+	settlementMu             sync.Mutex
+	settlementSeq            map[string]uint64
+	settlementFirstPendingAt map[string]time.Time
 	lastAuthValidCheck    time.Time
 	lastFailedCommitAt    time.Time
 	lastKnownSummary      *idlegate.UserQuotaCreditsSummary
@@ -315,8 +319,9 @@ func NewEngine(deps EngineDeps) *Engine {
 		lastFastQuotaAt:       make(map[string]time.Time),
 		lastFastDoneAt:        make(map[string]time.Time),
 		quotaNotifyCh:         make(chan struct{}, 1),
-		logDriftOffsets:       make(map[string]int64),
-		settlementSeq:         make(map[string]uint64),
+		logDriftOffsets:          make(map[string]int64),
+		settlementSeq:            make(map[string]uint64),
+		settlementFirstPendingAt: make(map[string]time.Time),
 	}
 	if eng.cloudCodeProxy != nil {
 		eng.cloudCodeProxy.SetOnStepIdle(eng.flushPendingStepIdleRebind)
@@ -571,13 +576,21 @@ func (e *Engine) StatusAndActiveSummaryBounded(maxSummaryWait time.Duration) (En
 			}
 		}
 	}
-	effectivePool := ResolveEffectivePool(cfg.QuotaPoolMode, activeModelPool)
+	effectivePool := e.ResolveRuntimeEffectivePool(cfg, activeModelPool)
 
 	var healthSnap map[string]vault.TokenHealth
 	if e.deps.Health != nil {
 		healthSnap = e.deps.Health.Snapshot()
 	}
-	views := BuildAccountViewsForPool(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, cfg, activeModelPool)
+	evalCfg := cfg
+	if normalizePoolMode(cfg.QuotaPoolMode) == PoolModeAuto {
+		evalCfg.QuotaPoolMode = effectivePool
+	}
+	views := BuildAccountViewsForPool(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, evalCfg, activeModelPool)
+	if cfg.QuotaPoolMode == PoolModeSplit {
+		effectivePool = PoolModeSplit
+		views = e.splitAccountViews(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, cfg, activeModelPool)
+	}
 
 	pActive, pStats := e.proxyTelemetrySnapshot()
 	e.stateMu.RLock()
@@ -600,6 +613,7 @@ func (e *Engine) StatusAndActiveSummaryBounded(maxSummaryWait time.Duration) (En
 		LastSwitchedAt:   e.lastSwitchedAt,
 		Config:           cfg,
 		Accounts:         views,
+		PoolTotals:       ComputePoolTotals(views),
 		Events:           append([]SwitchEvent(nil), e.events...),
 	}
 	e.stateMu.RUnlock()
@@ -608,7 +622,8 @@ func (e *Engine) StatusAndActiveSummaryBounded(maxSummaryWait time.Duration) (En
 
 // ManualSwitchOptions customizes manual account switch execution.
 type ManualSwitchOptions struct {
-	Force bool `json:"force,omitempty"`
+	Force bool   `json:"force,omitempty"`
+	Pool  string `json:"pool,omitempty"`
 }
 
 func isLiveRPCTurnBusy(gst idlegate.GateStatus) bool {
@@ -926,7 +941,23 @@ func (e *Engine) SwitchManual(ctx context.Context, targetEmail string) (SwitchRe
 }
 
 // SwitchManualWithOptions switches manually to targetEmail, waiting for live RPC active turns unless opts.Force is true.
+// In split-pool mode:
+//   - opts.Pool == "claude" rotates ONLY the dedicated Claude·GPT proxy slot in 0ms without touching the IDE session;
+//   - opts.Pool == "gemini" switches ONLY the IDE/Gemini account while keeping/anchoring the Claude·GPT stream;
+//   - opts.Pool == "" converges Claude onto res.ToEmail when res.ToEmail is Claude-capable, and preserves any healthy
+//     Claude·GPT slot when res.ToEmail cannot serve Claude (e.g. FREE / TRIAL / Claude-exhausted).
 func (e *Engine) SwitchManualWithOptions(ctx context.Context, targetEmail string, opts ManualSwitchOptions) (SwitchResult, error) {
+	if strings.EqualFold(strings.TrimSpace(opts.Pool), PoolModeClaude) && e.deps.Config != nil && e.deps.Config.Get().QuotaPoolMode == PoolModeSplit {
+		return e.SwitchClaudePoolManual(ctx, targetEmail)
+	}
+	res, err := e.switchManualWithOptionsInner(ctx, targetEmail, opts)
+	if err == nil && strings.TrimSpace(res.ToEmail) != "" && e.deps.Config != nil && e.deps.Config.Get().QuotaPoolMode == PoolModeSplit {
+		e.reconcileSplitClaudeSlotAfterPrimarySwitch(ctx, res.FromEmail, res.ToEmail, opts.Pool)
+	}
+	return res, err
+}
+
+func (e *Engine) switchManualWithOptionsInner(ctx context.Context, targetEmail string, opts ManualSwitchOptions) (SwitchResult, error) {
 	target := strings.ToLower(strings.TrimSpace(targetEmail))
 	if err := e.validateManualTargetAccount(target); err != nil {
 		return SwitchResult{}, err
@@ -947,7 +978,11 @@ func (e *Engine) SwitchManualWithOptions(ctx context.Context, targetEmail string
 
 	pendingTarget := target
 	if pendingTarget == "" {
-		if ranked, rErr := e.rankCandidates(preActive, prePool); rErr == nil {
+		ranked, rErr := e.manualPickRanking(preActive, prePool, opts.Pool)
+		if rErr != nil && strings.EqualFold(strings.TrimSpace(opts.Pool), PoolModeBoth) && e.deps.Config != nil && e.deps.Config.Get().QuotaPoolMode == PoolModeSplit {
+			ranked, rErr = e.manualPickRanking(preActive, prePool, PoolModeGemini)
+		}
+		if rErr == nil {
 			for _, cand := range ranked {
 				if cand.Eligible {
 					pendingTarget = strings.ToLower(strings.TrimSpace(cand.Email))
@@ -993,7 +1028,7 @@ func (e *Engine) SwitchManualWithOptions(ctx context.Context, targetEmail string
 	}
 
 	if target == "" {
-		cred, err := e.selectAndPrepareCandidate(ctx, activeEmail, activePool)
+		cred, err := e.selectAndPrepareManualCandidate(ctx, activeEmail, activePool, opts.Pool)
 		if err != nil {
 			e.setState(StateIdle, "Không tìm thấy tài khoản dự phòng hợp lệ", err.Error())
 			return SwitchResult{}, err
@@ -1013,6 +1048,10 @@ func (e *Engine) SwitchManualWithOptions(ctx context.Context, targetEmail string
 // and otherwise queues the manual switch in a detached background goroutine (bounded by MaxBusyActiveTurnHardCap = 2h)
 // returning queued=true in <150ms so UI callers never freeze during multi-agent WAITING_IDLE periods.
 func (e *Engine) QueueOrExecuteManualSwitch(ctx context.Context, targetEmail string, opts ManualSwitchOptions, fastGrace time.Duration) (SwitchResult, bool, error) {
+	if strings.EqualFold(strings.TrimSpace(opts.Pool), PoolModeClaude) && e.deps.Config != nil && e.deps.Config.Get().QuotaPoolMode == PoolModeSplit {
+		res, err := e.SwitchClaudePoolManual(ctx, targetEmail)
+		return res, false, err
+	}
 	target := strings.ToLower(strings.TrimSpace(targetEmail))
 	if err := e.validateManualTargetAccount(target); err != nil {
 		return SwitchResult{}, false, err
@@ -1024,7 +1063,10 @@ func (e *Engine) QueueOrExecuteManualSwitch(ctx context.Context, targetEmail str
 	}
 	previewTarget := target
 	if previewTarget == "" {
-		ranked, rErr := e.rankCandidates(preActive, prePool)
+		ranked, rErr := e.manualPickRanking(preActive, prePool, opts.Pool)
+		if rErr != nil && strings.EqualFold(strings.TrimSpace(opts.Pool), PoolModeBoth) && e.deps.Config != nil && e.deps.Config.Get().QuotaPoolMode == PoolModeSplit {
+			ranked, rErr = e.manualPickRanking(preActive, prePool, PoolModeGemini)
+		}
 		hasUsable := false
 		if rErr == nil {
 			for _, cand := range ranked {
@@ -1118,14 +1160,20 @@ func (e *Engine) GetAccountQuota(email string) (AccountQuota, bool) {
 	return e.deps.Quotas.Get(email)
 }
 
-// RemoveAccountQuota removes an account's cached quota entry from RAM and persists the pruned matrix to disk.
+// RemoveAccountQuota removes an account's cached quota entry from RAM, persists the pruned matrix to disk,
+// and immediately evacuates the split-mode Claude·GPT proxy slot if the deleted account was holding it.
 func (e *Engine) RemoveAccountQuota(email string) {
-	if e == nil || e.deps.Quotas == nil {
+	if e == nil {
 		return
 	}
-	if e.deps.Quotas.Delete(email) {
-		_ = e.deps.Quotas.SaveToDisk()
+	if e.deps.Quotas != nil {
+		if e.deps.Quotas.Delete(email) {
+			_ = e.deps.Quotas.SaveToDisk()
+		}
 	}
+	evCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_, _ = e.EvacuateSplitClaudeSlotIfInvalid(evCtx, "account_deleted")
 }
 
 func (e *Engine) resolveAccountTier(email string) string {
@@ -1601,6 +1649,10 @@ func (e *Engine) currentActiveContext() (string, string) {
 }
 
 func (e *Engine) rankCandidates(activeEmail string, activePool string, extraRequiredModels ...string) ([]Candidate, error) {
+	return e.rankCandidatesWithConfig(e.deps.Config.Get(), activeEmail, activePool, extraRequiredModels...)
+}
+
+func (e *Engine) rankCandidatesWithConfig(cfg Config, activeEmail string, activePool string, extraRequiredModels ...string) ([]Candidate, error) {
 	if e.deps.Store == nil {
 		return nil, errors.New("chưa cấu hình kho tài khoản")
 	}
@@ -1621,9 +1673,12 @@ func (e *Engine) rankCandidates(activeEmail string, activePool string, extraRequ
 			reqModels = append(reqModels, m)
 		}
 	}
+	evalCfg := cfg
+	if normalizePoolMode(cfg.QuotaPoolMode) == PoolModeAuto {
+		evalCfg.QuotaPoolMode = e.ResolveRuntimeEffectivePool(cfg, activePool)
+	}
 	qSnap := e.deps.Quotas.Snapshot()
-	cfg := e.deps.Config.Get()
-	ranked := RankCandidatesForPoolAndModels(creds, qSnap, healthSnap, activeEmail, cfg, activePool, reqModels)
+	ranked := RankCandidatesForPoolAndModels(creds, qSnap, healthSnap, activeEmail, evalCfg, activePool, reqModels)
 	if len(ranked) == 0 {
 		return nil, errors.New("không có tài khoản dự phòng nào đang BẬT và hợp lệ")
 	}
@@ -1639,7 +1694,7 @@ func (e *Engine) rankCandidates(activeEmail string, activePool string, extraRequ
 	if (e.deps.IdleGate == nil || agentBusy) && e.deps.QueryMaxContextTokens != nil {
 		maxCtxTokens = e.deps.QueryMaxContextTokens()
 	}
-	ranked = FilterCandidatesAboveRuntimeExitForModels(ranked, qSnap, cfg, activePool, reqModels, activeAgents, activeSubs, maxCtxTokens, time.Now().UTC())
+	ranked = FilterCandidatesAboveRuntimeExitForModels(ranked, qSnap, evalCfg, activePool, reqModels, activeAgents, activeSubs, maxCtxTokens, time.Now().UTC())
 	return ranked, nil
 }
 
@@ -2018,6 +2073,9 @@ func (e *Engine) executePreparedSwitchLockedWithOptions(ctx context.Context, fro
 
 	// Automatically pre-warm any newly promoted Top-N standby 5h candidate in the background
 	e.TriggerAutoPrimeAsync()
+	if mode == "auto" {
+		e.reconcileSplitClaudeSlotAfterAutoPrimarySwitch(ctx, fromEmail, targetEmail)
+	}
 
 	return SwitchResult{
 		FromEmail:          fromEmail,
@@ -2411,8 +2469,7 @@ func (e *Engine) RefreshExpiredResetBuckets(ctx context.Context) int {
 		if ctx.Err() != nil {
 			break
 		}
-		cred, err := e.deps.Store.GetAccountCredential(email)
-		if err != nil || strings.EqualFold(cred.Status, "off") {
+		if _, err := e.deps.Store.GetAccountCredential(email); err != nil {
 			continue
 		}
 		e.resetRefreshMu.Lock()
@@ -3514,11 +3571,13 @@ func (e *Engine) Run(ctx context.Context) {
 		}
 	}()
 
-	ticker := time.NewTicker(1500 * time.Millisecond)
+	ticker := time.NewTicker(750 * time.Millisecond)
 	defer ticker.Stop()
 
 	var lastActiveQuotaPoll time.Time
 	var lastActivePollEmail string
+	var lastSplitClaudeQuotaPoll time.Time
+	var lastSplitClaudePollEmail string
 	var lastExpiredBucketCheck time.Time
 	var lastLeaseMaintainCheck time.Time
 	var lastPreemptCheck time.Time
@@ -3756,13 +3815,19 @@ func (e *Engine) Run(ctx context.Context) {
 				agentBusy = gst.ActiveAgentCount > 0 || gst.ActiveSubagentCount > 0 || gst.ActiveTurnCount > 0
 				gateBusy = agentBusy || len(activeRanPIDs) > 0 || (gst.Enabled && (gst.Busy || gst.GateLocked) && !quotaStalled)
 			}
+			inFlightSteps := e.inFlightProxyStepCount()
+			if inFlightSteps > 0 {
+				agentBusy = true
+				gateBusy = true
+			}
+			cadence := ComputeConcurrencyRefreshCadence(activeAgents, activeSubs, inFlightSteps)
 			justFinishedTurn := wasGateBusy && !gateBusy
 			wasGateBusy = gateBusy
 
 			didSyncQuotaRefresh := false
 			// Immediately refresh active account's Cloud Code 5h + Weekly buckets on the very first tick after an active
 			// turn finishes so <10% post-turn quota triggers an auto-switch in <1.5s instead of waiting 25s.
-			if justFinishedTurn && !quotaStalled && time.Since(lastActiveQuotaPoll) >= 1200*time.Millisecond {
+			if justFinishedTurn && !quotaStalled && time.Since(lastActiveQuotaPoll) >= cadence.DoneStepMinInterval {
 				lastActivePollEmail = sum.Email
 				lastActiveQuotaPoll = time.Now()
 				qCtx, cancelQ := context.WithTimeout(ctx, 4*time.Second)
@@ -3771,15 +3836,15 @@ func (e *Engine) Run(ctx context.Context) {
 				didSyncQuotaRefresh = true
 			}
 
-			// Poll Cloud Code Weekly + 5h buckets for ONLY the active account every 2.5s when an agent turn is actively
-			// burning tokens (25s otherwise, avoiding 24/7 rapid polling when only idle child shells hold GateLocked).
+			// Poll Cloud Code Weekly + 5h buckets for the active account at a concurrency-scaled interval when agents/subagents
+			// are actively burning tokens (2.4s for 1 agent down to 600ms for >=5 concurrent agents/subagents; 25s when idle).
 			activePollInterval := 25 * time.Second
 			if agentBusy {
-				activePollInterval = 2500 * time.Millisecond
+				activePollInterval = cadence.ActivePollInterval
 			}
 			preQ, hasPreQ := e.deps.Quotas.Get(sum.Email)
 			hasHydratedBuckets := hasPreQ && !preQ.FromLiveSummaryOnly && (preQ.ProjectID != "" || preQ.WeeklyReset != "" || preQ.FiveHourReset != "" || preQ.ClaudeWeeklyReset != "" || preQ.ClaudeFiveHourReset != "")
-			if !hasHydratedBuckets {
+			if !hasHydratedBuckets && activePollInterval > 5*time.Second {
 				activePollInterval = 5 * time.Second
 			}
 			if !strings.EqualFold(lastActivePollEmail, sum.Email) || time.Since(lastActiveQuotaPoll) >= activePollInterval {
@@ -3797,6 +3862,30 @@ func (e *Engine) Run(ctx context.Context) {
 						defer cancelQ()
 						_, _ = e.RefreshQuotas(qCtx, activeEmailCopy)
 					}()
+				}
+			}
+
+			// In split mode, also poll the dedicated parallel Claude·GPT slot account at the same concurrency-scaled
+			// cadence whenever Claude traffic is active so ProactiveRotateSplitClaudeSlotIfNeeded observes sub-second burn.
+			if cfg.QuotaPoolMode == PoolModeSplit {
+				_, clRecentPoll := e.RecentPoolActivity(poolActivityWindow)
+				_, pStatsPoll := e.proxyTelemetrySnapshot()
+				clSlotEmail := strings.ToLower(strings.TrimSpace(pStatsPoll.ClaudeTargetEmail))
+				if clRecentPoll && clSlotEmail != "" && !strings.EqualFold(clSlotEmail, sum.Email) {
+					clPollInterval := 25 * time.Second
+					if agentBusy {
+						clPollInterval = cadence.ActivePollInterval
+					}
+					if !strings.EqualFold(lastSplitClaudePollEmail, clSlotEmail) || time.Since(lastSplitClaudeQuotaPoll) >= clPollInterval {
+						lastSplitClaudePollEmail = clSlotEmail
+						lastSplitClaudeQuotaPoll = time.Now()
+						clCopy := clSlotEmail
+						go func() {
+							qCtx, cancelQ := context.WithTimeout(ctx, 10*time.Second)
+							defer cancelQ()
+							_, _ = e.RefreshQuotas(qCtx, clCopy)
+						}()
+					}
 				}
 			}
 
@@ -3821,13 +3910,19 @@ func (e *Engine) Run(ctx context.Context) {
 				continue
 			}
 
+			if cfg.QuotaPoolMode == PoolModeSplit {
+				pCtx, cancelP := context.WithTimeout(ctx, 8*time.Second)
+				_, _ = e.ProactiveRotateSplitClaudeSlotIfNeeded(pCtx)
+				cancelP()
+			}
+
 			e.stateMu.RLock()
 			lastSw := e.lastSwitchedAt
 			e.stateMu.RUnlock()
 			switchCooldown := 30 * time.Second
 			if gateBusy || quotaStalled {
 				if e.canUsePerStepProxy(ctx) {
-					switchCooldown = 3 * time.Second
+					switchCooldown = cadence.ProxySwitchCooldown
 				} else {
 					switchCooldown = 12 * time.Second
 				}
@@ -3840,8 +3935,20 @@ func (e *Engine) Run(ctx context.Context) {
 			if (e.deps.IdleGate == nil || agentBusy) && e.deps.QueryMaxContextTokens != nil {
 				maxCtxTokens = e.deps.QueryMaxContextTokens()
 			}
+			evalCfg := cfg
+			if normalizePoolMode(cfg.QuotaPoolMode) == PoolModeAuto {
+				evalCfg.QuotaPoolMode = e.ResolveRuntimeEffectivePool(cfg, sum.ActiveModelPool)
+			}
 			accQuota, hasQuota := e.deps.Quotas.Get(sum.Email)
-			_, reason := EvaluateAutoSwitchTriggerWithContext(sum, accQuota, hasQuota, cfg, quotaStalled, activeAgents, activeSubs, maxCtxTokens)
+			_, reason := EvaluateAutoSwitchTriggerWithContext(sum, accQuota, hasQuota, evalCfg, quotaStalled, activeAgents, activeSubs, maxCtxTokens)
+			gemRecent, _ := e.RecentPoolActivity(poolActivityWindow)
+			splitGate := SplitPrimaryTriggerAllowed(cfg.QuotaPoolMode, gemRecent, false)
+			if reason != "" && !SplitPrimaryTriggerAllowed(cfg.QuotaPoolMode, gemRecent, quotaStalled) {
+				// Split mode with no recent Gemini steps: the primary slot only serves Gemini traffic, so never yank the
+				// (possibly manually chosen) account away for Gemini quota nobody is using. Pre-gen failover still rescues
+				// the very first Gemini request instantly if Gemini usage resumes.
+				reason = ""
+			}
 			if reason == "" && e.deps.Health != nil {
 				if th, okH := e.deps.Health.Snapshot()[strings.ToLower(strings.TrimSpace(sum.Email))]; okH && strings.EqualFold(th.Status, "revoked") {
 					reason = "token_revoked_auto_rescue"
@@ -3880,7 +3987,7 @@ func (e *Engine) Run(ctx context.Context) {
 			clearDeferredStatusIfIdle()
 			busyDefer = BusyDeferralState{}
 
-			if !gateBusy && cfg.PreferUltra && time.Since(lastUltraCheck) >= 12*time.Second {
+			if !gateBusy && splitGate && cfg.PreferUltra && time.Since(lastUltraCheck) >= 12*time.Second {
 				lastUltraCheck = time.Now()
 				if _, okUltra := e.FindProactiveUltraCandidate(sum.Email, sum.ActiveModelPool, accQuota, activeAgents, activeSubs, maxCtxTokens); okUltra {
 					go func() {
@@ -3892,7 +3999,7 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 			}
 
-			if !gateBusy && (lastSw.IsZero() || time.Since(lastSw) >= 5*time.Minute) && time.Since(lastPreemptCheck) >= 3*time.Minute {
+			if !gateBusy && splitGate && (lastSw.IsZero() || time.Since(lastSw) >= 5*time.Minute) && time.Since(lastPreemptCheck) >= 3*time.Minute {
 				lastPreemptCheck = time.Now()
 				if rescueCand, ok := e.FindProactiveLastMileRescueCandidate(sum.Email, sum.ActiveModelPool, accQuota, time.Now().UTC()); ok {
 					rescueReason := fmt.Sprintf("cứu hộ quota sắp reset tuần (<6h) trên %s", rescueCand.Email)
@@ -4478,6 +4585,14 @@ func (e *Engine) AttachNewCloudCodeProxy(upstreamBaseURL string) *ccpaproxy.Prox
 		OnStepIdle:           e.flushPendingStepIdleRebind,
 		OnGenerationStep:     e.handleProxyGenerationStep,
 		OnLoadCodeAssistDone: e.handleProxyLoadCodeAssistDone,
+		SplitPoolRouting: func() bool {
+			return e.deps.Config != nil && e.deps.Config.Get().QuotaPoolMode == PoolModeSplit
+		},
+		ClassifyRequestPool: func(modelID string) string {
+			return inferPoolFromRequestModel(modelID, "")
+		},
+		FailoverPoolAccount: e.handleProxyPoolFailover,
+		ValidatePoolTarget:  e.validateProxyPoolTarget,
 		OnActivity: func() {
 			e.proxyMu.Lock()
 			url := e.proxyEndpointURL
@@ -4509,7 +4624,11 @@ func (e *Engine) validateProxyTargetBeforeGeneration(target ccpaproxy.TargetAcco
 		return base
 	}
 	if e.deps.Store != nil {
-		if cred, err := e.deps.Store.GetAccountCredential(em); err == nil && strings.EqualFold(strings.TrimSpace(cred.Status), "off") {
+		cred, err := e.deps.Store.GetAccountCredential(em)
+		if err != nil {
+			return withModel("pre_gen_account_deleted"), false
+		}
+		if strings.EqualFold(strings.TrimSpace(cred.Status), "off") {
 			return withModel("pre_gen_account_off"), false
 		}
 	}
@@ -4532,16 +4651,31 @@ func (e *Engine) validateProxyTargetBeforeGeneration(target ccpaproxy.TargetAcco
 	}
 	_, activePool := e.currentActiveContext()
 	effectivePool := inferPoolFromRequestModel(modelID, activePool)
+	cfg := DefaultConfig()
+	if e.deps.Config != nil {
+		cfg = e.deps.Config.Get()
+	}
+	_, _, _, totalLoad := e.currentConcurrencyLoad()
+	nowUTC := time.Now().UTC()
+
 	if strings.EqualFold(effectivePool, PoolModeClaude) {
 		hydrated := !q.FromLiveSummaryOnly && (q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "" || q.ProjectID != "")
 		if hydrated && q.HasClaudeQuota && (q.ClaudeWeeklyFraction <= 0 || q.ClaudeFiveHourFraction <= 0) {
 			return withModel("pre_gen_claude_zero"), false
+		}
+		if hydrated && cfg.AutoSwitchEnabled && totalLoad >= 2 && isPoolAtOrBelowBurstThreshold(q, cfg, PoolModeClaude, nowUTC) &&
+			e.hasHealthyBackupAbovePoolThreshold(em, cfg, PoolModeClaude, modelID) {
+			return withModel("pre_gen_claude_burst_threshold"), false
 		}
 		return "", true
 	}
 	hydrated := !q.FromLiveSummaryOnly && (q.WeeklyReset != "" || q.FiveHourReset != "" || q.ProjectID != "")
 	if hydrated && (q.WeeklyFraction <= 0 || q.FiveHourFraction <= 0) {
 		return withModel("pre_gen_gemini_zero"), false
+	}
+	if hydrated && cfg.AutoSwitchEnabled && totalLoad >= 2 && isPoolAtOrBelowBurstThreshold(q, cfg, PoolModeGemini, nowUTC) &&
+		e.hasHealthyBackupAbovePoolThreshold(em, cfg, PoolModeGemini, modelID) {
+		return withModel("pre_gen_gemini_burst_threshold"), false
 	}
 	return "", true
 }
@@ -4566,14 +4700,9 @@ func inferPoolFromRequestModel(modelID string, fallbackPool string) string {
 	return fallbackPool
 }
 
-func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
-	failedNorm := strings.ToLower(strings.TrimSpace(failedEmail))
-	if statusCode == http.StatusTooManyRequests && e.deps.Config != nil && !e.deps.Config.Get().AutoSwitchEnabled {
-		return ccpaproxy.TargetAccount{}, false
-	}
-	baseReason, reqModelID := splitFailoverReasonAndModel(reason)
-	_, activePool := e.currentActiveContext()
-	effectivePool := inferPoolFromRequestModel(reqModelID, activePool)
+// recordProxyStepFailure applies quota / health bookkeeping for a failed proxy step (401 revoked token,
+// 429 exhausted pool window, 403 forbidden, 404 unsupported model) on failedNorm for effectivePool.
+func (e *Engine) recordProxyStepFailure(failedNorm string, statusCode int, effectivePool string, reqModelID string) {
 	if statusCode == http.StatusUnauthorized && e.deps.Health != nil && failedNorm != "" {
 		e.deps.Health.RecordOutcome(failedNorm, time.Now(), true, &oauthflow.TokenRefreshError{
 			Revoked: true,
@@ -4593,6 +4722,11 @@ func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string
 				if prevQ.ClaudeWeeklyFraction <= wkZeroCut {
 					prevQ.ClaudeWeeklyFraction = 0
 				}
+			} else if IsFreeWeeklyOnlyGemini(prevQ.Tier, prevQ.WeeklyFraction, prevQ.FiveHourFraction, prevQ.FiveHourReset) {
+				// Weekly-only FREE / PLUS accounts have no 5h bucket — keep WeeklyFraction and FiveHourFraction locked together!
+				prevQ.WeeklyFraction = 0
+				prevQ.FiveHourFraction = 0
+				prevQ.FiveHourReset = ""
 			} else {
 				prevQ.FiveHourFraction = 0
 				if prevQ.WeeklyFraction <= wkZeroCut {
@@ -4632,7 +4766,29 @@ func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string
 	if statusCode == http.StatusNotFound && reqModelID != "" && e.deps.Quotas != nil && failedNorm != "" {
 		e.deps.Quotas.RecordUnsupportedModel(failedNorm, reqModelID)
 	}
-	cred, err := e.selectAndPrepareCandidate(ctx, failedNorm, effectivePool, reqModelID)
+}
+
+func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
+	failedNorm := strings.ToLower(strings.TrimSpace(failedEmail))
+	if statusCode == http.StatusTooManyRequests && e.deps.Config != nil && !e.deps.Config.Get().AutoSwitchEnabled {
+		return ccpaproxy.TargetAccount{}, false
+	}
+	baseReason, reqModelID := splitFailoverReasonAndModel(reason)
+	_, activePool := e.currentActiveContext()
+	effectivePool := inferPoolFromRequestModel(reqModelID, activePool)
+	if !strings.HasSuffix(baseReason, "_threshold") {
+		// Real upstream / zero-quota failures update quota bookkeeping; proactive burst threshold handoffs preserve remaining non-zero quota.
+		e.recordProxyStepFailure(failedNorm, statusCode, effectivePool, reqModelID)
+	}
+	selectPool := effectivePool
+	if e.deps.Config != nil {
+		if cfgNow := e.deps.Config.Get(); normalizePoolMode(cfgNow.QuotaPoolMode) == PoolModeAuto {
+			if dualPool := e.ResolveRuntimeEffectivePool(cfgNow, effectivePool); dualPool == PoolModeBoth {
+				selectPool = PoolModeBoth
+			}
+		}
+	}
+	cred, err := e.selectAndPrepareCandidate(ctx, failedNorm, selectPool, reqModelID)
 	if err != nil {
 		return ccpaproxy.TargetAccount{}, false
 	}
@@ -4678,6 +4834,7 @@ func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string
 	if !busy {
 		go e.CommitDeferredWinCredIfSafe(context.Background())
 	}
+	e.reconcileSplitClaudeSlotAfterAutoPrimarySwitch(ctx, failedNorm, targetEmail)
 	return target, true
 }
 
@@ -4946,25 +5103,29 @@ func (e *Engine) canAttributeLiveSummaryToProxyAccount(proxyEm string, raw *idle
 	return false
 }
 
-func (e *Engine) handleProxyGenerationStep(email string, _ string, phase string) {
+func (e *Engine) handleProxyGenerationStep(email string, modelID string, phase string) {
 	if e == nil {
 		return
+	}
+	if phase == "start" {
+		e.recordPoolActivity(modelID)
 	}
 	em := strings.ToLower(strings.TrimSpace(email))
 	if em == "" {
 		return
 	}
+	cadence := e.currentRefreshCadence()
 	if phase == "done" {
-		// Post-step completion carries the real token depletion: refresh within 800ms + schedule a trailing +1650ms
-		// settlement poll to capture upstream quota ledger settlement (<2s end-to-end).
-		e.triggerFastActiveQuotaRefreshWithMode(em, 800*time.Millisecond, true)
-		e.scheduleTrailingPostStepQuotaRefresh(em, 1650*time.Millisecond)
+		// Post-step completion carries the real token depletion: scale refresh & settlement delay inversely with active
+		// agent/subagent concurrency and enforce a bounded SettlementMaxWait so continuous bursts never starve refreshes.
+		e.triggerFastActiveQuotaRefreshWithMode(em, cadence.DoneStepMinInterval, true)
+		e.scheduleTrailingPostStepQuotaRefresh(em, cadence.TrailingSettlementDelay, cadence.SettlementMaxWait)
 		return
 	}
-	e.triggerFastActiveQuotaRefreshWithMode(em, 2500*time.Millisecond, false)
+	e.triggerFastActiveQuotaRefreshWithMode(em, cadence.StartStepMinInterval, false)
 }
 
-func (e *Engine) scheduleTrailingPostStepQuotaRefresh(email string, delay time.Duration) {
+func (e *Engine) scheduleTrailingPostStepQuotaRefresh(email string, delay time.Duration, maxWait time.Duration) {
 	if e == nil {
 		return
 	}
@@ -4972,24 +5133,50 @@ func (e *Engine) scheduleTrailingPostStepQuotaRefresh(email string, delay time.D
 	if em == "" {
 		return
 	}
+	now := time.Now()
+	forceImmediate := false
 	e.settlementMu.Lock()
 	if e.settlementSeq == nil {
 		e.settlementSeq = make(map[string]uint64)
 	}
+	if e.settlementFirstPendingAt == nil {
+		e.settlementFirstPendingAt = make(map[string]time.Time)
+	}
 	e.settlementSeq[em]++
 	mySeq := e.settlementSeq[em]
+	firstAt, hasPending := e.settlementFirstPendingAt[em]
+	if !hasPending || firstAt.IsZero() {
+		e.settlementFirstPendingAt[em] = now
+	} else if maxWait > 0 && now.Sub(firstAt) >= maxWait {
+		e.settlementFirstPendingAt[em] = now
+		forceImmediate = true
+	}
 	e.settlementMu.Unlock()
 
-	go func(targetEm string, seq uint64) {
-		time.Sleep(delay)
+	if forceImmediate {
+		e.triggerFastActiveQuotaRefreshWithMode(em, delay/2, true)
+	}
+
+	go func(targetEm string, seq uint64, d time.Duration) {
+		time.Sleep(d)
 		e.settlementMu.Lock()
 		cur := e.settlementSeq[targetEm]
+		if cur == seq {
+			delete(e.settlementFirstPendingAt, targetEm)
+		}
 		e.settlementMu.Unlock()
 		if cur != seq {
 			return
 		}
-		e.triggerFastActiveQuotaRefreshWithMode(targetEm, 400*time.Millisecond, true)
-	}(em, mySeq)
+		minGap := d / 2
+		if minGap < 150*time.Millisecond {
+			minGap = 150 * time.Millisecond
+		}
+		if minGap > 400*time.Millisecond {
+			minGap = 400 * time.Millisecond
+		}
+		e.triggerFastActiveQuotaRefreshWithMode(targetEm, minGap, true)
+	}(em, mySeq, delay)
 }
 
 func (e *Engine) notifyQuotaUpdated() {
@@ -5461,6 +5648,9 @@ func (e *Engine) executePerStepProxySwitchLocked(ctx context.Context, fromEmail 
 	}
 	e.setState(StateIdle, msg, "")
 	e.TriggerAutoPrimeAsync()
+	if mode == "auto" {
+		e.reconcileSplitClaudeSlotAfterAutoPrimarySwitch(ctx, fromEmail, targetEmail)
+	}
 
 	return SwitchResult{
 		FromEmail:  fromEmail,

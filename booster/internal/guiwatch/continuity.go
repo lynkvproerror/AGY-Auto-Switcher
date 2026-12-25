@@ -847,10 +847,19 @@ func (c *ContinuityCoordinator) rescueRecentPostSwitchErrors(
 			CapturedAt:   switchStartedAt,
 		}
 		if detail.Reason == "model_mismatch" && strings.TrimSpace(detail.FailedModel) != "" {
-			if c.cfg.OnModelIncompatible != nil {
-				c.cfg.OnModelIncompatible(targetEmail, detail.FailedModel)
+			// Only attribute model_mismatch to targetEmail if the 404 error did NOT occur BEFORE switchStartedAt!
+			// Errors recorded in the [-3s, switchStartedAt) window happened on the PREVIOUS account right before the switch
+			// and must NEVER poison the newly switched-to paid account (nor downgrade its model when the new catalog supports it).
+			errOccurredOnNewAccount := detail.CreatedAt.IsZero() || !detail.CreatedAt.Before(switchStartedAt)
+			newAccountSupportsFailedModel := len(catalog.SupportedModels) > 0 && catalog.SupportedModels[strings.TrimSpace(detail.FailedModel)]
+			if errOccurredOnNewAccount {
+				if c.cfg.OnModelIncompatible != nil {
+					c.cfg.OnModelIncompatible(targetEmail, detail.FailedModel)
+				}
+				th.Model = idlegate.ResolveAlternateModelExcluding(detail.FailedModel, slug, catalog)
+			} else if !newAccountSupportsFailedModel {
+				th.Model = idlegate.ResolveAlternateModelExcluding(detail.FailedModel, slug, catalog)
 			}
-			th.Model = idlegate.ResolveAlternateModelExcluding(detail.FailedModel, slug, catalog)
 		}
 		if strings.TrimSpace(th.Model) == "" {
 			th.Model = resolveThreadModelOnNewAccount(th, catalog)

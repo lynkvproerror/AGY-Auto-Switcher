@@ -1664,18 +1664,37 @@ func (e *Engine) rankCandidatesWithConfig(cfg Config, activeEmail string, active
 	if e.deps.Health != nil {
 		healthSnap = e.deps.Health.Snapshot()
 	}
+	evalCfg := cfg
+	if normalizePoolMode(cfg.QuotaPoolMode) == PoolModeAuto {
+		evalCfg.QuotaPoolMode = e.ResolveRuntimeEffectivePool(cfg, activePool)
+	}
+	evalPool := ResolveEffectivePool(evalCfg.QuotaPoolMode, activePool)
 	var reqModels []string
 	if e.deps.QueryActiveModels != nil {
-		reqModels = append(reqModels, e.deps.QueryActiveModels()...)
+		rawActive := e.deps.QueryActiveModels()
+		isSplitScoped := (e.deps.Config != nil && normalizePoolMode(e.deps.Config.Get().QuotaPoolMode) == PoolModeSplit) ||
+			normalizePoolMode(cfg.QuotaPoolMode) == PoolModeSplit
+		for _, m := range rawActive {
+			mTrim := strings.TrimSpace(m)
+			if mTrim == "" {
+				continue
+			}
+			if isSplitScoped && (evalPool == PoolModeGemini || evalPool == PoolModeClaude) {
+				inferred := inferPoolFromRequestModel(mTrim, "")
+				if evalPool == PoolModeGemini && inferred == PoolModeClaude {
+					continue
+				}
+				if evalPool == PoolModeClaude && inferred != PoolModeClaude {
+					continue
+				}
+			}
+			reqModels = append(reqModels, mTrim)
+		}
 	}
 	for _, em := range extraRequiredModels {
 		if m := strings.TrimSpace(em); m != "" {
 			reqModels = append(reqModels, m)
 		}
-	}
-	evalCfg := cfg
-	if normalizePoolMode(cfg.QuotaPoolMode) == PoolModeAuto {
-		evalCfg.QuotaPoolMode = e.ResolveRuntimeEffectivePool(cfg, activePool)
 	}
 	qSnap := e.deps.Quotas.Snapshot()
 	ranked := RankCandidatesForPoolAndModels(creds, qSnap, healthSnap, activeEmail, evalCfg, activePool, reqModels)
@@ -1705,19 +1724,108 @@ func (e *Engine) selectAndPrepareCandidate(ctx context.Context, activeEmail stri
 	if err != nil {
 		return vault.StoredCredential{}, err
 	}
+	evalPool := activePool
+	if e.deps.Config != nil {
+		cfgNow := e.deps.Config.Get()
+		effMode := cfgNow.QuotaPoolMode
+		if normalizePoolMode(effMode) == PoolModeAuto {
+			effMode = e.ResolveRuntimeEffectivePool(cfgNow, activePool)
+		}
+		evalPool = ResolveEffectivePool(effMode, activePool)
+	}
 	limit := len(ranked)
 	if limit > 8 {
 		limit = 8
 	}
 	var lastErr error
 	for i := 0; i < limit; i++ {
+		if e.isCandidateVerifiedPoolZero(ranked[i].Email, evalPool) {
+			continue
+		}
 		cred, pErr := e.prepareCredential(ctx, ranked[i].Email)
 		if pErr == nil {
 			return cred, nil
 		}
 		lastErr = pErr
 	}
+	if lastErr == nil {
+		lastErr = errors.New("không còn tài khoản dự phòng nào còn hạn mức dương (> 0%) cho luồng đang chạy")
+	}
 	return vault.StoredCredential{}, lastErr
+}
+
+func (e *Engine) isCandidateVerifiedPoolZero(email string, pool string) bool {
+	if e == nil || e.deps.Quotas == nil {
+		return false
+	}
+	q, ok := e.deps.Quotas.Get(strings.ToLower(strings.TrimSpace(email)))
+	if !ok || q.FromLiveSummaryOnly {
+		return false
+	}
+	switch pool {
+	case PoolModeClaude:
+		hydrated := q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "" || q.ProjectID != ""
+		return hydrated && (!q.HasClaudeQuota || q.ClaudeWeeklyFraction <= 0 || q.ClaudeFiveHourFraction <= 0)
+	case PoolModeBoth:
+		gemHydrated := q.WeeklyReset != "" || q.FiveHourReset != "" || q.ProjectID != ""
+		cldHydrated := q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "" || q.ProjectID != ""
+		gemZero := gemHydrated && (q.WeeklyFraction <= 0 || (!IsFreeWeeklyOnlyGemini(q.Tier, q.WeeklyFraction, q.FiveHourFraction, q.FiveHourReset) && q.FiveHourFraction <= 0))
+		cldZero := cldHydrated && (!q.HasClaudeQuota || q.ClaudeWeeklyFraction <= 0 || q.ClaudeFiveHourFraction <= 0)
+		return gemZero || cldZero
+	default:
+		hydrated := q.WeeklyReset != "" || q.FiveHourReset != "" || q.ProjectID != ""
+		if !hydrated {
+			return false
+		}
+		if IsFreeWeeklyOnlyGemini(q.Tier, q.WeeklyFraction, q.FiveHourFraction, q.FiveHourReset) {
+			return q.WeeklyFraction <= 0
+		}
+		return q.WeeklyFraction <= 0 || q.FiveHourFraction <= 0
+	}
+}
+
+func (e *Engine) hasPositiveQuotaModelCompatibleBackup(excludeEmail string, cfg Config, pool string, modelID string) bool {
+	if e == nil || e.deps.Store == nil || e.deps.Quotas == nil {
+		return false
+	}
+	creds, err := e.deps.Store.ListAccountCredentials()
+	if err != nil || len(creds) == 0 {
+		return false
+	}
+	var healthSnap map[string]vault.TokenHealth
+	if e.deps.Health != nil {
+		healthSnap = e.deps.Health.Snapshot()
+	}
+	exNorm := strings.ToLower(strings.TrimSpace(excludeEmail))
+	req := []string{strings.TrimSpace(modelID)}
+	qSnap := e.deps.Quotas.Snapshot()
+	for _, c := range creds {
+		em := strings.ToLower(strings.TrimSpace(c.Email))
+		if em == "" || em == exNorm || strings.EqualFold(strings.TrimSpace(c.Status), "off") {
+			continue
+		}
+		if !cfg.IsTierEnabled(e.resolveAccountTier(em)) {
+			continue
+		}
+		if healthSnap != nil {
+			if th, ok := healthSnap[em]; ok && strings.EqualFold(strings.TrimSpace(th.Status), "revoked") {
+				continue
+			}
+		}
+		if e.isCandidateVerifiedPoolZero(em, pool) {
+			continue
+		}
+		if q, ok := qSnap[em]; ok {
+			if q.IsForbidden || q.TosBlocked || strings.EqualFold(strings.TrimSpace(q.Status), "forbidden") {
+				continue
+			}
+			if !q.SupportsRequiredModels(req) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (e *Engine) prepareCredential(ctx context.Context, targetEmail string) (vault.StoredCredential, error) {
@@ -3944,10 +4052,11 @@ func (e *Engine) Run(ctx context.Context) {
 			gemRecent, _ := e.RecentPoolActivity(poolActivityWindow)
 			splitGate := SplitPrimaryTriggerAllowed(cfg.QuotaPoolMode, gemRecent, false)
 			if reason != "" && !SplitPrimaryTriggerAllowed(cfg.QuotaPoolMode, gemRecent, quotaStalled) {
-				// Split mode with no recent Gemini steps: the primary slot only serves Gemini traffic, so never yank the
-				// (possibly manually chosen) account away for Gemini quota nobody is using. Pre-gen failover still rescues
-				// the very first Gemini request instantly if Gemini usage resumes.
-				reason = ""
+				hasPosGemBackup := e.hasPositiveQuotaModelCompatibleBackup(sum.Email, cfg, PoolModeGemini, "")
+				if !SplitPrimaryZeroLockoutTriggerAllowed(cfg.QuotaPoolMode, gemRecent, quotaStalled, gateBusy, sum.ActiveModelPool, accQuota, hasQuota, hasPosGemBackup) {
+					// Split mode with no recent Gemini steps and non-zero (or unrescuable) Gemini quota: keep manual selection intact.
+					reason = ""
+				}
 			}
 			if reason == "" && e.deps.Health != nil {
 				if th, okH := e.deps.Health.Snapshot()[strings.ToLower(strings.TrimSpace(sum.Email))]; okH && strings.EqualFold(th.Status, "revoked") {
@@ -4642,18 +4751,24 @@ func (e *Engine) validateProxyTargetBeforeGeneration(target ccpaproxy.TargetAcco
 	if q.IsForbidden || strings.EqualFold(strings.TrimSpace(q.Status), "forbidden") {
 		return withModel("pre_gen_forbidden"), false
 	}
-	if modelID != "" {
-		for _, um := range q.UnsupportedModels {
-			if ModelsEquivalent(um, modelID) {
-				return withModel("pre_gen_model_404"), false
-			}
-		}
-	}
 	_, activePool := e.currentActiveContext()
 	effectivePool := inferPoolFromRequestModel(modelID, activePool)
 	cfg := DefaultConfig()
 	if e.deps.Config != nil {
 		cfg = e.deps.Config.Get()
+	}
+	if modelID != "" {
+		activeUnsup, _ := PruneStaleOrContradictedUnsupportedModels(q.Tier, q.SupportedModels, q.UnsupportedModels, q.UnsupportedModelAt, time.Now().UTC())
+		for _, um := range activeUnsup {
+			if ModelsEquivalent(um, modelID) {
+				// Only block pre-generation when another enabled, positive-quota, model-compatible backup exists!
+				// Otherwise try upstream directly (never loop into a 0%-exhausted account).
+				if e.hasPositiveQuotaModelCompatibleBackup(em, cfg, effectivePool, modelID) {
+					return withModel("pre_gen_model_404"), false
+				}
+				break
+			}
+		}
 	}
 	_, _, _, totalLoad := e.currentConcurrencyLoad()
 	nowUTC := time.Now().UTC()
@@ -4689,8 +4804,21 @@ func splitFailoverReasonAndModel(reason string) (string, string) {
 }
 
 func inferPoolFromRequestModel(modelID string, fallbackPool string) string {
+	if dyn := LookupDynamicModelPool(modelID); dyn != "" {
+		return dyn
+	}
 	for _, al := range CanonicalModelAliases(modelID) {
-		if strings.Contains(al, "claude") || strings.Contains(al, "sonnet") || strings.Contains(al, "opus") || strings.Contains(al, "gpt") {
+		if strings.Contains(al, "claude") ||
+			strings.Contains(al, "sonnet") ||
+			strings.Contains(al, "opus") ||
+			strings.Contains(al, "haiku") ||
+			strings.Contains(al, "gpt") ||
+			strings.Contains(al, "o1-") ||
+			strings.Contains(al, "o3-") ||
+			strings.Contains(al, "o4-") ||
+			strings.Contains(al, "3p") ||
+			strings.Contains(al, "anthropic") ||
+			strings.Contains(al, "openai") {
 			return PoolModeClaude
 		}
 		if strings.Contains(al, "gemini") || strings.Contains(al, "orchestrator") {
@@ -4776,8 +4904,9 @@ func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string
 	baseReason, reqModelID := splitFailoverReasonAndModel(reason)
 	_, activePool := e.currentActiveContext()
 	effectivePool := inferPoolFromRequestModel(reqModelID, activePool)
-	if !strings.HasSuffix(baseReason, "_threshold") {
-		// Real upstream / zero-quota failures update quota bookkeeping; proactive burst threshold handoffs preserve remaining non-zero quota.
+	if !strings.HasSuffix(baseReason, "_threshold") && !strings.HasPrefix(baseReason, "pre_gen_") && !strings.HasPrefix(baseReason, "split_") {
+		// ONLY real upstream HTTP responses (e.g. quota_429, credits_2008, forbidden_403, model_404, auth_unauthorized)
+		// update quota/health bookkeeping; local pre-gen / split / burst-threshold rejections MUST NEVER wipe remaining quota to 0%!
 		e.recordProxyStepFailure(failedNorm, statusCode, effectivePool, reqModelID)
 	}
 	selectPool := effectivePool
@@ -5116,6 +5245,10 @@ func (e *Engine) handleProxyGenerationStep(email string, modelID string, phase s
 	}
 	cadence := e.currentRefreshCadence()
 	if phase == "done" {
+		if modelID != "" && e.deps.Quotas != nil && !e.isCandidateVerifiedPoolZero(em, inferPoolFromRequestModel(modelID, "")) {
+			// Note: phase=="done" runs on both 200 and non-200 responses, so do not clear UnsupportedModels blindly here;
+			// PruneStaleOrContradictedUnsupportedModels + 6h TTL + fallback upstream trial already guarantee self-healing!
+		}
 		// Post-step completion carries the real token depletion: scale refresh & settlement delay inversely with active
 		// agent/subagent concurrency and enforce a bounded SettlementMaxWait so continuous bursts never starve refreshes.
 		e.triggerFastActiveQuotaRefreshWithMode(em, cadence.DoneStepMinInterval, true)
@@ -5300,8 +5433,9 @@ func (e *Engine) triggerFastActiveQuotaRefreshWithMode(email string, minInterval
 			p.UpdateTargetCreditsPolicyIfEmail(targetEm, q.ProjectID, q.AICreditsAmount < minUse)
 		}
 
-		// Flush to disk immediately if quota crossed threshold/exhausted, otherwise throttle disk writes to >= 10s.
-		shouldFlush := q.IsForbidden || q.FiveHourFraction <= 0.20 || q.WeeklyFraction <= 0.10
+		// Flush to disk immediately if Gemini OR Claude·GPT quota crossed threshold/exhausted, otherwise throttle disk writes to >= 10s.
+		claudeLow := q.HasClaudeQuota && (q.ClaudeFiveHourFraction <= 0.20 || q.ClaudeWeeklyFraction <= 0.10)
+		shouldFlush := q.IsForbidden || q.FiveHourFraction <= 0.20 || q.WeeklyFraction <= 0.10 || claudeLow
 		e.fastQuotaMu.Lock()
 		if shouldFlush || e.lastFastQuotaSave.IsZero() || time.Since(e.lastFastQuotaSave) >= 10*time.Second {
 			e.lastFastQuotaSave = time.Now()

@@ -1401,3 +1401,135 @@ func TestContinuityCoordinator_HotSwapRescuesIdleRootWhenRunningChildSubagentCan
 		t.Fatalf("expected root woken on MODEL_PLACEHOLDER_M427, got %q", sentModels["root-hosting-canceled-sub"])
 	}
 }
+
+// TestHotSwapContinuity_PreSwitch404ErrorDoesNotPoisonNewlySwitchedTargetAccount verifies AC-1:
+// When a 404 model_mismatch error occurred 1.5s BEFORE switching away from a FREE account onto a healthy PRO account
+// (melosy.pop@gmail.com) whose GetUserStatus catalog explicitly supports MODEL_PLACEHOLDER_M427, rescueRecentPostSwitchErrors
+// MUST NOT call OnModelIncompatible(melosy.pop@gmail.com, MODEL_PLACEHOLDER_M427) and MUST keep M427 when resuming!
+func TestHotSwapContinuity_PreSwitch404ErrorDoesNotPoisonNewlySwitchedTargetAccount(t *testing.T) {
+	daemonDir := t.TempDir()
+	brainDir := t.TempDir()
+	historyDir := t.TempDir()
+
+	preSwitchErrTime := time.Now().UTC().Add(-1500 * time.Millisecond).Format(time.RFC3339Nano)
+	var mu sync.Mutex
+	recovered := false
+	incompatibleCalls := []string{}
+	sentModel := ""
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetUserStatus", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userStatus": map[string]any{
+				"email": "melosy.pop@gmail.com",
+				"cascadeModelConfigData": map[string]any{
+					"defaultOverrideModelConfig": map[string]any{"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"}},
+					"clientModelConfigs": []any{
+						map[string]any{
+							"label":        "Gemini 4 Carbon (High)",
+							"modelId":      "gemini-4-carbon-high",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M427"},
+						},
+						map[string]any{
+							"label":        "Gemini 4 Hydrogen (High)",
+							"modelId":      "gemini-4-hydrogen-high",
+							"modelOrAlias": map[string]any{"model": "MODEL_PLACEHOLDER_M525"},
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		rec := recovered
+		mu.Unlock()
+		steps := 42
+		if rec {
+			steps = 44
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trajectorySummaries": map[string]any{
+				"conv-pre-switch-err": map[string]any{
+					"status":           "CASCADE_RUN_STATUS_IDLE",
+					"stepCount":        steps,
+					"lastModifiedTime": preSwitchErrTime,
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"steps": []any{
+				map[string]any{
+					"type":     "CORTEX_STEP_TYPE_CODE_ACTION",
+					"metadata": map[string]any{"generatorModel": "MODEL_PLACEHOLDER_M427"},
+				},
+				map[string]any{
+					"type":     "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+					"status":   "CORTEX_STEP_STATUS_DONE",
+					"metadata": map[string]any{"createdAt": preSwitchErrTime},
+					"errorMessage": map[string]any{
+						"error": map[string]any{
+							"userErrorMessage":  "Agent execution terminated due to error.",
+							"modelErrorMessage": "NOT_FOUND (code 404): Requested entity was not found.",
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/LoadTrajectory", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CascadeConfig struct {
+				PlannerConfig struct {
+					PlanModel string `json:"planModel"`
+				} `json:"plannerConfig"`
+			} `json:"cascadeConfig"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		sentModel = body.CascadeConfig.PlannerConfig.PlanModel
+		recovered = true
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), []byte(fmt.Sprintf(`{"pid":777,"httpPort":%s,"csrfToken":"csrf-777"}`, portStr)), 0o600)
+
+	coord := guiwatch.NewContinuityCoordinator(guiwatch.ContinuityConfig{
+		DaemonDir:            daemonDir,
+		BrainDir:             brainDir,
+		IsProcessAlive:       func(pid uint32) bool { return pid == 777 },
+		HistoryDirs:          []string{historyDir},
+		VerifyTimeout:        2 * time.Second,
+		PollInterval:         15 * time.Millisecond,
+		SettleDelay:          10 * time.Millisecond,
+		WakeupVerifyWindow:   30 * time.Millisecond,
+		HotSwapWatchWindow:   80 * time.Millisecond,
+		HotSwapWatchInterval: 20 * time.Millisecond,
+		OnModelIncompatible: func(email string, modelID string) {
+			mu.Lock()
+			incompatibleCalls = append(incompatibleCalls, email+":"+modelID)
+			mu.Unlock()
+		},
+	})
+
+	coord.HandleHotSwapTransition(context.Background(), "melosy.pop@gmail.com")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(incompatibleCalls) != 0 {
+		t.Fatalf("CRITICAL: pre-switch 404 error poisoned newly switched target account via OnModelIncompatible: %v", incompatibleCalls)
+	}
+	if sentModel != "MODEL_PLACEHOLDER_M427" {
+		t.Fatalf("expected pre-switch 404 rescued using MODEL_PLACEHOLDER_M427 supported on new PRO account, got %q", sentModel)
+	}
+}

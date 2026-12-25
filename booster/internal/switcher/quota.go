@@ -76,20 +76,29 @@ func (qs *QuotaStore) Set(q AccountQuota) {
 		}
 		if len(q.UnsupportedModels) == 0 && len(prev.UnsupportedModels) > 0 {
 			q.UnsupportedModels = append([]string(nil), prev.UnsupportedModels...)
+			if len(q.UnsupportedModelAt) == 0 && len(prev.UnsupportedModelAt) > 0 {
+				q.UnsupportedModelAt = cloneUnsupportedModelAt(prev.UnsupportedModelAt)
+			}
+		} else if len(q.UnsupportedModels) > 0 && len(q.UnsupportedModelAt) == 0 && len(prev.UnsupportedModelAt) > 0 {
+			q.UnsupportedModelAt = cloneUnsupportedModelAt(prev.UnsupportedModelAt)
 		}
 	}
+	q.UnsupportedModels, q.UnsupportedModelAt = PruneStaleOrContradictedUnsupportedModels(
+		q.Tier, q.SupportedModels, q.UnsupportedModels, q.UnsupportedModelAt, time.Now().UTC(),
+	)
 	qs.byEmail[email] = q
 	qs.mu.Unlock()
 }
 
 // RecordUnsupportedModel records that email's backend cohort rejected modelID (e.g. HTTP 404 entity not found)
-// and persists the updated quota matrix to disk so future switches avoid this account while modelID is active.
+// with a bounded TTL timestamp and persists the updated quota matrix to disk so future switches avoid this account while modelID is active.
 func (qs *QuotaStore) RecordUnsupportedModel(email string, modelID string) {
 	em := strings.ToLower(strings.TrimSpace(email))
 	mid := strings.TrimSpace(modelID)
 	if em == "" || mid == "" {
 		return
 	}
+	now := time.Now().UTC()
 	qs.mu.Lock()
 	cur, exists := qs.byEmail[em]
 	if !exists {
@@ -101,20 +110,74 @@ func (qs *QuotaStore) RecordUnsupportedModel(email string, modelID string) {
 			ClaudeWeeklyFraction:   1.0,
 			ClaudeFiveHourFraction: 1.0,
 			MinModelFraction:       0.50,
-			LastUpdated:            time.Now().UTC(),
+			LastUpdated:            now,
 		}
+	}
+	cur.UnsupportedModelAt = cloneUnsupportedModelAt(cur.UnsupportedModelAt)
+	if cur.UnsupportedModelAt == nil {
+		cur.UnsupportedModelAt = make(map[string]time.Time, 2)
 	}
 	for _, existing := range cur.UnsupportedModels {
 		if ModelsEquivalent(existing, mid) {
+			cur.UnsupportedModelAt[existing] = now
+			qs.byEmail[em] = cur
 			qs.mu.Unlock()
 			return
 		}
 	}
 	cur.UnsupportedModels = append(cur.UnsupportedModels, mid)
+	cur.UnsupportedModelAt[mid] = now
 	sort.Strings(cur.UnsupportedModels)
 	qs.byEmail[em] = cur
 	qs.mu.Unlock()
 	_ = qs.SaveToDisk()
+}
+
+// ClearUnsupportedModel removes any equivalent entry for modelID from email's UnsupportedModels (e.g. after upstream
+// succeeds on modelID) and persists the healed matrix when an entry was removed.
+func (qs *QuotaStore) ClearUnsupportedModel(email string, modelID string) bool {
+	em := strings.ToLower(strings.TrimSpace(email))
+	mid := strings.TrimSpace(modelID)
+	if qs == nil || em == "" || mid == "" {
+		return false
+	}
+	qs.mu.Lock()
+	cur, exists := qs.byEmail[em]
+	if !exists || len(cur.UnsupportedModels) == 0 {
+		qs.mu.Unlock()
+		return false
+	}
+	var kept []string
+	removed := false
+	for _, existing := range cur.UnsupportedModels {
+		if ModelsEquivalent(existing, mid) {
+			removed = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if !removed {
+		qs.mu.Unlock()
+		return false
+	}
+	cur.UnsupportedModels = kept
+	if len(cur.UnsupportedModelAt) > 0 {
+		cleanedAt := cloneUnsupportedModelAt(cur.UnsupportedModelAt)
+		for k := range cleanedAt {
+			if ModelsEquivalent(k, mid) {
+				delete(cleanedAt, k)
+			}
+		}
+		if len(cleanedAt) == 0 {
+			cur.UnsupportedModelAt = nil
+		} else {
+			cur.UnsupportedModelAt = cleanedAt
+		}
+	}
+	qs.byEmail[em] = cur
+	qs.mu.Unlock()
+	_ = qs.SaveToDisk()
+	return true
 }
 
 // Get retrieves an AccountQuota entry by email.
@@ -184,11 +247,81 @@ func (qs *QuotaStore) UpdateFromLiveSummary(sum *idlegate.UserQuotaCreditsSummar
 	qs.UpdateFromLiveSummaryWithFallbackTier(sum, "")
 }
 
+func resetTimestampsMatch(a, b string) bool {
+	ta, okA := ParseResetTimestamp(a)
+	tb, okB := ParseResetTimestamp(b)
+	if !okA || !okB {
+		return false
+	}
+	diff := ta.Sub(tb)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 15*time.Minute
+}
+
+func resolveHydratedLivePoolClamps(
+	obs []idlegate.LivePoolQuotaObservation,
+	pool string,
+	hydratedWkReset string,
+	hydratedFhReset string,
+	nowUTC time.Time,
+) (wkMin float64, hasWk bool, fhMin float64, hasFh bool) {
+	for _, o := range obs {
+		if !strings.EqualFold(strings.TrimSpace(o.Pool), pool) {
+			continue
+		}
+		f := clampFraction(o.Fraction)
+		target := ""
+		switch {
+		case hydratedWkReset != "" && resetTimestampsMatch(o.ResetTime, hydratedWkReset):
+			target = "weekly"
+		case hydratedFhReset != "" && resetTimestampsMatch(o.ResetTime, hydratedFhReset):
+			target = "5h"
+		default:
+			win := idlegate.ClassifyQuotaResetWindow(o.ResetTime, nowUTC)
+			if win == "expired" {
+				continue
+			}
+			// Guard against <5h15m remaining on WeeklyReset when FiveHourReset is untouched ("") or distinct:
+			if win == "5h" && hydratedFhReset == "" && hydratedWkReset != "" {
+				if tw, ok := ParseResetTimestamp(hydratedWkReset); ok && tw.Sub(nowUTC) <= 5*time.Hour+15*time.Minute {
+					target = "weekly"
+				}
+			}
+			if target == "" {
+				target = win
+			}
+		}
+		switch target {
+		case "weekly":
+			if !hasWk || f < wkMin {
+				wkMin, hasWk = f, true
+			}
+		case "5h":
+			if !hasFh || f < fhMin {
+				fhMin, hasFh = f, true
+			}
+		}
+	}
+	return wkMin, hasWk, fhMin, hasFh
+}
+
 // UpdateFromLiveSummaryWithFallbackTier updates the active account's live summary from localhost Connect-RPC GetUserStatus,
 // seeding any newly created or unverified entry with fallbackTier (e.g. from vault.StoredCredential) when GetUserStatus omits userTier.
 func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQuotaCreditsSummary, fallbackTier string) {
 	if sum == nil || strings.TrimSpace(sum.Email) == "" {
 		return
+	}
+	for slug, enumID := range sum.ModelAliases {
+		poolHint := ""
+		if sum.ModelPools != nil {
+			poolHint = sum.ModelPools[slug]
+		}
+		RegisterDynamicModelMetadata(slug, enumID, poolHint)
+	}
+	for tok, pool := range sum.ModelPools {
+		RegisterDynamicModelMetadata(tok, "", pool)
 	}
 	email := strings.ToLower(strings.TrimSpace(sum.Email))
 	livePaidTier := ClassifyLivePaidTier(sum.UserTierName, sum.UserTierID)
@@ -272,6 +405,17 @@ func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQu
 				}
 				cur.FiveHourFraction = cur.WeeklyFraction
 				cur.FiveHourReset = ""
+			} else if len(sum.LiveObservations) > 0 {
+				nowObs := time.Now().UTC()
+				gWkLive, hasGWkLive, gFhLive, hasGFhLive := resolveHydratedLivePoolClamps(sum.LiveObservations, "gemini", cur.WeeklyReset, cur.FiveHourReset, nowObs)
+				if hasGFhLive && gFhLive < cur.FiveHourFraction {
+					cur.FiveHourFraction = gFhLive
+					clamped = true
+				}
+				if hasGWkLive && gWkLive < cur.WeeklyFraction {
+					cur.WeeklyFraction = gWkLive
+					clamped = true
+				}
 			} else {
 				if sum.HasGeminiFiveHourQuota && clampFraction(sum.GeminiFiveHourMinFraction) < cur.FiveHourFraction {
 					cur.FiveHourFraction = clampFraction(sum.GeminiFiveHourMinFraction)
@@ -282,13 +426,26 @@ func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQu
 					clamped = true
 				}
 			}
-			if sum.HasClaudeFiveHourQuota && clampFraction(sum.ClaudeFiveHourMinFraction) < cur.ClaudeFiveHourFraction {
-				cur.ClaudeFiveHourFraction = clampFraction(sum.ClaudeFiveHourMinFraction)
-				clamped = true
-			}
-			if sum.HasClaudeWeeklyQuota && clampFraction(sum.ClaudeWeeklyMinFraction) < cur.ClaudeWeeklyFraction {
-				cur.ClaudeWeeklyFraction = clampFraction(sum.ClaudeWeeklyMinFraction)
-				clamped = true
+			if len(sum.LiveObservations) > 0 {
+				nowObs := time.Now().UTC()
+				cWkLive, hasCWkLive, cFhLive, hasCFhLive := resolveHydratedLivePoolClamps(sum.LiveObservations, "claude", cur.ClaudeWeeklyReset, cur.ClaudeFiveHourReset, nowObs)
+				if hasCFhLive && cFhLive < cur.ClaudeFiveHourFraction {
+					cur.ClaudeFiveHourFraction = cFhLive
+					clamped = true
+				}
+				if hasCWkLive && cWkLive < cur.ClaudeWeeklyFraction {
+					cur.ClaudeWeeklyFraction = cWkLive
+					clamped = true
+				}
+			} else {
+				if sum.HasClaudeFiveHourQuota && clampFraction(sum.ClaudeFiveHourMinFraction) < cur.ClaudeFiveHourFraction {
+					cur.ClaudeFiveHourFraction = clampFraction(sum.ClaudeFiveHourMinFraction)
+					clamped = true
+				}
+				if sum.HasClaudeWeeklyQuota && clampFraction(sum.ClaudeWeeklyMinFraction) < cur.ClaudeWeeklyFraction {
+					cur.ClaudeWeeklyFraction = clampFraction(sum.ClaudeWeeklyMinFraction)
+					clamped = true
+				}
 			}
 			if !cur.IsForbidden && !cur.TosBlocked {
 				gemMin := math.Min(cur.WeeklyFraction, cur.FiveHourFraction)
@@ -318,6 +475,9 @@ func (qs *QuotaStore) UpdateFromLiveSummaryWithFallbackTier(sum *idlegate.UserQu
 	if len(sum.SupportedModels) > 0 {
 		cur.SupportedModels = append([]string(nil), sum.SupportedModels...)
 	}
+	cur.UnsupportedModels, cur.UnsupportedModelAt = PruneStaleOrContradictedUnsupportedModels(
+		cur.Tier, cur.SupportedModels, cur.UnsupportedModels, cur.UnsupportedModelAt, time.Now().UTC(),
+	)
 	qs.byEmail[email] = cur
 	qs.mu.Unlock()
 }
@@ -393,9 +553,10 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			TosBlocked          bool       `json:"tos_blocked"`
 			ErrorMessage        string     `json:"error_message"`
 			ValidationURL       string     `json:"validation_url"`
-			SupportedModels     []string   `json:"supported_models"`
-			UnsupportedModels   []string   `json:"unsupported_models"`
-			LastUpdated         time.Time  `json:"last_updated"`
+			SupportedModels     []string             `json:"supported_models"`
+			UnsupportedModels   []string             `json:"unsupported_models"`
+			UnsupportedModelAt  map[string]time.Time `json:"unsupported_model_at"`
+			LastUpdated         time.Time            `json:"last_updated"`
 		} `json:"matrix"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
@@ -435,16 +596,36 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 		if refGem.IsZero() || nowUTC.After(refGem) {
 			refGem = nowUTC
 		}
-		clearExpired := func(rst string) string {
+		clearExpired := func(rst string, frac *float64) string {
 			if t, ok := ParseResetTimestamp(rst); ok && !t.After(nowUTC) {
+				if frac != nil && !item.LastUpdated.IsZero() && t.After(item.LastUpdated) {
+					*frac = 1.0
+				}
 				return ""
 			}
 			return rst
 		}
-		gemWkUsed := item.Gemini.WeeklyAnchored || (wk < 1.0 && wk > 0)
-		gem5hUsed := item.Gemini.FiveHourAnchored || (fh < 1.0 && fh > 0)
-		clWkUsed := item.Claude.WeeklyAnchored || (cwk < 1.0 && cwk > 0)
-		cl5hUsed := item.Claude.FiveHourAnchored || (cfh < 1.0 && cfh > 0)
+		gemWkRst := clearExpired(item.Gemini.WeeklyReset, &wk)
+		gem5hRst := clearExpired(item.Gemini.FiveHourReset, &fh)
+		if IsFreeWeeklyOnlyGemini(tierNorm, wk, fh, gem5hRst) {
+			fh = wk
+			gem5hRst = ""
+		}
+		var clWkRst, cl5hRst string
+		if hasClaude {
+			clWkRst = clearExpired(item.Claude.WeeklyReset, &cwk)
+			cl5hRst = clearExpired(item.Claude.FiveHourReset, &cfh)
+		} else {
+			clWkRst = clearExpired(item.Claude.WeeklyReset, nil)
+			cl5hRst = clearExpired(item.Claude.FiveHourReset, nil)
+		}
+		gemWkUsed := (gemWkRst != "" && item.Gemini.WeeklyAnchored) || (wk < 1.0 && wk > 0)
+		gem5hUsed := (gem5hRst != "" && item.Gemini.FiveHourAnchored) || (fh < 1.0 && fh > 0)
+		clWkUsed := (clWkRst != "" && item.Claude.WeeklyAnchored) || (cwk < 1.0 && cwk > 0)
+		cl5hUsed := (cl5hRst != "" && item.Claude.FiveHourAnchored) || (cfh < 1.0 && cfh > 0)
+		healedUnsup, healedUnsupAt := PruneStaleOrContradictedUnsupportedModels(
+			item.Tier, item.SupportedModels, item.UnsupportedModels, item.UnsupportedModelAt, nowUTC,
+		)
 		qs.byEmail[email] = AccountQuota{
 			Email:                  email,
 			Tier:                   strings.ToUpper(strings.TrimSpace(item.Tier)),
@@ -459,16 +640,17 @@ func (qs *QuotaStore) HydrateFromDisk() int {
 			AICreditsMinUse:        item.AICreditsMinUse,
 			Status:                 item.Status,
 			ProjectID:              item.ProjectID,
-			WeeklyReset:            NormalizeActiveResetTime(clearExpired(item.Gemini.WeeklyReset), wk, "weekly", refGem, gemWkUsed),
-			FiveHourReset:          NormalizeActiveResetTime(clearExpired(item.Gemini.FiveHourReset), fh, "5h", refGem, gem5hUsed),
-			ClaudeWeeklyReset:      NormalizeActiveResetTime(clearExpired(item.Claude.WeeklyReset), cwk, "weekly", refGem, clWkUsed),
-			ClaudeFiveHourReset:    NormalizeActiveResetTime(clearExpired(item.Claude.FiveHourReset), cfh, "5h", refGem, cl5hUsed),
+			WeeklyReset:            NormalizeActiveResetTime(gemWkRst, wk, "weekly", refGem, gemWkUsed),
+			FiveHourReset:          NormalizeActiveResetTime(gem5hRst, fh, "5h", refGem, gem5hUsed),
+			ClaudeWeeklyReset:      NormalizeActiveResetTime(clWkRst, cwk, "weekly", refGem, clWkUsed),
+			ClaudeFiveHourReset:    NormalizeActiveResetTime(cl5hRst, cfh, "5h", refGem, cl5hUsed),
 			IsForbidden:            item.IsForbidden,
 			TosBlocked:             item.TosBlocked,
 			ErrorMessage:           item.ErrorMessage,
 			ValidationURL:          sanitizeGoogleValidationURL(item.ValidationURL),
 			SupportedModels:        append([]string(nil), item.SupportedModels...),
-			UnsupportedModels:      append([]string(nil), item.UnsupportedModels...),
+			UnsupportedModels:      healedUnsup,
+			UnsupportedModelAt:     healedUnsupAt,
 			LastUpdated:            item.LastUpdated,
 		}
 		loaded++
@@ -517,9 +699,10 @@ func (qs *QuotaStore) SaveToDisk() error {
 		TosBlocked          bool      `json:"tos_blocked,omitempty"`
 		ErrorMessage        string    `json:"error_message,omitempty"`
 		ValidationURL       string    `json:"validation_url,omitempty"`
-		SupportedModels     []string  `json:"supported_models,omitempty"`
-		UnsupportedModels   []string  `json:"unsupported_models,omitempty"`
-		LastUpdated         time.Time `json:"last_updated"`
+		SupportedModels     []string             `json:"supported_models,omitempty"`
+		UnsupportedModels   []string             `json:"unsupported_models,omitempty"`
+		UnsupportedModelAt  map[string]time.Time `json:"unsupported_model_at,omitempty"`
+		LastUpdated         time.Time            `json:"last_updated"`
 	}
 	matrix := make(map[string]logEntry, len(snap))
 	for email, q := range snap {
@@ -560,9 +743,10 @@ func (qs *QuotaStore) SaveToDisk() error {
 			TosBlocked:        q.TosBlocked,
 			ErrorMessage:      q.ErrorMessage,
 			ValidationURL:     q.ValidationURL,
-			SupportedModels:   q.SupportedModels,
-			UnsupportedModels: q.UnsupportedModels,
-			LastUpdated:       q.LastUpdated,
+			SupportedModels:    q.SupportedModels,
+			UnsupportedModels:  q.UnsupportedModels,
+			UnsupportedModelAt: cloneUnsupportedModelAt(q.UnsupportedModelAt),
+			LastUpdated:        q.LastUpdated,
 		}
 	}
 	doc := map[string]any{
@@ -1106,20 +1290,40 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		}
 	}
 
+	prevSnap, hasPrevSnap := qs.Get(email)
+	hasPrevHydrated := hasPrevSnap && !prevSnap.FromLiveSummaryOnly &&
+		(prevSnap.ProjectID != "" || prevSnap.WeeklyReset != "" || prevSnap.FiveHourReset != "" || prevSnap.ClaudeWeeklyReset != "" || prevSnap.ClaudeFiveHourReset != "")
+
 	if !hasWk && !hasFh {
 		// Fail-safe: preserve previously known real Gemini quota instead of overwriting with fake 100%
-		if prev, ok := qs.Get(email); ok && (prev.WeeklyReset != "" || prev.FiveHourReset != "" || prev.WeeklyFraction < 0.9999 || prev.FiveHourFraction < 0.9999) {
-			wk = prev.WeeklyFraction
-			fh = prev.FiveHourFraction
-			wkReset = prev.WeeklyReset
-			fhReset = prev.FiveHourReset
+		if hasPrevSnap && (prevSnap.WeeklyReset != "" || prevSnap.FiveHourReset != "" || prevSnap.WeeklyFraction < 0.9999 || prevSnap.FiveHourFraction < 0.9999) {
+			wk = prevSnap.WeeklyFraction
+			fh = prevSnap.FiveHourFraction
+			wkReset = prevSnap.WeeklyReset
+			fhReset = prevSnap.FiveHourReset
 			hasWk = true
 			hasFh = true
 		}
 	} else if !hasWk && hasFh {
-		wk = fh
+		if hasPrevHydrated && (prevSnap.WeeklyReset != "" || prevSnap.WeeklyFraction < 0.9999) {
+			wk = prevSnap.WeeklyFraction
+			wkReset = prevSnap.WeeklyReset
+		} else {
+			wk = fh
+		}
 	} else if !hasFh && hasWk {
-		fh = wk
+		if !strings.EqualFold(tier, "FREE") && !strings.EqualFold(tier, "PLUS") && hasPrevHydrated &&
+			(prevSnap.FiveHourReset != "" || prevSnap.FiveHourFraction < 0.9999) {
+			if tPrev, ok := ParseResetTimestamp(prevSnap.FiveHourReset); ok && !tPrev.After(fetchedNow) {
+				fh = 1.0
+				fhReset = ""
+			} else {
+				fh = prevSnap.FiveHourFraction
+				fhReset = prevSnap.FiveHourReset
+			}
+		} else {
+			fh = wk
+		}
 	}
 	// Genuine FREE accounts NEVER own a separate 5h Gemini bucket — even if an aberrant response populates fhReset/hasFh,
 	// lock FREE strictly to weekly-only so it never renders or triggers on a phantom 5h bar.
@@ -1132,9 +1336,24 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		cwk = 0.0
 		cfh = 0.0
 	} else if !hasCwk && hasCfh {
-		cwk = cfh
+		if hasPrevHydrated && prevSnap.HasClaudeQuota && (prevSnap.ClaudeWeeklyReset != "" || prevSnap.ClaudeWeeklyFraction < 0.9999) {
+			cwk = prevSnap.ClaudeWeeklyFraction
+			cwkReset = prevSnap.ClaudeWeeklyReset
+		} else {
+			cwk = cfh
+		}
 	} else if !hasCfh && hasCwk {
-		cfh = cwk
+		if hasPrevHydrated && prevSnap.HasClaudeQuota && (prevSnap.ClaudeFiveHourReset != "" || prevSnap.ClaudeFiveHourFraction < 0.9999) {
+			if tPrev, ok := ParseResetTimestamp(prevSnap.ClaudeFiveHourReset); ok && !tPrev.After(fetchedNow) {
+				cfh = 1.0
+				cfhReset = ""
+			} else {
+				cfh = prevSnap.ClaudeFiveHourFraction
+				cfhReset = prevSnap.ClaudeFiveHourReset
+			}
+		} else {
+			cfh = cwk
+		}
 	}
 
 	minGem := math.Min(wk, fh)

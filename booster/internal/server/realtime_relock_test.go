@@ -225,3 +225,107 @@ assert.strictEqual(formatQuotaPct(0.0002), '0.1');
 		t.Fatalf("Control Center formatQuotaPct verification failed: %v\n%s", err, string(out))
 	}
 }
+
+// TestUISyncRealtimeQuota_SplitModeStatusAndWaitCarryDualStreamAvailableQuotas verifies AC-4:
+// 1. In Split mode, when the primary IDE account has 0% Gemini (reset 2:28 PM) while a healthy Gemini backup account
+//    has 98.3% Gemini AND the parallel split Claude slot holds an account with 40.4% Claude, BOTH /api/ui-sync/status
+//    and /api/ui-sync/wait MUST deliver quota_fresh=true with non-zero gemini_min_fraction (0.983) and split
+//    claude_min_fraction (0.404) so the IDE frontend never blocks the chat input with "Insufficient AI Credits"!
+func TestUISyncRealtimeQuota_SplitModeStatusAndWaitCarryDualStreamAvailableQuotas(t *testing.T) {
+	now := time.Now().UTC()
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, em := range []string{"primary.0gem@example.com", "backup.98gem@example.com", "slot.40claude@example.com"} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: em, AccessToken: "tok-" + em, RefreshToken: "rt-" + em, Expiry: now.Add(2 * time.Hour),
+			Tier: "PRO", ProjectID: "aicode-consumers", Status: "on",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	cfg := switcher.DefaultConfig()
+	cfg.QuotaPoolMode = switcher.PoolModeSplit
+	cfg.AllowPro = true
+	cfg.QuotaThreshold = 0.15
+	cfg.WeeklyQuotaThreshold = 0.001
+	_, _ = cfgStore.Update(cfg)
+
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	rstGem := now.Add(2 * time.Hour).UTC().Format(time.RFC3339)
+	rstCld := now.Add(4 * time.Hour).UTC().Format(time.RFC3339)
+	rstWk := now.Add(48 * time.Hour).UTC().Format(time.RFC3339)
+
+	// Primary account currently in IDE has 0% Gemini 5h!
+	qs.Set(switcher.AccountQuota{
+		Email: "primary.0gem@example.com", Tier: "PRO", ProjectID: "aicode-consumers",
+		WeeklyFraction: 0.71, FiveHourFraction: 0.0, WeeklyReset: rstWk, FiveHourReset: rstGem,
+		HasClaudeQuota: true, ClaudeWeeklyFraction: 0.0, ClaudeFiveHourFraction: 0.0, ClaudeWeeklyReset: rstWk, ClaudeFiveHourReset: rstCld,
+		LastUpdated: now,
+	})
+	// Backup Gemini account has 98.3% Gemini 5h!
+	qs.Set(switcher.AccountQuota{
+		Email: "backup.98gem@example.com", Tier: "PRO", ProjectID: "aicode-consumers",
+		WeeklyFraction: 0.99, FiveHourFraction: 0.983, WeeklyReset: rstWk, FiveHourReset: rstGem,
+		HasClaudeQuota: true, ClaudeWeeklyFraction: 0.50, ClaudeFiveHourFraction: 1.0, ClaudeWeeklyReset: rstWk,
+		LastUpdated: now,
+	})
+	// Dedicated split Claude slot account has 40.4% Claude 5h (and 20.2% Claude Weekly -> min 0.202)!
+	qs.Set(switcher.AccountQuota{
+		Email: "slot.40claude@example.com", Tier: "PRO", ProjectID: "aicode-consumers",
+		WeeklyFraction: 0.42, FiveHourFraction: 0.0, WeeklyReset: rstWk, FiveHourReset: rstGem,
+		HasClaudeQuota: true, ClaudeWeeklyFraction: 0.202, ClaudeFiveHourFraction: 0.404, ClaudeWeeklyReset: rstWk, ClaudeFiveHourReset: rstCld,
+		LastUpdated: now,
+	})
+
+	uiHub := uisync.NewHub()
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "primary.0gem@example.com", ActiveModelPool: "gemini"}
+		},
+		OnUISyncWithOverride: func(email string, proxyOverride bool) {
+			uiHub.NotifyWithOverride(email, proxyOverride)
+		},
+	})
+	p := eng.AttachNewCloudCodeProxy("http://127.0.0.1:1")
+	p.SetTarget(ccpaproxy.TargetAccount{Email: "primary.0gem@example.com", AccessToken: "tok-p", ProjectID: "aicode-consumers", Expiry: now.Add(2 * time.Hour)})
+	p.SetPoolTarget(ccpaproxy.PoolClaude, ccpaproxy.TargetAccount{Email: "slot.40claude@example.com", AccessToken: "tok-c", ProjectID: "aicode-consumers", Expiry: now.Add(2 * time.Hour)})
+	uiHub.SeedEmailWithOverride("primary.0gem@example.com", true)
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	srv := server.New(vStore, flowMgr, nil)
+	srv.SetSwitcherEngine(eng, cfgStore)
+	srv.SetUISync(uiHub, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, ep := range []string{"/api/ui-sync/status", "/api/ui-sync/wait?since=0&timeout_ms=200"} {
+		resp, err := http.Get(ts.URL + ep)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", ep, err)
+		}
+		var snap map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+			t.Fatalf("decode %s failed: %v", ep, err)
+		}
+		_ = resp.Body.Close()
+
+		if fresh, _ := snap["quota_fresh"].(bool); !fresh {
+			t.Fatalf("expected quota_fresh=true on %s, got %+v", ep, snap)
+		}
+		gf, _ := snap["gemini_min_fraction"].(float64)
+		if math.Abs(gf-0.983) > 1e-4 {
+			t.Fatalf("expected %s gemini_min_fraction=0.983 from healthy split Gemini backup (preventing Insufficient AI Credits lock), got %v", ep, snap["gemini_min_fraction"])
+		}
+		cf, _ := snap["claude_min_fraction"].(float64)
+		if math.Abs(cf-0.202) > 1e-4 {
+			t.Fatalf("expected %s claude_min_fraction=0.202 from active split Claude slot, got %v", ep, snap["claude_min_fraction"])
+		}
+	}
+}

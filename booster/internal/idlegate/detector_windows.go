@@ -416,6 +416,21 @@ func cloneUserStatusSummary(in *UserQuotaCreditsSummary) *UserQuotaCreditsSummar
 	if len(in.SupportedModels) > 0 {
 		cp.SupportedModels = append([]string(nil), in.SupportedModels...)
 	}
+	if len(in.ModelAliases) > 0 {
+		cp.ModelAliases = make(map[string]string, len(in.ModelAliases))
+		for k, v := range in.ModelAliases {
+			cp.ModelAliases[k] = v
+		}
+	}
+	if len(in.ModelPools) > 0 {
+		cp.ModelPools = make(map[string]string, len(in.ModelPools))
+		for k, v := range in.ModelPools {
+			cp.ModelPools[k] = v
+		}
+	}
+	if len(in.LiveObservations) > 0 {
+		cp.LiveObservations = append([]LivePoolQuotaObservation(nil), in.LiveObservations...)
+	}
 	return &cp
 }
 

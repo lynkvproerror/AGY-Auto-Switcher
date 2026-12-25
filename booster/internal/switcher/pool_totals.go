@@ -50,7 +50,7 @@ func ComputePoolTotals(views []Candidate) PoolTotals {
 	var gWk, gFh, cWk, cFh float64
 	var out PoolTotals
 	for _, c := range views {
-		if !strings.EqualFold(strings.TrimSpace(c.Status), "on") || c.IsForbidden {
+		if !strings.EqualFold(strings.TrimSpace(c.Status), "on") || c.IsForbidden || c.UnhydratedPlaceholder {
 			continue
 		}
 		out.Gemini.Accounts++

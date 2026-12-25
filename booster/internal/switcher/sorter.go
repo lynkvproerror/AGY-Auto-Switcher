@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"as-oauth-booster/internal/vault"
@@ -34,9 +35,116 @@ type AccountQuota struct {
 	TosBlocked             bool      `json:"tos_blocked,omitempty"`
 	ErrorMessage           string    `json:"error_message,omitempty"`
 	ValidationURL          string    `json:"validation_url,omitempty"`
-	SupportedModels        []string  `json:"supported_models,omitempty"`
-	UnsupportedModels      []string  `json:"unsupported_models,omitempty"`
-	LastUpdated            time.Time `json:"last_updated,omitempty"`
+	SupportedModels        []string             `json:"supported_models,omitempty"`
+	UnsupportedModels      []string             `json:"unsupported_models,omitempty"`
+	UnsupportedModelAt     map[string]time.Time `json:"unsupported_model_at,omitempty"`
+	LastUpdated            time.Time            `json:"last_updated,omitempty"`
+}
+
+// UnsupportedModelTTL bounds how long a transient backend 404 model rejection stays sticky before automatic re-trial.
+const UnsupportedModelTTL = 6 * time.Hour
+
+func cloneUnsupportedModelAt(in map[string]time.Time) map[string]time.Time {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(in))
+	for k, v := range in {
+		if m := strings.TrimSpace(k); m != "" && !v.IsZero() {
+			out[m] = v.UTC()
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func lookupUnsupportedRecordedAt(at map[string]time.Time, modelID string) (time.Time, bool) {
+	if len(at) == 0 {
+		return time.Time{}, false
+	}
+	if ts, ok := at[strings.TrimSpace(modelID)]; ok && !ts.IsZero() {
+		return ts, true
+	}
+	for k, ts := range at {
+		if !ts.IsZero() && ModelsEquivalent(k, modelID) {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// PruneStaleOrContradictedUnsupportedModels cleans UnsupportedModels against TTL expiry and authoritative SupportedModels:
+//   - Any entry whose UnsupportedModelAt timestamp is older than UnsupportedModelTTL (6h) is pruned.
+//   - Any legacy entry WITHOUT an UnsupportedModelAt timestamp that is explicitly present in SupportedModels on a
+//     non-PRO_TRIAL account (e.g. historical pre-switch 404 misattribution) is immediately self-healed.
+func PruneStaleOrContradictedUnsupportedModels(
+	tier string,
+	supported []string,
+	unsupported []string,
+	recordedAt map[string]time.Time,
+	now time.Time,
+) ([]string, map[string]time.Time) {
+	if len(unsupported) == 0 {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	isTrial := CanonicalTierGroup(tier) == TierGroupTrial
+	sup := make(map[string]bool, len(supported)*2)
+	for _, sm := range supported {
+		for _, al := range CanonicalModelAliases(sm) {
+			sup[al] = true
+		}
+	}
+	var kept []string
+	var keptAt map[string]time.Time
+	for _, um := range unsupported {
+		m := strings.TrimSpace(um)
+		if m == "" {
+			continue
+		}
+		ts, hasTS := lookupUnsupportedRecordedAt(recordedAt, m)
+		if hasTS {
+			if now.Sub(ts) >= UnsupportedModelTTL {
+				continue
+			}
+		} else if len(sup) > 0 && !(isTrial && isBlockedOnProTrial(m)) {
+			inSup := false
+			for _, al := range CanonicalModelAliases(m) {
+				if sup[al] {
+					inSup = true
+					break
+				}
+			}
+			if inSup {
+				continue
+			}
+		}
+		dup := false
+		for _, ex := range kept {
+			if ModelsEquivalent(ex, m) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		kept = append(kept, m)
+		if hasTS {
+			if keptAt == nil {
+				keptAt = make(map[string]time.Time, len(unsupported))
+			}
+			keptAt[m] = ts.UTC()
+		}
+	}
+	if len(kept) > 1 {
+		sort.Strings(kept)
+	}
+	return kept, keptAt
 }
 
 func isBlockedOnProTrial(modelID string) bool {
@@ -101,6 +209,78 @@ var wireSlugToPlaceholder = map[string]string{
 	"claude-sonnet-5-5-high":       "MODEL_PLACEHOLDER_M405",
 }
 
+var (
+	dynamicModelMu          sync.RWMutex
+	dynamicSlugToEnum       = map[string]string{}
+	dynamicEnumToSlug       = map[string]string{}
+	dynamicModelPoolByToken = map[string]string{}
+)
+
+// RegisterDynamicModelMetadata records live wireSlug <-> internal placeholder and model-pool metadata discovered from
+// language_server.exe GetUserStatus so newly shipped Claude/GPT/Gemini placeholders are classified accurately at runtime.
+func RegisterDynamicModelMetadata(wireSlug string, placeholderEnum string, labelOrPoolHint string) {
+	slug := strings.ToLower(strings.TrimSpace(wireSlug))
+	slug = strings.TrimSuffix(slug, "-disabled")
+	ph := strings.TrimSpace(placeholderEnum)
+	phLow := strings.ToLower(ph)
+	hint := strings.ToLower(strings.TrimSpace(labelOrPoolHint))
+
+	pool := ""
+	switch {
+	case hint == PoolModeClaude || hint == PoolModeGemini:
+		pool = hint
+	case strings.Contains(hint+" "+slug+" "+phLow, "claude") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "sonnet") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "opus") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "haiku") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "gpt") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "o1-") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "o3-") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "o4-") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "3p") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "anthropic") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "openai"):
+		pool = PoolModeClaude
+	case strings.Contains(hint+" "+slug+" "+phLow, "gemini") ||
+		strings.Contains(hint+" "+slug+" "+phLow, "orchestrator"):
+		pool = PoolModeGemini
+	}
+
+	dynamicModelMu.Lock()
+	if slug != "" && ph != "" {
+		dynamicSlugToEnum[slug] = ph
+		dynamicEnumToSlug[phLow] = slug
+	}
+	if pool != "" {
+		if slug != "" {
+			dynamicModelPoolByToken[slug] = pool
+		}
+		if phLow != "" {
+			dynamicModelPoolByToken[phLow] = pool
+		}
+	}
+	dynamicModelMu.Unlock()
+}
+
+// LookupDynamicModelPool returns any dynamically learned model pool ("gemini" | "claude") for modelID or "".
+func LookupDynamicModelPool(modelID string) string {
+	raw := strings.ToLower(strings.TrimSpace(modelID))
+	if raw == "" {
+		return ""
+	}
+	dynamicModelMu.RLock()
+	p := dynamicModelPoolByToken[raw]
+	if p == "" {
+		if ph, ok := dynamicSlugToEnum[raw]; ok {
+			p = dynamicModelPoolByToken[strings.ToLower(ph)]
+		} else if sl, ok := dynamicEnumToSlug[raw]; ok {
+			p = dynamicModelPoolByToken[sl]
+		}
+	}
+	dynamicModelMu.RUnlock()
+	return p
+}
+
 // CanonicalModelAliases returns normalized lowercase lookup tokens for a model identifier, expanding known
 // Antigravity wire slugs ("gemini-4-carbon-high") and internal enum placeholders ("MODEL_PLACEHOLDER_M427")
 // bidirectionally so SupportedModels, UnsupportedModels, and pre-generation validation match across formats.
@@ -111,16 +291,36 @@ func CanonicalModelAliases(modelID string) []string {
 	}
 	low := strings.ToLower(raw)
 	out := []string{low}
-	if ph, ok := wireSlugToPlaceholder[low]; ok {
-		out = append(out, strings.ToLower(ph))
-		return out
+	appendUnique := func(tok string) {
+		t := strings.ToLower(strings.TrimSpace(tok))
+		if t == "" {
+			return
+		}
+		for _, ex := range out {
+			if ex == t {
+				return
+			}
+		}
+		out = append(out, t)
 	}
-	for slug, ph := range wireSlugToPlaceholder {
-		if strings.EqualFold(ph, raw) {
-			out = append(out, slug)
-			break
+	if ph, ok := wireSlugToPlaceholder[low]; ok {
+		appendUnique(ph)
+	} else {
+		for slug, ph := range wireSlugToPlaceholder {
+			if strings.EqualFold(ph, raw) {
+				appendUnique(slug)
+				break
+			}
 		}
 	}
+	dynamicModelMu.RLock()
+	if ph, ok := dynamicSlugToEnum[low]; ok {
+		appendUnique(ph)
+	}
+	if sl, ok := dynamicEnumToSlug[low]; ok {
+		appendUnique(sl)
+	}
+	dynamicModelMu.RUnlock()
 	return out
 }
 
@@ -153,8 +353,9 @@ func (q AccountQuota) SupportsRequiredModels(required []string) bool {
 	tierGrp := CanonicalTierGroup(q.Tier)
 	isTrial := tierGrp == TierGroupTrial
 	isFreeStarter := (tierGrp == TierGroupFree || tierGrp == TierGroupPlus) && !q.HasClaudeQuota
-	unsup := make(map[string]bool, len(q.UnsupportedModels)*2)
-	for _, m := range q.UnsupportedModels {
+	activeUnsup, _ := PruneStaleOrContradictedUnsupportedModels(q.Tier, q.SupportedModels, q.UnsupportedModels, q.UnsupportedModelAt, time.Now().UTC())
+	unsup := make(map[string]bool, len(activeUnsup)*2)
+	for _, m := range activeUnsup {
 		for _, al := range CanonicalModelAliases(m) {
 			unsup[al] = true
 		}
@@ -223,6 +424,7 @@ type Candidate struct {
 	IsActive               bool      `json:"is_active"`
 	Eligible               bool      `json:"eligible"`
 	IsForbidden            bool      `json:"is_forbidden,omitempty"`
+	UnhydratedPlaceholder  bool      `json:"unhydrated_placeholder,omitempty"`
 	SkipReason             string    `json:"skip_reason,omitempty"`
 	ValidationURL          string    `json:"validation_url,omitempty"`
 	runwayTier             int
@@ -703,6 +905,7 @@ func BuildAccountViewsForPool(
 			IsActive:               email == activeNorm,
 			Eligible:               true,
 			IsForbidden:            q.IsForbidden || q.TosBlocked,
+			UnhydratedPlaceholder:  !hasQ,
 			ValidationURL:          q.ValidationURL,
 		}
 

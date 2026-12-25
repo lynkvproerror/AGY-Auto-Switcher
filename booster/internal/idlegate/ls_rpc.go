@@ -868,38 +868,50 @@ func ClassifyQuotaResetWindow(resetTime string, now time.Time) string {
 	return "weekly"
 }
 
+// LivePoolQuotaObservation records an individual non-expired model quota observation (pool, fraction, and exact resetTime)
+// reported by language_server.exe GetUserStatus so QuotaStore can match against authoritative WeeklyReset/FiveHourReset
+// timestamps instead of guessing solely from remaining duration when a 7-day weekly window enters its final <5h15m.
+type LivePoolQuotaObservation struct {
+	Pool      string  `json:"pool"`
+	Fraction  float64 `json:"fraction"`
+	ResetTime string  `json:"reset_time,omitempty"`
+}
+
 // UserQuotaCreditsSummary captures live Google One AI credits, subscription tier, active IDE model, and pool-separated remaining quotas from GetUserStatus.
 type UserQuotaCreditsSummary struct {
-	Email                     string   `json:"email"`
-	UserTierID                string   `json:"user_tier_id,omitempty"`
-	UserTierName              string   `json:"user_tier_name,omitempty"`
-	AvailablePromptCredits    int      `json:"available_prompt_credits"`
-	AvailableFlowCredits      int      `json:"available_flow_credits"`
-	AICreditsAmount           int      `json:"ai_credits_amount"`
-	AICreditsMinUse           int      `json:"ai_credits_min_use"`
-	HasAICreditsInfo          bool     `json:"has_ai_credits_info"`
-	ActiveModelID             string   `json:"active_model_id,omitempty"`
-	ActiveModelLabel          string   `json:"active_model_label,omitempty"`
-	ActiveModelPool           string   `json:"active_model_pool,omitempty"`
-	ActiveModelFraction       float64  `json:"active_model_fraction"`
-	ActiveModelResetTime      string   `json:"active_model_reset_time,omitempty"`
-	HasActiveModelQuota       bool     `json:"has_active_model_quota"`
-	GeminiMinFraction         float64  `json:"gemini_min_fraction"`
-	HasGeminiQuota            bool     `json:"has_gemini_quota"`
-	GeminiWeeklyMinFraction   float64  `json:"gemini_weekly_min_fraction,omitempty"`
-	HasGeminiWeeklyQuota      bool     `json:"has_gemini_weekly_quota,omitempty"`
-	GeminiFiveHourMinFraction float64  `json:"gemini_five_hour_min_fraction,omitempty"`
-	HasGeminiFiveHourQuota    bool     `json:"has_gemini_five_hour_quota,omitempty"`
-	ClaudeMinFraction         float64  `json:"claude_min_fraction"`
-	HasClaudeQuota            bool     `json:"has_claude_quota"`
-	ClaudeWeeklyMinFraction   float64  `json:"claude_weekly_min_fraction,omitempty"`
-	HasClaudeWeeklyQuota      bool     `json:"has_claude_weekly_quota,omitempty"`
-	ClaudeFiveHourMinFraction float64  `json:"claude_five_hour_min_fraction,omitempty"`
-	HasClaudeFiveHourQuota    bool     `json:"has_claude_five_hour_quota,omitempty"`
-	MinModelFraction          float64  `json:"min_model_fraction"`
-	HasModelQuota             bool     `json:"has_model_quota"`
-	LowCreditsWarning         bool     `json:"low_credits_warning"`
-	SupportedModels           []string `json:"supported_models,omitempty"`
+	Email                     string                     `json:"email"`
+	UserTierID                string                     `json:"user_tier_id,omitempty"`
+	UserTierName              string                     `json:"user_tier_name,omitempty"`
+	AvailablePromptCredits    int                        `json:"available_prompt_credits"`
+	AvailableFlowCredits      int                        `json:"available_flow_credits"`
+	AICreditsAmount           int                        `json:"ai_credits_amount"`
+	AICreditsMinUse           int                        `json:"ai_credits_min_use"`
+	HasAICreditsInfo          bool                       `json:"has_ai_credits_info"`
+	ActiveModelID             string                     `json:"active_model_id,omitempty"`
+	ActiveModelLabel          string                     `json:"active_model_label,omitempty"`
+	ActiveModelPool           string                     `json:"active_model_pool,omitempty"`
+	ActiveModelFraction       float64                    `json:"active_model_fraction"`
+	ActiveModelResetTime      string                     `json:"active_model_reset_time,omitempty"`
+	HasActiveModelQuota       bool                       `json:"has_active_model_quota"`
+	GeminiMinFraction         float64                    `json:"gemini_min_fraction"`
+	HasGeminiQuota            bool                       `json:"has_gemini_quota"`
+	GeminiWeeklyMinFraction   float64                    `json:"gemini_weekly_min_fraction,omitempty"`
+	HasGeminiWeeklyQuota      bool                       `json:"has_gemini_weekly_quota,omitempty"`
+	GeminiFiveHourMinFraction float64                    `json:"gemini_five_hour_min_fraction,omitempty"`
+	HasGeminiFiveHourQuota    bool                       `json:"has_gemini_five_hour_quota,omitempty"`
+	ClaudeMinFraction         float64                    `json:"claude_min_fraction"`
+	HasClaudeQuota            bool                       `json:"has_claude_quota"`
+	ClaudeWeeklyMinFraction   float64                    `json:"claude_weekly_min_fraction,omitempty"`
+	HasClaudeWeeklyQuota      bool                       `json:"has_claude_weekly_quota,omitempty"`
+	ClaudeFiveHourMinFraction float64                    `json:"claude_five_hour_min_fraction,omitempty"`
+	HasClaudeFiveHourQuota    bool                       `json:"has_claude_five_hour_quota,omitempty"`
+	MinModelFraction          float64                    `json:"min_model_fraction"`
+	HasModelQuota             bool                       `json:"has_model_quota"`
+	LowCreditsWarning         bool                       `json:"low_credits_warning"`
+	SupportedModels           []string                   `json:"supported_models,omitempty"`
+	ModelAliases              map[string]string          `json:"model_aliases,omitempty"`
+	ModelPools                map[string]string          `json:"model_pools,omitempty"`
+	LiveObservations          []LivePoolQuotaObservation `json:"live_observations,omitempty"`
 }
 
 // ClassifyModelPool classifies a model label/identifier into "claude" (3P Claude & GPT pool) or "gemini".
@@ -910,6 +922,9 @@ func ClassifyModelPool(label string, modelID string) string {
 		strings.Contains(comb, "sonnet") ||
 		strings.Contains(comb, "opus") ||
 		strings.Contains(comb, "haiku") ||
+		strings.Contains(comb, "o1-") ||
+		strings.Contains(comb, "o3-") ||
+		strings.Contains(comb, "o4-") ||
 		strings.Contains(comb, "3p") ||
 		strings.Contains(comb, "anthropic") ||
 		strings.Contains(comb, "openai") {
@@ -1061,7 +1076,23 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 			seenSupported[cfgID] = true
 			sum.SupportedModels = append(sum.SupportedModels, cfgID)
 		}
-		pool := ClassifyModelPool(cfg.Label, cfgID)
+		pool := ClassifyModelPool(cfg.Label, slug+" "+cfgID)
+		cleanSlug := strings.TrimSuffix(slug, "-disabled")
+		if cleanSlug != "" && cfgID != "" {
+			if sum.ModelAliases == nil {
+				sum.ModelAliases = make(map[string]string, 16)
+			}
+			sum.ModelAliases[cleanSlug] = cfgID
+		}
+		if sum.ModelPools == nil {
+			sum.ModelPools = make(map[string]string, 24)
+		}
+		if cleanSlug != "" {
+			sum.ModelPools[cleanSlug] = pool
+		}
+		if cfgID != "" {
+			sum.ModelPools[strings.ToLower(cfgID)] = pool
+		}
 
 		if isDisabledCfg {
 			if sum.ActiveModelID != "" && cfgID == sum.ActiveModelID && sum.ActiveModelLabel == "" {
@@ -1106,6 +1137,13 @@ func QueryUserStatusSummaryRPC(ctx context.Context, baseURL string, csrfToken st
 
 		if !hasFrac {
 			continue
+		}
+		if winKind != "expired" {
+			sum.LiveObservations = append(sum.LiveObservations, LivePoolQuotaObservation{
+				Pool:      pool,
+				Fraction:  frac,
+				ResetTime: resetRaw,
+			})
 		}
 		if !sum.HasModelQuota || frac < sum.MinModelFraction {
 			sum.MinModelFraction = frac

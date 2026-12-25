@@ -3222,6 +3222,105 @@ win.addEventListener('focus', () => {
 	}
 }
 
+// TestObserverVersion13_LegacyPreloadAutoSyncsLiveQuotaAndUnlocksZeroPrimaryChat verifies AC-3:
+// When an already-open Antigravity window runs an older preload (window.__agyPreloadHandlesProxy === true,
+// window.__agyPreloadHandlesQuota === undefined) AND language_server.exe RAM still returns an old 0%-Gemini email
+// (old.zero@example.com) different from /api/ui-sync/status (healthy.split@example.com), hot-upgrading to
+// ObserverVersion >= 13 MUST automatically fetch /api/ui-sync/status and patch GetUserStatus model quotas to
+// non-zero (isExhausted=false) so the chat input box unlocks immediately without restarting Antigravity!
+func TestObserverVersion13_LegacyPreloadAutoSyncsLiveQuotaAndUnlocksZeroPrimaryChat(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	if uisync.ObserverVersion < 13 {
+		t.Fatalf("expected ObserverVersion >= 13, got %d", uisync.ObserverVersion)
+	}
+
+	obsJS := uisync.RenderMainWorldObserverJS()
+	script := `
+const assert = require('assert');
+let statusFetches = 0;
+
+const win = {
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  // Legacy preload set __agyPreloadHandlesProxy=true, but NEVER set __agyPreloadHandlesQuota and NEVER called __agySetLiveQuota!
+  __agyPreloadHandlesProxy: true,
+  __agyUiSyncVer: 12,
+  __agyEnsureOnboardingSync: async () => {},
+  fetch: async (url) => {
+    const u = String(url);
+    if (u.includes('/api/ui-sync/status')) {
+      statusFetches++;
+      return new Response(JSON.stringify({
+        email: 'healthy.split@example.com',
+        proxy_override: false,
+        quota_fresh: true,
+        gemini_min_fraction: 0.983,
+        gemini_reset_time: '2026-12-25T10:59:04Z',
+        claude_min_fraction: 0.404,
+        claude_reset_time: '2026-12-25T12:00:00Z',
+        has_claude_quota: true,
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('/GetUserStatus')) {
+      // Simulate language_server.exe RAM still holding old.zero@example.com at 0% Gemini (isExhausted: true)!
+      return new Response(JSON.stringify({
+        userStatus: {
+          email: 'old.zero@example.com',
+          cascadeModelConfigData: {
+            clientModelConfigs: [
+              {
+                label: 'Gemini Carbon (High)',
+                modelId: 'gemini-4-carbon-high',
+                modelOrAlias: { model: 'MODEL_PLACEHOLDER_M427' },
+                quotaInfo: { remainingFraction: 0, resetTime: '2026-12-25T07:28:24Z', isExhausted: true },
+              },
+              {
+                label: 'Claude Haiku 4.5',
+                modelId: 'claude-haiku-4-5',
+                modelOrAlias: { model: 'MODEL_CLAUDE_HAIKU' },
+                quotaInfo: { remainingFraction: 0, resetTime: '2026-12-25T07:28:24Z', isExhausted: true },
+              },
+            ],
+          },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  },
+  setInterval: () => 1,
+  clearInterval: () => {},
+  addEventListener: () => {},
+};
+globalThis.window = win;
+globalThis.Response = Response;
+win.__agyObsHooks = { onFetch: (orig, input, init) => orig(input, init) };
+
+` + obsJS + `
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(statusFetches >= 1, 'Expected v13 hot-upgrade on legacy preload to auto-fetch /api/ui-sync/status');
+
+  const res = await win.fetch('https://127.0.0.1:55123/exa.language_server_pb.LanguageServerService/GetUserStatus');
+  const body = await res.json();
+  const cfgs = body.userStatus.cascadeModelConfigData.clientModelConfigs;
+  assert.strictEqual(cfgs[0].quotaInfo.remainingFraction, 0.983, 'Expected Gemini Carbon unlocked to 0.983 despite old.zero email mismatch');
+  assert.strictEqual(cfgs[0].quotaInfo.isExhausted, false, 'Expected Gemini Carbon isExhausted=false');
+  assert.strictEqual(cfgs[1].quotaInfo.remainingFraction, 0.404, 'Expected Claude Haiku unlocked to 0.404');
+  assert.strictEqual(cfgs[1].quotaInfo.isExhausted, false, 'Expected Claude Haiku isExhausted=false');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	v13Path := filepath.Join(t.TempDir(), "verify_v13_legacy_preload_unlock.js")
+	if err := os.WriteFile(v13Path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("node", v13Path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ObserverVersion=13 legacy preload unlock verification failed: %v\n%s", err, string(out))
+	}
+}
+
 
 
 

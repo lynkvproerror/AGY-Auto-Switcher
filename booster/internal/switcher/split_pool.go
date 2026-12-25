@@ -3,6 +3,7 @@ package switcher
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -28,6 +29,43 @@ func SplitPrimaryTriggerAllowed(poolMode string, geminiRecent bool, quotaStalled
 		return true
 	}
 	return geminiRecent || quotaStalled
+}
+
+// SplitPrimaryZeroLockoutTriggerAllowed extends SplitPrimaryTriggerAllowed for the idle 0%-Gemini IDE lockout case:
+// when the session is IDLE (!gateBusy), the IDE's active model pool is Gemini, the primary account's hydrated Gemini
+// bucket is strictly 0% (which causes Antigravity's native UI to block sending messages before any request reaches
+// ccpaproxy), AND at least one positive-quota Gemini backup account exists, WatchLoop is permitted to switch the
+// primary account onto that healthy Gemini backup while anchoring the old primary's Claude quota into PoolClaude.
+func SplitPrimaryZeroLockoutTriggerAllowed(
+	poolMode string,
+	geminiRecent bool,
+	quotaStalled bool,
+	gateBusy bool,
+	activeModelPool string,
+	activeQuota AccountQuota,
+	hasQuota bool,
+	hasPositiveGeminiBackup bool,
+) bool {
+	if SplitPrimaryTriggerAllowed(poolMode, geminiRecent, quotaStalled) {
+		return true
+	}
+	if gateBusy || !hasQuota || !hasPositiveGeminiBackup {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(activeModelPool), PoolModeClaude) {
+		return false
+	}
+	if activeQuota.FromLiveSummaryOnly {
+		return false
+	}
+	hydrated := activeQuota.ProjectID != "" || activeQuota.WeeklyReset != "" || activeQuota.FiveHourReset != ""
+	if !hydrated {
+		return false
+	}
+	if IsFreeWeeklyOnlyGemini(activeQuota.Tier, activeQuota.WeeklyFraction, activeQuota.FiveHourFraction, activeQuota.FiveHourReset) {
+		return activeQuota.WeeklyFraction <= 0
+	}
+	return activeQuota.WeeklyFraction <= 0 || activeQuota.FiveHourFraction <= 0
 }
 
 func (e *Engine) recordPoolActivity(modelID string) {
@@ -194,7 +232,92 @@ func (e *Engine) claudeSlotCandidateInvalidReason(email string, cfg Config) stri
 	return ""
 }
 
-// pickBestValidSplitClaudeTarget selects and prepares the highest-ranked valid Claude·GPT candidate excluding excludeEmail.
+// claudeSlotFallbackInvalidReason checks whether email can serve the split-mode Claude·GPT slot as a last-resort
+// below-threshold fallback (strictly > 0% on both Claude Weekly & 5h windows, enabled status/tier, healthy token, non-403).
+func (e *Engine) claudeSlotFallbackInvalidReason(email string, cfg Config) string {
+	em := strings.ToLower(strings.TrimSpace(email))
+	if e == nil || em == "" {
+		return "empty"
+	}
+	if e.deps.Store != nil {
+		cred, err := e.deps.Store.GetAccountCredential(em)
+		if err != nil {
+			return "pre_gen_account_deleted"
+		}
+		if strings.EqualFold(strings.TrimSpace(cred.Status), "off") {
+			return "pre_gen_account_off"
+		}
+	}
+	if !cfg.IsTierEnabled(e.resolveAccountTier(em)) {
+		return splitReasonTierDisabled
+	}
+	if e.deps.Health != nil {
+		if th, ok := e.deps.Health.Snapshot()[em]; ok && strings.EqualFold(strings.TrimSpace(th.Status), "revoked") {
+			return "token_revoked"
+		}
+	}
+	if e.deps.Quotas != nil {
+		if q, ok := e.deps.Quotas.Get(em); ok {
+			if q.IsForbidden || q.TosBlocked || strings.EqualFold(strings.TrimSpace(q.Status), "forbidden") || strings.EqualFold(strings.TrimSpace(q.Status), "VerifyRequired") {
+				return "pre_gen_forbidden"
+			}
+			hydrated := !q.FromLiveSummaryOnly && (q.ProjectID != "" || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != "")
+			if hydrated {
+				if !q.HasClaudeQuota {
+					return splitReasonNoClaude
+				}
+				if q.ClaudeWeeklyFraction <= 0 || q.ClaudeFiveHourFraction <= 0 {
+					return "pre_gen_claude_zero"
+				}
+			}
+			grp := CanonicalTierGroup(e.resolveAccountTier(em))
+			if (grp == TierGroupFree || grp == TierGroupPlus || grp == TierGroupTrial) && !q.HasClaudeQuota {
+				return splitReasonNoClaude
+			}
+		} else {
+			grp := CanonicalTierGroup(e.resolveAccountTier(em))
+			if grp == TierGroupFree || grp == TierGroupPlus || grp == TierGroupTrial {
+				return splitReasonNoClaude
+			}
+		}
+	}
+	return ""
+}
+
+func (e *Engine) hasClaudeCandidateAboveThreshold(excludeEmail string, cfg Config) bool {
+	if e == nil || e.deps.Store == nil {
+		return false
+	}
+	creds, err := e.deps.Store.ListAccountCredentials()
+	if err != nil {
+		return false
+	}
+	exNorm := strings.ToLower(strings.TrimSpace(excludeEmail))
+	for _, c := range creds {
+		em := strings.ToLower(strings.TrimSpace(c.Email))
+		if em == "" || em == exNorm {
+			continue
+		}
+		if e.claudeSlotCandidateInvalidReason(em, cfg) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) notifyUISyncForCurrentPrimary() {
+	if e == nil {
+		return
+	}
+	primaryEmail, _ := e.currentActiveContext()
+	if strings.TrimSpace(primaryEmail) == "" {
+		return
+	}
+	e.notifyUISync(primaryEmail, e.IsDeferredWinCredPending())
+}
+
+// pickBestValidSplitClaudeTarget selects and prepares the highest-ranked valid Claude·GPT candidate excluding excludeEmail,
+// preferring candidates above the configured threshold and gracefully falling back to positive-quota (> 0%) drain-zone candidates.
 func (e *Engine) pickBestValidSplitClaudeTarget(ctx context.Context, cfg Config, excludeEmail string, reqModelID ...string) (ccpaproxy.TargetAccount, bool) {
 	if e == nil || e.deps.Store == nil || e.deps.Quotas == nil {
 		return ccpaproxy.TargetAccount{}, false
@@ -205,16 +328,24 @@ func (e *Engine) pickBestValidSplitClaudeTarget(ctx context.Context, cfg Config,
 	if err != nil {
 		return ccpaproxy.TargetAccount{}, false
 	}
-	for i := 0; i < len(ranked) && i < 8; i++ {
-		em := strings.ToLower(strings.TrimSpace(ranked[i].Email))
-		if em == "" || em == exNorm || e.claudeSlotCandidateInvalidReason(em, cfg) != "" {
-			continue
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < len(ranked) && i < 12; i++ {
+			em := strings.ToLower(strings.TrimSpace(ranked[i].Email))
+			if em == "" || em == exNorm {
+				continue
+			}
+			if pass == 0 && e.claudeSlotCandidateInvalidReason(em, cfg) != "" {
+				continue
+			}
+			if pass == 1 && e.claudeSlotFallbackInvalidReason(em, cfg) != "" {
+				continue
+			}
+			cred, pErr := e.prepareCredential(ctx, em)
+			if pErr != nil {
+				continue
+			}
+			return e.buildProxyTarget(ctx, cred), true
 		}
-		cred, pErr := e.prepareCredential(ctx, em)
-		if pErr != nil {
-			continue
-		}
-		return e.buildProxyTarget(ctx, cred), true
 	}
 	return ccpaproxy.TargetAccount{}, false
 }
@@ -498,48 +629,57 @@ func (e *Engine) SwitchClaudePoolManual(ctx context.Context, targetEmail string)
 		}, nil
 	}
 
-	// Smart-pick #1 Claude candidate excluding current Claude-stream account
+	// Smart-pick #1 Claude candidate excluding current Claude-stream account (with drain-zone fallback if all <= threshold)
 	claudeCfg := splitClaudeConfig(cfg)
 	ranked, err := e.rankCandidatesWithConfig(claudeCfg, fromClaude, PoolModeClaude)
 	if err != nil {
 		return SwitchResult{}, err
 	}
-	for i := 0; i < len(ranked) && i < 8; i++ {
-		em := strings.ToLower(strings.TrimSpace(ranked[i].Email))
-		if em == "" || em == fromClaude || e.claudeSlotCandidateInvalidReason(em, cfg) != "" {
-			continue
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < len(ranked) && i < 12; i++ {
+			em := strings.ToLower(strings.TrimSpace(ranked[i].Email))
+			if em == "" || em == fromClaude {
+				continue
+			}
+			if pass == 0 && e.claudeSlotCandidateInvalidReason(em, cfg) != "" {
+				continue
+			}
+			if pass == 1 && e.claudeSlotFallbackInvalidReason(em, cfg) != "" {
+				continue
+			}
+			cred, pErr := e.prepareCredential(ctx, em)
+			if pErr != nil {
+				continue
+			}
+			if strings.EqualFold(em, primaryEmail) {
+				p.SetPoolTarget(ccpaproxy.PoolClaude, ccpaproxy.TargetAccount{})
+			} else {
+				p.SetPoolTarget(ccpaproxy.PoolClaude, e.buildProxyTarget(ctx, cred))
+			}
+			e.notifyUISyncForCurrentPrimary()
+			dur := time.Since(start)
+			msg := fmt.Sprintf("◆ Đã chọn tối ưu luồng Claude·GPT: %s → %s (%dms) · luồng Gemini (%s) giữ nguyên", nonEmptyEmail(fromClaude), em, dur.Milliseconds(), nonEmptyEmail(primaryEmail))
+			e.logTimeline(start, dur, "PROXY_POOL_MANUAL", msg)
+			e.appendEvent(SwitchEvent{
+				Timestamp:  time.Now(),
+				Mode:       "manual",
+				FromEmail:  fromClaude,
+				ToEmail:    em,
+				Success:    true,
+				Message:    msg,
+				DurationMs: dur.Milliseconds(),
+			})
+			return SwitchResult{
+				FromEmail:  fromClaude,
+				ToEmail:    em,
+				Mode:       "manual",
+				Reason:     "claude_pool_smart_pick",
+				DurationMs: dur.Milliseconds(),
+				HotSwapped: true,
+				SwitchedAt: time.Now(),
+				Duration:   dur,
+			}, nil
 		}
-		cred, pErr := e.prepareCredential(ctx, em)
-		if pErr != nil {
-			continue
-		}
-		if strings.EqualFold(em, primaryEmail) {
-			p.SetPoolTarget(ccpaproxy.PoolClaude, ccpaproxy.TargetAccount{})
-		} else {
-			p.SetPoolTarget(ccpaproxy.PoolClaude, e.buildProxyTarget(ctx, cred))
-		}
-		dur := time.Since(start)
-		msg := fmt.Sprintf("◆ Đã chọn tối ưu luồng Claude·GPT: %s → %s (%dms) · luồng Gemini (%s) giữ nguyên", nonEmptyEmail(fromClaude), em, dur.Milliseconds(), nonEmptyEmail(primaryEmail))
-		e.logTimeline(start, dur, "PROXY_POOL_MANUAL", msg)
-		e.appendEvent(SwitchEvent{
-			Timestamp:  time.Now(),
-			Mode:       "manual",
-			FromEmail:  fromClaude,
-			ToEmail:    em,
-			Success:    true,
-			Message:    msg,
-			DurationMs: dur.Milliseconds(),
-		})
-		return SwitchResult{
-			FromEmail:  fromClaude,
-			ToEmail:    em,
-			Mode:       "manual",
-			Reason:     "claude_pool_smart_pick",
-			DurationMs: dur.Milliseconds(),
-			HotSwapped: true,
-			SwitchedAt: time.Now(),
-			Duration:   dur,
-		}, nil
 	}
 	return SwitchResult{}, fmt.Errorf("không tìm thấy tài khoản Claude·GPT khả dụng nào khác")
 }
@@ -570,42 +710,57 @@ func (e *Engine) EvacuateSplitClaudeSlotIfInvalid(ctx context.Context, triggerRe
 	if inv == "" {
 		return false, cur.Email
 	}
+	// If the only reason is below-threshold (still > 0% Claude) and NO other account clears the threshold, keep draining it cleanly!
+	if inv == splitReasonClaudeThreshold && e.claudeSlotFallbackInvalidReason(cur.Email, cfg) == "" && !e.hasClaudeCandidateAboveThreshold(cur.Email, cfg) {
+		return false, cur.Email
+	}
 	oldEmail := strings.ToLower(strings.TrimSpace(cur.Email))
 	primaryEmail, _ := e.currentActiveContext()
 	// If primary IDE account itself is healthy for Claude, simply clear the split override so Claude shares primary cleanly
 	if primaryEmail != "" && !strings.EqualFold(primaryEmail, oldEmail) && e.claudeSlotCandidateInvalidReason(primaryEmail, cfg) == "" {
 		p.SetPoolTarget(ccpaproxy.PoolClaude, ccpaproxy.TargetAccount{})
+		e.notifyUISyncForCurrentPrimary()
 		msg := fmt.Sprintf("🔀 Đã thu hồi nhánh Claude·GPT khỏi %s (%s) về tài khoản IDE %s", oldEmail, nonEmptyReason(triggerReason, inv), primaryEmail)
 		e.logTimeline(time.Now(), 0, "PROXY_POOL_EVACUATE", msg)
 		return true, primaryEmail
 	}
 	claudeCfg := splitClaudeConfig(cfg)
 	if ranked, err := e.rankCandidatesWithConfig(claudeCfg, oldEmail, PoolModeClaude); err == nil {
-		for i := 0; i < len(ranked) && i < 8; i++ {
-			em := strings.ToLower(strings.TrimSpace(ranked[i].Email))
-			if em == "" || em == oldEmail || e.claudeSlotCandidateInvalidReason(em, cfg) != "" {
-				continue
+		for pass := 0; pass < 2; pass++ {
+			for i := 0; i < len(ranked) && i < 12; i++ {
+				em := strings.ToLower(strings.TrimSpace(ranked[i].Email))
+				if em == "" || em == oldEmail {
+					continue
+				}
+				if pass == 0 && e.claudeSlotCandidateInvalidReason(em, cfg) != "" {
+					continue
+				}
+				if pass == 1 && e.claudeSlotFallbackInvalidReason(em, cfg) != "" {
+					continue
+				}
+				cred, pErr := e.prepareCredential(ctx, em)
+				if pErr != nil {
+					continue
+				}
+				p.SetPoolTarget(ccpaproxy.PoolClaude, e.buildProxyTarget(ctx, cred))
+				e.notifyUISyncForCurrentPrimary()
+				now := time.Now()
+				msg := fmt.Sprintf("🔀 Đã sơ tán nhánh Claude·GPT khỏi %s (%s) → %s · tài khoản IDE giữ nguyên", oldEmail, nonEmptyReason(triggerReason, inv), em)
+				e.logTimeline(now, 0, "PROXY_POOL_EVACUATE", msg)
+				e.appendEvent(SwitchEvent{
+					Timestamp: now,
+					Mode:      "auto",
+					FromEmail: oldEmail,
+					ToEmail:   em,
+					Success:   true,
+					Message:   msg,
+				})
+				return true, em
 			}
-			cred, pErr := e.prepareCredential(ctx, em)
-			if pErr != nil {
-				continue
-			}
-			p.SetPoolTarget(ccpaproxy.PoolClaude, e.buildProxyTarget(ctx, cred))
-			now := time.Now()
-			msg := fmt.Sprintf("🔀 Đã sơ tán nhánh Claude·GPT khỏi %s (%s) → %s · tài khoản IDE giữ nguyên", oldEmail, nonEmptyReason(triggerReason, inv), em)
-			e.logTimeline(now, 0, "PROXY_POOL_EVACUATE", msg)
-			e.appendEvent(SwitchEvent{
-				Timestamp: now,
-				Mode:      "auto",
-				FromEmail: oldEmail,
-				ToEmail:   em,
-				Success:   true,
-				Message:   msg,
-			})
-			return true, em
 		}
 	}
 	p.SetPoolTarget(ccpaproxy.PoolClaude, ccpaproxy.TargetAccount{})
+	e.notifyUISyncForCurrentPrimary()
 	e.logTimeline(time.Now(), 0, "PROXY_POOL_EVACUATE", fmt.Sprintf("🔀 Đã giải phóng nhánh Claude·GPT khỏi %s (%s)", oldEmail, nonEmptyReason(triggerReason, inv)))
 	return true, ""
 }
@@ -706,6 +861,12 @@ func (e *Engine) validateProxyPoolTarget(_ context.Context, pool string, target 
 		return "", true
 	}
 	if reason := claudeSlotRejectReason(q, cfg); reason != "" {
+		// When the ONLY issue is below-threshold (still > 0% Claude) and NO other account clears the threshold,
+		// allow this drain-zone Claude account to execute the request instead of looping or dropping back to 0%!
+		if reason == splitReasonClaudeThreshold && q.ClaudeWeeklyFraction > 0 && q.ClaudeFiveHourFraction > 0 &&
+			!e.hasClaudeCandidateAboveThreshold(em, cfg) {
+			return "", true
+		}
 		if m := strings.TrimSpace(modelID); m != "" {
 			return reason + ":" + m, false
 		}
@@ -714,8 +875,9 @@ func (e *Engine) validateProxyPoolTarget(_ context.Context, pool string, target 
 	return "", true
 }
 
-// handleProxyPoolFailover rotates ONLY the split-mode Claude·GPT proxy slot onto the best Claude-ranked candidate.
-// It never touches the IDE identity (proxyActiveEmail, pinnedEmail, deferred WinCred commit, UI sync, rebind).
+// handleProxyPoolFailover rotates ONLY the split-mode Claude·GPT proxy slot onto the best Claude-ranked candidate,
+// preferring above-threshold accounts and seamlessly falling back to positive-quota (> 0%) drain-zone backups.
+// It never touches the IDE identity (proxyActiveEmail, pinnedEmail, deferred WinCred commit, rebind).
 func (e *Engine) handleProxyPoolFailover(ctx context.Context, pool string, failedEmail string, statusCode int, reason string) (ccpaproxy.TargetAccount, bool) {
 	if e == nil || e.deps.Store == nil || e.deps.Quotas == nil || e.deps.Config == nil {
 		return ccpaproxy.TargetAccount{}, false
@@ -726,8 +888,8 @@ func (e *Engine) handleProxyPoolFailover(ctx context.Context, pool string, faile
 	}
 	failedNorm := strings.ToLower(strings.TrimSpace(failedEmail))
 	baseReason, reqModelID := splitFailoverReasonAndModel(reason)
-	if !strings.HasPrefix(baseReason, "split_") {
-		// Real upstream / exhausted failures update quota bookkeeping; pure threshold rejections never zero quotas.
+	if !strings.HasPrefix(baseReason, "split_") && !strings.HasPrefix(baseReason, "pre_gen_") && !strings.HasSuffix(baseReason, "_threshold") {
+		// Only real upstream failures update quota bookkeeping; local pre-gen / split / threshold rejections never zero quotas.
 		e.recordProxyStepFailure(failedNorm, statusCode, PoolModeClaude, reqModelID)
 	}
 
@@ -737,39 +899,191 @@ func (e *Engine) handleProxyPoolFailover(ctx context.Context, pool string, faile
 		return ccpaproxy.TargetAccount{}, false
 	}
 	limit := len(ranked)
-	if limit > 8 {
-		limit = 8
+	if limit > 12 {
+		limit = 12
 	}
-	for i := 0; i < limit; i++ {
-		em := strings.ToLower(strings.TrimSpace(ranked[i].Email))
-		if em == "" || em == failedNorm {
-			continue
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < limit; i++ {
+			em := strings.ToLower(strings.TrimSpace(ranked[i].Email))
+			if em == "" || em == failedNorm {
+				continue
+			}
+			if pass == 0 && e.claudeSlotCandidateInvalidReason(em, cfg) != "" {
+				continue
+			}
+			if pass == 1 && e.claudeSlotFallbackInvalidReason(em, cfg) != "" {
+				continue
+			}
+			cred, pErr := e.prepareCredential(ctx, em)
+			if pErr != nil {
+				continue
+			}
+			target := e.buildProxyTarget(ctx, cred)
+			e.notifyUISyncForCurrentPrimary()
+			label := baseReason
+			if reqModelID != "" {
+				label = fmt.Sprintf("%s (%s)", baseReason, reqModelID)
+			}
+			now := time.Now()
+			msg := fmt.Sprintf("🔀 Nhánh Claude·GPT chạy song song: %s → %s (%d %s) · tài khoản chính IDE giữ nguyên", nonEmptyEmail(failedNorm), target.Email, statusCode, label)
+			e.logTimeline(now, 0, "PROXY_POOL_SWITCH", msg)
+			e.appendEvent(SwitchEvent{
+				Timestamp: now,
+				Mode:      "auto",
+				FromEmail: failedNorm,
+				ToEmail:   target.Email,
+				Success:   true,
+				Message:   msg,
+			})
+			return target, true
 		}
-		if e.claudeSlotCandidateInvalidReason(em, cfg) != "" {
-			// Only hop onto accounts whose tier is enabled, status is ON, and Claude windows clear thresholds
-			continue
-		}
-		cred, pErr := e.prepareCredential(ctx, em)
-		if pErr != nil {
-			continue
-		}
-		target := e.buildProxyTarget(ctx, cred)
-		label := baseReason
-		if reqModelID != "" {
-			label = fmt.Sprintf("%s (%s)", baseReason, reqModelID)
-		}
-		now := time.Now()
-		msg := fmt.Sprintf("🔀 Nhánh Claude·GPT chạy song song: %s → %s (%d %s) · tài khoản chính IDE giữ nguyên", nonEmptyEmail(failedNorm), target.Email, statusCode, label)
-		e.logTimeline(now, 0, "PROXY_POOL_SWITCH", msg)
-		e.appendEvent(SwitchEvent{
-			Timestamp: now,
-			Mode:      "auto",
-			FromEmail: failedNorm,
-			ToEmail:   target.Email,
-			Success:   true,
-			Message:   msg,
-		})
-		return target, true
 	}
 	return ccpaproxy.TargetAccount{}, false
+}
+
+// UISyncQuotaSnapshot describes the effective live Gemini and Claude·GPT quota fractions exposed to the IDE's
+// main-world UI Sync observer via /api/ui-sync/status and /api/ui-sync/wait.
+type UISyncQuotaSnapshot struct {
+	QuotaFresh        bool
+	GeminiMinFraction float64
+	GeminiResetTime   string
+	HasClaudeQuota    bool
+	ClaudeMinFraction float64
+	ClaudeResetTime   string
+}
+
+func isHydratedUISyncQuota(q AccountQuota) bool {
+	if q.FromLiveSummaryOnly || q.IsForbidden || q.TosBlocked {
+		return false
+	}
+	return q.ProjectID != "" || q.WeeklyReset != "" || q.FiveHourReset != "" || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != ""
+}
+
+func geminiMinAndResetForQuota(q AccountQuota) (float64, string) {
+	if IsFreeWeeklyOnlyGemini(q.Tier, q.WeeklyFraction, q.FiveHourFraction, q.FiveHourReset) {
+		return q.WeeklyFraction, q.WeeklyReset
+	}
+	gemMin := math.Min(q.WeeklyFraction, q.FiveHourFraction)
+	gemReset := q.FiveHourReset
+	if q.WeeklyFraction < q.FiveHourFraction || strings.TrimSpace(gemReset) == "" {
+		gemReset = q.WeeklyReset
+	}
+	return gemMin, gemReset
+}
+
+func claudeMinAndResetForQuota(q AccountQuota) (float64, string) {
+	cldMin := math.Min(q.ClaudeWeeklyFraction, q.ClaudeFiveHourFraction)
+	cldReset := q.ClaudeFiveHourReset
+	if q.ClaudeWeeklyFraction < q.ClaudeFiveHourFraction || strings.TrimSpace(cldReset) == "" {
+		cldReset = q.ClaudeWeeklyReset
+	}
+	return cldMin, cldReset
+}
+
+// EffectiveUISyncQuotaSnapshot resolves the effective per-pool quota snapshot for the IDE frontend:
+//   - Always starts from primaryEmail's hydrated Gemini + Claude·GPT quota.
+//   - In Split mode, Claude·GPT quota reflects the dedicated parallel Claude slot (or #1 valid Claude backup when primary
+//     is at 0% Claude and auto-switch is enabled), and Gemini quota reflects the #1 healthy Gemini backup whenever the
+//     primary account's Gemini bucket is 0% (e.g. while only Claude was running) so Antigravity's native frontend gate
+//     NEVER locks the chat input box with "Insufficient AI Credits" while ccpaproxy has healthy backup quota ready!
+func (e *Engine) EffectiveUISyncQuotaSnapshot(primaryEmail string) UISyncQuotaSnapshot {
+	var out UISyncQuotaSnapshot
+	if e == nil || e.deps.Quotas == nil {
+		return out
+	}
+	em := strings.ToLower(strings.TrimSpace(primaryEmail))
+	if em == "" {
+		return out
+	}
+	q, ok := e.GetAccountQuota(em)
+	if !ok || !isHydratedUISyncQuota(q) {
+		return out
+	}
+	gemMin, gemReset := geminiMinAndResetForQuota(q)
+	out.QuotaFresh = true
+	out.GeminiMinFraction = gemMin
+	out.GeminiResetTime = gemReset
+	out.HasClaudeQuota = q.HasClaudeQuota
+	if q.HasClaudeQuota {
+		out.ClaudeMinFraction, out.ClaudeResetTime = claudeMinAndResetForQuota(q)
+	}
+
+	if e.deps.Config == nil {
+		return out
+	}
+	cfg := e.deps.Config.Get()
+	mode := normalizePoolMode(cfg.QuotaPoolMode)
+	isSplit := mode == PoolModeSplit
+	if !isSplit && !cfg.AutoSwitchEnabled {
+		return out
+	}
+
+	// 1. Claude·GPT stream: in Split mode use dedicated PoolClaude slot when active; whenever Claude on primary is 0%
+	// and AutoSwitchEnabled is on (in Split, Auto, or Claude/Both modes), advertise the #1 positive-quota Claude backup
+	// (including drain-zone > 0%) so Antigravity's input gate stays unlocked for immediate pre-gen failover!
+	var claudeSlotEmail string
+	if isSplit {
+		e.proxyMu.Lock()
+		p := e.cloudCodeProxy
+		e.proxyMu.Unlock()
+		if p != nil {
+			if ct, hasCT := p.CurrentPoolTarget(ccpaproxy.PoolClaude); hasCT && strings.TrimSpace(ct.Email) != "" {
+				claudeSlotEmail = strings.ToLower(strings.TrimSpace(ct.Email))
+			}
+		}
+	}
+	if claudeSlotEmail != "" && !strings.EqualFold(claudeSlotEmail, em) {
+		if cq, okC := e.GetAccountQuota(claudeSlotEmail); okC && isHydratedUISyncQuota(cq) && cq.HasClaudeQuota {
+			cMin, cRst := claudeMinAndResetForQuota(cq)
+			if cMin > 0 || !out.HasClaudeQuota || out.ClaudeMinFraction <= 0 {
+				out.HasClaudeQuota = true
+				out.ClaudeMinFraction = cMin
+				out.ClaudeResetTime = cRst
+			}
+		}
+	} else if cfg.AutoSwitchEnabled && mode != PoolModeGemini && (!out.HasClaudeQuota || out.ClaudeMinFraction <= 0) {
+		claudeCfg := splitClaudeConfig(cfg)
+		if ranked, err := e.rankCandidatesWithConfig(claudeCfg, em, PoolModeClaude); err == nil {
+			for i := 0; i < len(ranked) && i < 12; i++ {
+				candEm := strings.ToLower(strings.TrimSpace(ranked[i].Email))
+				if candEm == "" || e.claudeSlotFallbackInvalidReason(candEm, cfg) != "" {
+					continue
+				}
+				if cq, okC := e.GetAccountQuota(candEm); okC && isHydratedUISyncQuota(cq) && cq.HasClaudeQuota {
+					cMin, cRst := claudeMinAndResetForQuota(cq)
+					if cMin > 0 {
+						out.HasClaudeQuota = true
+						out.ClaudeMinFraction = cMin
+						out.ClaudeResetTime = cRst
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Gemini stream: if primary Gemini is 0% while auto-switch has a positive-quota Gemini backup ready,
+	// advertise that backup's Gemini fraction so Antigravity's input box stays unlocked for immediate pre-gen failover!
+	if cfg.AutoSwitchEnabled && mode != PoolModeClaude && out.GeminiMinFraction <= 0 {
+		gemCfg := cfg
+		gemCfg.QuotaPoolMode = PoolModeGemini
+		if ranked, err := e.rankCandidatesWithConfig(gemCfg, em, PoolModeGemini); err == nil {
+			for i := 0; i < len(ranked) && i < 12; i++ {
+				candEm := strings.ToLower(strings.TrimSpace(ranked[i].Email))
+				if candEm == "" || e.isCandidateVerifiedPoolZero(candEm, PoolModeGemini) {
+					continue
+				}
+				if gq, okG := e.GetAccountQuota(candEm); okG && isHydratedUISyncQuota(gq) {
+					gMin, gRst := geminiMinAndResetForQuota(gq)
+					if gMin > 0 {
+						out.GeminiMinFraction = gMin
+						out.GeminiResetTime = gRst
+						break
+					}
+				}
+			}
+		}
+	}
+
+	return out
 }

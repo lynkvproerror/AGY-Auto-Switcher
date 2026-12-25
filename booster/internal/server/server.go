@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -267,34 +266,24 @@ func (s *Server) Handler() http.Handler {
 			"bridge_marker":     uisync.BridgeMarker,
 			"quota_fresh":       false,
 		}
-		if s.switcherEngine != nil && strings.TrimSpace(curEmail) != "" {
-			if q, ok := s.switcherEngine.GetAccountQuota(curEmail); ok && !q.FromLiveSummaryOnly && !q.IsForbidden && !q.TosBlocked {
-				hydrated := q.ProjectID != "" || q.WeeklyReset != "" || q.FiveHourReset != "" || q.ClaudeWeeklyReset != "" || q.ClaudeFiveHourReset != ""
-				if hydrated {
-					gemMin := math.Min(q.WeeklyFraction, q.FiveHourFraction)
-					gemReset := q.FiveHourReset
-					if switcher.IsFreeWeeklyOnlyGemini(q.Tier, q.WeeklyFraction, q.FiveHourFraction, q.FiveHourReset) {
-						gemMin = q.WeeklyFraction
-						gemReset = q.WeeklyReset
-					} else if q.WeeklyFraction < q.FiveHourFraction || strings.TrimSpace(gemReset) == "" {
-						gemReset = q.WeeklyReset
-					}
-					out["quota_fresh"] = true
-					out["gemini_min_fraction"] = gemMin
-					out["gemini_reset_time"] = gemReset
-					out["has_claude_quota"] = q.HasClaudeQuota
-					if q.HasClaudeQuota {
-						cldMin := math.Min(q.ClaudeWeeklyFraction, q.ClaudeFiveHourFraction)
-						cldReset := q.ClaudeFiveHourReset
-						if q.ClaudeWeeklyFraction < q.ClaudeFiveHourFraction || strings.TrimSpace(cldReset) == "" {
-							cldReset = q.ClaudeWeeklyReset
-						}
-						out["claude_min_fraction"] = cldMin
-						out["claude_reset_time"] = cldReset
-					}
-				}
+		applyUISyncQuotaFields := func(dst map[string]any, email string) {
+			if s.switcherEngine == nil || strings.TrimSpace(email) == "" {
+				return
+			}
+			qSnap := s.switcherEngine.EffectiveUISyncQuotaSnapshot(email)
+			if !qSnap.QuotaFresh {
+				return
+			}
+			dst["quota_fresh"] = true
+			dst["gemini_min_fraction"] = qSnap.GeminiMinFraction
+			dst["gemini_reset_time"] = qSnap.GeminiResetTime
+			dst["has_claude_quota"] = qSnap.HasClaudeQuota
+			if qSnap.HasClaudeQuota {
+				dst["claude_min_fraction"] = qSnap.ClaudeMinFraction
+				dst["claude_reset_time"] = qSnap.ClaudeResetTime
 			}
 		}
+		applyUISyncQuotaFields(out, curEmail)
 		return out
 	}
 
@@ -1330,7 +1319,36 @@ func (s *Server) Handler() http.Handler {
 				s.switcherEngine.SchedulePostUISyncProxyRelock()
 			}
 		}
-		writeJSON(w, http.StatusOK, ev)
+		payload := map[string]any{
+			"seq":          ev.Seq,
+			"email":        ev.Email,
+			"observer_ver": ev.ObserverVersion,
+			"updated_at":   ev.UpdatedAt,
+			"quota_fresh":  false,
+		}
+		if ev.DisplayName != "" {
+			payload["display_name"] = ev.DisplayName
+		}
+		if ev.AvatarURL != "" {
+			payload["avatar_url"] = ev.AvatarURL
+		}
+		if ev.ProxyOverride {
+			payload["proxy_override"] = true
+		}
+		if s.switcherEngine != nil && strings.TrimSpace(ev.Email) != "" {
+			qSnap := s.switcherEngine.EffectiveUISyncQuotaSnapshot(ev.Email)
+			if qSnap.QuotaFresh {
+				payload["quota_fresh"] = true
+				payload["gemini_min_fraction"] = qSnap.GeminiMinFraction
+				payload["gemini_reset_time"] = qSnap.GeminiResetTime
+				payload["has_claude_quota"] = qSnap.HasClaudeQuota
+				if qSnap.HasClaudeQuota {
+					payload["claude_min_fraction"] = qSnap.ClaudeMinFraction
+					payload["claude_reset_time"] = qSnap.ClaudeResetTime
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, payload)
 	})
 
 	mux.HandleFunc("/api/ui-sync/observer.js", func(w http.ResponseWriter, r *http.Request) {

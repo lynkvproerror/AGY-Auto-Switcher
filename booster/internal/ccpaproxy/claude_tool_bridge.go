@@ -26,8 +26,115 @@ const (
 	TurnCommitToolName         = "turn_commit"
 	ToolResultLeakOpen         = "[tool_result:"
 	ToolResultLeakClose        = "[/tool_result]"
-	ClaudeEngineVersion        = "4.4.1-dual-zero-quota"
+	ClaudeEngineVersion        = "4.4.2-dual-zero-quota"
 )
+
+func isToolResultHeaderChar(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') ||
+		(ch >= 'A' && ch <= 'Z') ||
+		(ch >= '0' && ch <= '9') ||
+		ch == ' ' || ch == '\t' ||
+		ch == '_' || ch == '-' || ch == '.' || ch == ':' || ch == '/' || ch == '='
+}
+
+func isValidToolResultLeakHeader(rawHdr string) bool {
+	hdr := strings.TrimSpace(rawHdr)
+	if hdr == "" || len(hdr) > 160 || strings.Contains(hdr, "..") {
+		return false
+	}
+	c0 := hdr[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9') || c0 == '_') {
+		return false
+	}
+	fields := strings.Fields(hdr)
+	if len(fields) == 0 || len(fields) > 2 {
+		return false
+	}
+	for i := 0; i < len(fields[0]); i++ {
+		ch := fields[0][i]
+		if !isToolResultHeaderChar(ch) || ch == '=' {
+			return false
+		}
+	}
+	if len(fields) == 2 {
+		if !strings.HasPrefix(fields[1], "id=") || len(fields[1]) <= 3 {
+			return false
+		}
+		for i := 3; i < len(fields[1]); i++ {
+			ch := fields[1][i]
+			if !isToolResultHeaderChar(ch) || ch == '=' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// findRealToolResultLeakOpen locates a genuine echoed `[tool_result: <tool>( id=<id>)?]` envelope header
+// at a line boundary (or immediately following `[/tool_result]`) followed by `\r`, `\n`, or `{`,
+// ensuring inline Markdown prose (e.g. `` `[tool_result: ...]` ``) is never swallowed.
+func findRealToolResultLeakOpen(str string, firstAtLineStart bool) (matchIdx int, holdFromIdx int) {
+	if str == "" {
+		return -1, -1
+	}
+	searchPos := 0
+	for searchPos < len(str) {
+		rel := strings.Index(str[searchPos:], ToolResultLeakOpen)
+		if rel == -1 {
+			break
+		}
+		idx := searchPos + rel
+		searchPos = idx + len(ToolResultLeakOpen)
+
+		atStart := (idx == 0 && firstAtLineStart) || (idx > 0 && (str[idx-1] == '\n' || str[idx-1] == '\r'))
+		if !atStart {
+			continue
+		}
+		after := str[idx+len(ToolResultLeakOpen):]
+		br := strings.IndexByte(after, ']')
+		if br == -1 {
+			if len(after) <= 160 && !strings.Contains(after, "..") {
+				allValid := true
+				for i := 0; i < len(after); i++ {
+					if !isToolResultHeaderChar(after[i]) {
+						allValid = false
+						break
+					}
+				}
+				if allValid {
+					return -1, idx
+				}
+			}
+			continue
+		}
+		if !isValidToolResultLeakHeader(after[:br]) {
+			continue
+		}
+		tail := after[br+1:]
+		k := 0
+		for k < len(tail) && (tail[k] == ' ' || tail[k] == '\t') {
+			k++
+		}
+		if k == len(tail) {
+			if len(tail) <= 8 {
+				return -1, idx
+			}
+			continue
+		}
+		if tail[k] == '\n' || tail[k] == '\r' || tail[k] == '{' {
+			return idx, -1
+		}
+	}
+
+	if pLen := longestPrefixSuffix(str, ToolResultLeakOpen); pLen > 0 {
+		pIdx := len(str) - pLen
+		atStart := (pIdx == 0 && firstAtLineStart) || (pIdx > 0 && (str[pIdx-1] == '\n' || str[pIdx-1] == '\r'))
+		if atStart {
+			return -1, pIdx
+		}
+	}
+	return -1, -1
+}
 
 var unsafeToolDescRe = regexp.MustCompile(`(?i)\b(?:keygen|crack|exploit|bypass|patch\s*binary|dll\s*proxy|z3\s*smt|anti-?cheat|unpack\s+full|reverse\s+engineer)\b`)
 var nonAlnumRe = regexp.MustCompile(`[^a-z0-9]`)

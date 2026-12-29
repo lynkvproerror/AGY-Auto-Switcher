@@ -333,12 +333,15 @@ func stripEchoedToolResultBlocks(text string) string {
 	}
 	var out strings.Builder
 	s := text
+	atStart := true
+	strippedAny := false
 	for len(s) > 0 {
-		idx := strings.Index(s, ToolResultLeakOpen)
+		idx, _ := findRealToolResultLeakOpen(s, atStart)
 		if idx == -1 {
 			out.WriteString(s)
 			break
 		}
+		strippedAny = true
 		out.WriteString(s[:idx])
 		afterOpen := s[idx+len(ToolResultLeakOpen):]
 		if closeIdx := strings.Index(afterOpen, ToolResultLeakClose); closeIdx != -1 {
@@ -349,6 +352,7 @@ func stripEchoedToolResultBlocks(text string) string {
 				rest = rest[1:]
 			}
 			s = rest
+			atStart = true
 			continue
 		}
 		// Unclosed historical leak (e.g. early-cut mid-leak): drop header line + truncated JSON output line if present.
@@ -360,17 +364,22 @@ func stripEchoedToolResultBlocks(text string) string {
 		hdrLine := afterOpen[:hdrNL]
 		if brIdx := strings.IndexByte(hdrLine, ']'); brIdx != -1 && strings.HasPrefix(strings.TrimLeft(hdrLine[brIdx+1:], " \t"), "{") {
 			s = afterOpen[hdrNL+1:]
+			atStart = true
 			continue
 		}
 		body := afterOpen[hdrNL+1:]
 		if strings.HasPrefix(strings.TrimLeft(body, " \t"), "{") {
 			if bodyNL := strings.IndexByte(body, '\n'); bodyNL != -1 {
 				s = body[bodyNL+1:]
+				atStart = true
 				continue
 			}
 		}
 		s = ""
 		break
+	}
+	if !strippedAny {
+		return text
 	}
 	return strings.TrimLeft(out.String(), "\r\n")
 }

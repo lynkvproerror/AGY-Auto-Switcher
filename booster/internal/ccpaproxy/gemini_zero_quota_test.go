@@ -193,6 +193,22 @@ func TestGeminiZeroQuota_NativeBarrierCutPreservesSignatureAndStripsToolResultUI
 	if !strings.Contains(outLeak, `"functionCall"`) || !strings.Contains(outLeak, `"ok.go"`) {
 		t.Fatalf("expected real tool call after leaked [tool_result:] block to survive intact: %s", outLeak)
 	}
+
+	// 3. Prove-It Regression: Assistant Markdown prose mentioning `[tool_result: ...]` or `[tool_result: write_file id=...]`
+	// and `[/tool_result]` inline MUST NEVER be swallowed as a false-positive leak!
+	proseCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag: ccpaproxy.DefaultEndTag,
+	})
+	p1 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"1. Đã chặn rò rỉ `[tool_result: write_file id=toolu_1]` và `[tool_result: ...]` trên giao diện chat.\\n2. Bộ lọc cũng bóc tách thẻ đóng `[/tool_result]` ở các luồng thực tế.\\n\\n⟦CH_E⟧\\npad\"}]}}]}}\n\n"
+	pRes := proseCutter.Feed(p1)
+	if !pRes.ShouldCut {
+		t.Fatalf("expected prose turn to cut on endTag")
+	}
+	if !strings.Contains(pRes.Downstream, "`[tool_result: write_file id=toolu_1]`") ||
+		!strings.Contains(pRes.Downstream, "`[tool_result: ...]`") ||
+		!strings.Contains(pRes.Downstream, "`[/tool_result]`") {
+		t.Fatalf("FALSE-POSITIVE PROSE SWALLOW: Markdown prose mentioning [tool_result:] was eaten by cutter: %s", pRes.Downstream)
+	}
 }
 
 func TestGeminiZeroQuota_ProxyStreamCutSyncUpgradeEntity404ReplayAndImagePassthrough(t *testing.T) {

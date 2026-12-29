@@ -345,7 +345,7 @@ func (e *CCPASSECutEngine) emitTextPart(emitted *[]any, text string) {
 		return
 	}
 	e.TextCharsEmitted += len(text)
-	e.atLineStart = strings.HasSuffix(text, "\n")
+	e.atLineStart = strings.HasSuffix(text, "\n") || strings.HasSuffix(text, "\r")
 	*emitted = append(*emitted, map[string]any{"text": text})
 }
 
@@ -548,7 +548,8 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 		}
 
 		var candidates []markerCandidate
-		if leakIdx := strings.Index(e.textBuf, ToolResultLeakOpen); leakIdx != -1 {
+		leakIdx, leakHoldFromIdx := findRealToolResultLeakOpen(e.textBuf, e.atLineStart)
+		if leakIdx != -1 {
 			candidates = append(candidates, markerCandidate{kind: "leak_open", idx: leakIdx})
 		}
 		if endIdx := strings.Index(e.textBuf, e.EndTag); endIdx != -1 {
@@ -625,8 +626,10 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 		}
 
 		holdLen := longestPrefixSuffix(e.textBuf, e.EndTag)
-		if lHold := longestPrefixSuffix(e.textBuf, ToolResultLeakOpen); lHold > holdLen {
-			holdLen = lHold
+		if leakHoldFromIdx != -1 {
+			if lHold := len(e.textBuf) - leakHoldFromIdx; lHold > holdLen {
+				holdLen = lHold
+			}
 		}
 		if e.EndTag == DefaultEndTag {
 			if fHold := computeFuzzyVariantHoldLen(e.textBuf, e.atLineStart); fHold > holdLen {

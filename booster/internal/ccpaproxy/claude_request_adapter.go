@@ -257,11 +257,11 @@ func stripEndTagFromText(text string, endTag string) string {
 	if text == "" || endTag == "" {
 		return text
 	}
-	idx := strings.Index(text, endTag)
-	if idx == -1 {
+	lineStart, _, _ := findStandaloneEndTag(text, endTag, true)
+	if lineStart == -1 {
 		return text
 	}
-	return strings.TrimRight(text[:idx], " \t\r\n")
+	return strings.TrimRight(text[:lineStart], " \t\r\n")
 }
 
 func scrubPoisonedClaudeUserText(text string) string {
@@ -514,33 +514,29 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 					continue
 				}
 				if scrubbed != txtVal {
-					nextText := scrubbed
-					if endTag != "" && strings.Contains(nextText, endTag) {
-						nextText = stripEndTagFromText(nextText, endTag)
-					}
-					if nextText != "" {
-						cp := make(map[string]any, len(part))
-						for k, v := range part {
-							cp[k] = v
-						}
-						cp["text"] = nextText
-						cleanParts = append(cleanParts, cp)
-					}
-					continue
-				}
-			}
-
-			if hasTextField && endTag != "" && strings.Contains(txtVal, endTag) {
-				cleaned := stripEndTagFromText(txtVal, endTag)
-				if len(cleaned) > 0 || len(rawParts) == 1 {
 					cp := make(map[string]any, len(part))
 					for k, v := range part {
 						cp[k] = v
 					}
-					cp["text"] = cleaned
+					cp["text"] = scrubbed
 					cleanParts = append(cleanParts, cp)
+					continue
 				}
-				continue
+			}
+
+			if isModelRole && hasTextField && endTag != "" && strings.Contains(txtVal, endTag) {
+				cleaned := stripEndTagFromText(txtVal, endTag)
+				if cleaned != txtVal {
+					if len(cleaned) > 0 || len(rawParts) == 1 {
+						cp := make(map[string]any, len(part))
+						for k, v := range part {
+							cp[k] = v
+						}
+						cp["text"] = cleaned
+						cleanParts = append(cleanParts, cp)
+					}
+					continue
+				}
 			}
 
 			if hasTextField && len(txtVal) == 0 && len(part) == 1 {

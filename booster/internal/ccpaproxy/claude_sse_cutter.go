@@ -11,14 +11,13 @@ var fuzzyEndTagVariants = []string{
 	"[CH_E]",
 	"【CH_E】",
 	"⟨CH_E⟩",
+	"⟦CH_ETE⟧",
+	"[[CH_ETE]]",
+	"[CH_ETE]",
+	"⟦CH_E¤",
+	"⟦CH_E",
 	"`⟦CH_E⟧`",
 	"`[CH_E]`",
-}
-
-type fuzzyTagMatch struct {
-	idx        int
-	consumeLen int
-	variant    string
 }
 
 func findStandaloneVariantTag(str string, atLineStart bool) *fuzzyTagMatch {
@@ -29,28 +28,43 @@ func findStandaloneVariantTag(str string, atLineStart bool) *fuzzyTagMatch {
 	isStart := atLineStart
 	for pos < len(str) {
 		rel := strings.IndexByte(str[pos:], '\n')
-		if rel == -1 {
-			break
+		nlIdx := len(str)
+		hasNL := false
+		if rel != -1 {
+			nlIdx = pos + rel
+			hasNL = true
 		}
-		nlIdx := pos + rel
 		rawLine := str[pos:nlIdx]
 		noCR := strings.TrimSuffix(rawLine, "\r")
 		if isStart {
 			trimmed := strings.TrimSpace(noCR)
 			for _, v := range fuzzyEndTagVariants {
-				if trimmed == v {
+				if trimmed == v || strings.HasPrefix(trimmed, v+" ") || strings.HasPrefix(trimmed, v+"\t") || strings.HasPrefix(trimmed, v+"*(") {
+					consume := nlIdx - pos
+					if hasNL {
+						consume++
+					}
 					return &fuzzyTagMatch{
 						idx:        pos,
-						consumeLen: nlIdx - pos + 1,
-						variant:    trimmed,
+						consumeLen: consume,
+						variant:    v,
 					}
 				}
 			}
+		}
+		if !hasNL {
+			break
 		}
 		pos = nlIdx + 1
 		isStart = true
 	}
 	return nil
+}
+
+type fuzzyTagMatch struct {
+	idx        int
+	consumeLen int
+	variant    string
 }
 
 func computeFuzzyVariantHoldLen(str string, atLineStart bool) int {
@@ -101,6 +115,82 @@ func longestPrefixSuffix(str string, marker string) int {
 		}
 	}
 	return 0
+}
+
+// findStandaloneEndTag locates `endTag` only when positioned on its own standalone line
+// (preceded from line start only by spaces/tabs, and followed only by spaces/tabs up to `\r`, `\n`, or end-of-buffer),
+// preventing mid-sentence or backticked/quoted prose mentions (e.g. `` `⟦CH_E⟧` ``) from triggering false-positive truncation.
+func findStandaloneEndTag(str string, endTag string, firstAtLineStart bool) (lineStartIdx int, consumeEndIdx int, holdFromIdx int) {
+	if str == "" || endTag == "" {
+		return -1, -1, -1
+	}
+	for searchPos := 0; searchPos < len(str); {
+		rel := strings.Index(str[searchPos:], endTag)
+		if rel == -1 {
+			break
+		}
+		idx := searchPos + rel
+		searchPos = idx + len(endTag)
+
+		lineStart := idx
+		for lineStart > 0 && (str[lineStart-1] == ' ' || str[lineStart-1] == '\t') {
+			lineStart--
+		}
+		leftOK := (lineStart == 0 && firstAtLineStart) || (lineStart > 0 && (str[lineStart-1] == '\n' || str[lineStart-1] == '\r'))
+		if !leftOK {
+			continue
+		}
+
+		rightEnd := idx + len(endTag)
+		for rightEnd < len(str) && (str[rightEnd] == ' ' || str[rightEnd] == '\t') {
+			rightEnd++
+		}
+		if rightEnd == len(str) {
+			return lineStart, rightEnd, -1
+		}
+		if str[rightEnd] == '\n' {
+			return lineStart, rightEnd + 1, -1
+		}
+		if str[rightEnd] == '\r' {
+			if rightEnd+1 < len(str) && str[rightEnd+1] == '\n' {
+				return lineStart, rightEnd + 2, -1
+			}
+			return lineStart, rightEnd + 1, -1
+		}
+	}
+
+	lastNL := strings.LastIndexAny(str, "\r\n")
+	tailLineStart := 0
+	tailAtStart := firstAtLineStart
+	if lastNL != -1 {
+		tailLineStart = lastNL + 1
+		tailAtStart = true
+	}
+	if tailAtStart && tailLineStart < len(str) {
+		tail := str[tailLineStart:]
+		ws := 0
+		for ws < len(tail) && (tail[ws] == ' ' || tail[ws] == '\t') {
+			ws++
+		}
+		rem := tail[ws:]
+		if rem == "" {
+			if ws <= 8 {
+				return -1, -1, tailLineStart
+			}
+		} else if len(rem) < len(endTag) && strings.HasPrefix(endTag, rem) {
+			return -1, -1, tailLineStart
+		}
+	}
+	// Also catch trailing same-line endTag at the very end of buffer (e.g. Flash-Lite `PONG_OK ⟦CH_E⟧` with zero newline before turn_commit)!
+	if strings.HasSuffix(strings.TrimRight(str, " \t\r\n"), endTag) {
+		trimmed := strings.TrimRight(str, " \t\r\n")
+		tagPos := len(trimmed) - len(endTag)
+		if tagPos > 0 && (trimmed[tagPos-1] == ' ' || trimmed[tagPos-1] == '\t') {
+			// Only match if NOT enclosed inside backticks or quotes (i.e. next char is end-of-buffer whitespace, and previous char is space/tab)
+			return tagPos, len(str), -1
+		}
+	}
+	return -1, -1, -1
 }
 
 // SSEUsageMetadata tracks token counts reported in SSE chunks.
@@ -342,8 +432,9 @@ func (e *CCPASSECutEngine) emitTextPart(emitted *[]any, text string) {
 		return
 	}
 	if e.SynthesizedToolCalls > 0 && strings.TrimSpace(text) == "" {
-		if strings.Contains(text, "\n") {
-			e.atLineStart = strings.HasSuffix(text, "\n")
+		if strings.ContainsAny(text, "\r\n") {
+			trimmedHoriz := strings.TrimRight(text, " \t")
+			e.atLineStart = strings.HasSuffix(trimmedHoriz, "\n") || strings.HasSuffix(trimmedHoriz, "\r")
 		}
 		return
 	}
@@ -376,9 +467,10 @@ func (e *CCPASSECutEngine) tryTriggerCut(suppressCut bool) bool {
 }
 
 type markerCandidate struct {
-	kind  string
-	idx   int
-	fuzzy *fuzzyTagMatch
+	kind       string
+	idx        int
+	consumeEnd int
+	fuzzy      *fuzzyTagMatch
 }
 
 func leadingWhitespaceLen(s string) int {
@@ -489,6 +581,22 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			isJSONFallback := e.activeCallKind == "json_fence"
 			closeToken := e.activeCloseToken()
 			openToken := e.activeOpenToken()
+			// Fast-path sentinel cut: if a Flash/Lite model writes `turn_commit` or `turn_barrier` inside a fenced ```tool_call block
+			// instead of invoking it natively, cut immediately at 0ms as soon as the sentinel name appears — never buffer 1800 words of pad!
+			if strings.Contains(e.textBuf, `"`+TurnCommitToolName+`"`) || strings.Contains(e.textBuf, `"`+TurnBarrierToolName+`"`) {
+				e.BytesStripped += int64(len(openToken) + len(e.textBuf))
+				e.textBuf = ""
+				e.inCallBlock = false
+				e.activeCallKind = ""
+				e.TagFound = true
+				if !suppressCut && !e.CutTriggered && e.HasMeaningfulOutput() {
+					e.CutTriggered = true
+					e.CutReason = "bridged_turn_commit_cut"
+					triggerCutNow = true
+					break
+				}
+				continue
+			}
 			scan := ScanBalancedJSONValue(e.textBuf, 0)
 
 			if scan.Status == "incomplete" {
@@ -555,8 +663,9 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 		if leakIdx != -1 {
 			candidates = append(candidates, markerCandidate{kind: "leak_open", idx: leakIdx})
 		}
-		if endIdx := strings.Index(e.textBuf, e.EndTag); endIdx != -1 {
-			candidates = append(candidates, markerCandidate{kind: "end", idx: endIdx})
+		endIdx, endConsumeIdx, endHoldFromIdx := findStandaloneEndTag(e.textBuf, e.EndTag, e.atLineStart)
+		if endIdx != -1 {
+			candidates = append(candidates, markerCandidate{kind: "end", idx: endIdx, consumeEnd: endConsumeIdx})
 		}
 		if e.EndTag == DefaultEndTag {
 			if fm := findStandaloneVariantTag(e.textBuf, e.atLineStart); fm != nil {
@@ -586,6 +695,27 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			next := candidates[0]
 			if next.kind == "leak_open" {
 				before := e.textBuf[:next.idx]
+				if e.SynthesizedToolCalls > 0 || e.NativeFunctionCalls > 0 {
+					// The model already emitted real tool call(s) for this turn and drifted into role-playing
+					// the next user turn's `[tool_result: ...]`. Strip and cut immediately at 0ms before upstream
+					// finishes `[/tool_result]` with `STOP` or chains fake sequential tool calls!
+					before = strings.TrimRight(before, " \t\r\n")
+					e.emitTextPart(emitted, before)
+					e.BytesStripped += int64(len(e.textBuf) - next.idx)
+					e.textBuf = ""
+					e.TagFound = true
+					if !suppressCut && !e.CutTriggered {
+						e.CutTriggered = true
+						if e.NativeFunctionCalls > 0 {
+							e.CutReason = "native_tool_hallucinated_result_cut"
+						} else {
+							e.CutReason = "bridged_tool_hallucinated_result_cut"
+						}
+						triggerCutNow = true
+						break
+					}
+					continue
+				}
 				e.emitTextPart(emitted, before)
 				e.BytesStripped += int64(len(ToolResultLeakOpen))
 				e.textBuf = e.textBuf[next.idx+len(ToolResultLeakOpen):]
@@ -594,12 +724,12 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			}
 			if next.kind == "end" || next.kind == "fuzzy_end" {
 				before := strings.TrimRight(e.textBuf[:next.idx], " \t\r\n")
-				tagLen := len(e.EndTag)
+				consumeEnd := next.consumeEnd
 				if next.kind == "fuzzy_end" {
-					tagLen = next.fuzzy.consumeLen
+					consumeEnd = next.idx + next.fuzzy.consumeLen
 				}
-				consumedTag := e.textBuf[next.idx : next.idx+tagLen]
-				after := e.textBuf[next.idx+tagLen:]
+				consumedTag := e.textBuf[next.idx:consumeEnd]
+				after := e.textBuf[consumeEnd:]
 				e.emitTextPart(emitted, before)
 				e.TagFound = true
 				if next.kind == "fuzzy_end" {
@@ -628,7 +758,10 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			continue
 		}
 
-		holdLen := longestPrefixSuffix(e.textBuf, e.EndTag)
+		holdLen := 0
+		if endHoldFromIdx != -1 {
+			holdLen = len(e.textBuf) - endHoldFromIdx
+		}
 		if leakHoldFromIdx != -1 {
 			if lHold := len(e.textBuf) - leakHoldFromIdx; lHold > holdLen {
 				holdLen = lHold

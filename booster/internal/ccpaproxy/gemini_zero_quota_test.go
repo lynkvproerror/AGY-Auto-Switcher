@@ -239,6 +239,145 @@ func TestGeminiZeroQuota_NativeBarrierCutPreservesSignatureAndStripsToolResultUI
 	}
 }
 
+func TestGeminiZeroQuota_InlineEndTagProseNotTruncatedAndUserContextSummaryPreserved(t *testing.T) {
+	// 1. Streaming prose containing inline backticked, quoted, and mid-sentence mentions of ⟦CH_E⟧ (split across chunks)
+	// MUST NEVER trigger a false-positive early cut, while a genuine standalone `\n⟦CH_E⟧` at EOF (zero trailing newline,
+	// right before Gemini buffers `turn_commit(pad)`) MUST cut immediately at 0ms!
+	cutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		ForcedTurnCommit: true,
+		MinPadChars:      0,
+	})
+
+	c1 := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"1. Cắt ngay lập tức khi thấy ` + "`" + `⟦CH_"}]}}]}}` + "\n\n"
+	c2 := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"E⟧` + "`" + ` hoặc \"⟦CH_E⟧\" trong luồng SSE.\n2. Nếu thẻ ⟦CH_E⟧ nằm giữa câu giải thích thì tuyệt đối không được cắt cụt câu!\n\n  ⟦CH_"}]}}]}}` + "\n\n"
+	c3 := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"E⟧"}]}}]}}` + "\n\n"
+
+	r1 := cutter.Feed(c1)
+	if r1.ShouldCut {
+		t.Fatalf("chunk 1 must NOT cut on partial inline backticked mention")
+	}
+	r2 := cutter.Feed(c2)
+	if r2.ShouldCut {
+		t.Fatalf("chunk 2 must NOT cut on inline backticked/quoted/mid-sentence mentions of ⟦CH_E⟧! reason=%s out=%s", r2.CutReason, r1.Downstream+r2.Downstream)
+	}
+	r3 := cutter.Feed(c3)
+	if !r3.ShouldCut {
+		t.Fatalf("chunk 3 MUST cut immediately at 0ms on standalone `\\n  ⟦CH_E⟧` even with zero trailing newline before turn_commit")
+	}
+
+	combined := r1.Downstream + r2.Downstream + r3.Downstream
+	agg := ccpaproxy.AggregateSSETranscriptToJSONResponse(combined, "gemini-4-carbon-high")
+	aggRaw, _ := json.Marshal(agg)
+	aggStr := string(aggRaw)
+	for _, want := range []string{
+		"`⟦CH_E⟧`",
+		`\"⟦CH_E⟧\"`,
+		"Nếu thẻ ⟦CH_E⟧ nằm giữa câu giải thích thì tuyệt đối không được cắt cụt câu!",
+	} {
+		if !strings.Contains(aggStr, want) {
+			t.Fatalf("expected inline mention %q preserved intact in aggregated response, got:\n%s", want, aggStr)
+		}
+	}
+	if strings.Contains(aggStr, `\n  ⟦CH_E⟧`) || strings.HasSuffix(strings.TrimSpace(combined), "⟦CH_E⟧") {
+		t.Fatalf("standalone cut tag leaked into downstream SSE: %s", aggStr)
+	}
+
+	// 2.SanitizeClaudeContents / AdaptCCPARequest MUST NEVER truncate role="user" turns (such as <CONTEXT_SUMMARY> or user prompts
+	// containing ⟦CH_E⟧) AND MUST preserve inline mentions in historical role="model" turns while stripping trailing standalone ⟦CH_E⟧!
+	env := map[string]any{
+		"project": "proj-gem",
+		"model":   "gemini-4-carbon-high",
+		"request": map[string]any{
+			"contents": []any{
+				map[string]any{
+					"role": "user",
+					"parts": []any{
+						map[string]any{"text": "<CONTEXT_SUMMARY>\nPrevious fix stripped standalone\n⟦CH_E⟧\non early cuts.\n</CONTEXT_SUMMARY>\n<USER_REQUEST>Verify all 33 models after ⟦CH_E⟧ fix</USER_REQUEST>"},
+					},
+				},
+				map[string]any{
+					"role": "model",
+					"parts": []any{
+						map[string]any{"text": "Đã kiểm tra bộ lọc `⟦CH_E⟧` hoàn chỉnh.\n\n⟦CH_E⟧\nSoftware engineering glossary padding that must be stripped..."},
+					},
+				},
+				map[string]any{
+					"role": "user",
+					"parts": []any{
+						map[string]any{"text": "Continue benchmark."},
+					},
+				},
+			},
+		},
+	}
+	adapted := ccpaproxy.AdaptCCPARequest(env, ccpaproxy.AdaptOptions{
+		AllowGemini:          true,
+		GeminiAppendixWords:  1800,
+		ToolMode:             "text_tool_bridge",
+		RecencyAnchorEnabled: true,
+	})
+	reqOut := adapted.Body["request"].(map[string]any)
+	contentsOut := reqOut["contents"].([]any)
+	turn0Text := contentsOut[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(turn0Text, "</CONTEXT_SUMMARY>") || !strings.Contains(turn0Text, "Verify all 33 models after ⟦CH_E⟧ fix") {
+		t.Fatalf("CRITICAL: user turn / <CONTEXT_SUMMARY> containing ⟦CH_E⟧ was truncated by SanitizeClaudeContents: %q", turn0Text)
+	}
+	turn1Text := contentsOut[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(turn1Text, "Đã kiểm tra bộ lọc `⟦CH_E⟧` hoàn chỉnh.") {
+		t.Fatalf("CRITICAL: historical model inline mention of `⟦CH_E⟧` was truncated: %q", turn1Text)
+	}
+	if strings.Contains(turn1Text, "glossary padding that must be stripped") {
+		t.Fatalf("expected trailing standalone ⟦CH_E⟧ + glossary stripped from historical model turn, got: %q", turn1Text)
+	}
+
+	// 3. Post-tool hallucinated `[tool_result: ...]` immediate 0ms cut (reproduction of 13:28:22Z / 13:32:18Z non-cut):
+	// When Gemini/Claude emits a real bridged tool call and immediately starts role-playing `[tool_result: ...]`,
+	// CCPASSECutEngine MUST cut immediately at 0ms (`bridged_tool_hallucinated_result_cut`) before upstream finishes `[/tool_result]` + `STOP`!
+	postToolLeakCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		ForcedTurnCommit: true,
+		AllowedToolNames: map[string]bool{"edit_file": true},
+	})
+	pt1 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"name\\\":\\\"edit_file\\\",\\\"args\\\":{\\\"Path\\\":\\\"a.go\\\"}}\\n```[tool_res\"}]}}]}}\n\n"
+	pt2 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ult: edit_file id=toolu_relay_2a7e49d659029efcbdc5]\\n{\\\"output\\\":\\\"Edited file.\\\"}\\n[/tool_result]\"}]}}]}}\n\n"
+	pr1 := postToolLeakCutter.Feed(pt1)
+	if pr1.ShouldCut {
+		t.Fatalf("must wait until `[tool_result:` header is disambiguated before cutting")
+	}
+	pr2 := postToolLeakCutter.Feed(pt2)
+	if !pr2.ShouldCut || pr2.CutReason != "bridged_tool_hallucinated_result_cut" {
+		t.Fatalf("expected immediate 0ms cut on post-tool hallucinated [tool_result:] with reason=bridged_tool_hallucinated_result_cut, got ShouldCut=%v Reason=%q", pr2.ShouldCut, pr2.CutReason)
+	}
+	ptCombined := pr1.Downstream + pr2.Downstream
+	if !strings.Contains(ptCombined, `"edit_file"`) || strings.Contains(ptCombined, "[tool_result:") || strings.Contains(ptCombined, "Edited file.") {
+		t.Fatalf("expected real tool call preserved and hallucinated [tool_result:] stripped on cut, got: %s", ptCombined)
+	}
+
+	// 4. Flash/Flash-Lite variants: corrupted `⟦CH_ETE⟧` / `⟦CH_E¤`, fenced `turn_commit` inside ```tool_call, and trailing same-line `PONG_OK ⟦CH_E⟧`
+	flashToolCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		ForcedTurnCommit: true,
+		AllowedToolNames: map[string]bool{"ping_tool": true},
+	})
+	ft1 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"name\\\":\\\"ping_tool\\\",\\\"args\\\":{\\\"target\\\":\\\"ok\\\"}}\\n```\\n\\n⟦CH_ETE⟧\\n```tool_call\\n{\\\"name\\\":\\\"turn_commit\\\",\\\"pad\\\":\\\"\"}]}}]}}\n\n"
+	ftr := flashToolCutter.Feed(ft1)
+	if !ftr.ShouldCut || strings.Contains(ftr.Downstream, "⟦CH_ETE⟧") || strings.Contains(ftr.Downstream, "turn_commit") || !strings.Contains(ftr.Downstream, `"ping_tool"`) {
+		t.Fatalf("expected Flash-Lite `⟦CH_ETE⟧` + fenced `turn_commit` cut cleanly at 0ms without leak, got cut=%v out=%s", ftr.ShouldCut, ftr.Downstream)
+	}
+
+	flashInlineEndCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		ForcedTurnCommit: true,
+	})
+	fiRes := flashInlineEndCutter.Feed(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"PONG_OK ⟦CH_E⟧"}]}}]}}` + "\n\n")
+	if !fiRes.ShouldCut || strings.Contains(fiRes.Downstream, "⟦CH_E⟧") || !strings.Contains(fiRes.Downstream, "PONG_OK") {
+		t.Fatalf("expected trailing `PONG_OK ⟦CH_E⟧` cut cleanly with tag stripped, got cut=%v out=%s", fiRes.ShouldCut, fiRes.Downstream)
+	}
+}
+
 func TestGeminiZeroQuota_ProxyStreamCutSyncUpgradeEntity404ReplayAndImagePassthrough(t *testing.T) {
 	var entity404Hits atomic.Int64
 	var imagePassthroughSawDirective atomic.Bool

@@ -1,5 +1,5 @@
 # Spec: Decoder-Locked Gemini Forced Turn Commit (`mode: ANY`) Zero-Quota Engine
-- **Status:** `active`
+- **Status:** `completed`
 - **Profile:** `refactor`
 - **Created:** `2026-12-29`
 

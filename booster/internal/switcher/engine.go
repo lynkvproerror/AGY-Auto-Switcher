@@ -2478,7 +2478,7 @@ func (e *Engine) executeParallelRefreshBatch(
 		return 0, nil
 	}
 
-	const maxRefreshWorkers = 4
+	const maxRefreshWorkers = 12
 	workers := maxRefreshWorkers
 	if total < workers {
 		workers = total

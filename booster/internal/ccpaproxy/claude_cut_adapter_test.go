@@ -159,6 +159,19 @@ func TestClaudeAdapter_ContextOptimizer_AppendOnlyToolsSystemPinAndLosslessRerea
 	if turn2Out != bigBody || !strings.Contains(turn4Out, "Relay lossless dedup") || turn8Out != bigBody {
 		t.Fatalf("unexpected dedup outputs: turn2Len=%d turn4=%q turn8Len=%d", len(turn2Out), turn4Out, len(turn8Out))
 	}
+
+	// ID-less Gemini native functionCall / functionResponse pairs MUST also deduplicate losslessly via per-tool FIFO matching!
+	idlessContents := []any{
+		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "inspect gemini.go"}}},
+		map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{"Path": "booster/gemini.go", "StartLine": 1, "EndLine": 50}}}}},
+		map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": bigBody}}}}},
+		map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{"Path": "booster/gemini.go", "StartLine": 1, "EndLine": 50}}}}},
+		map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": bigBody}}}}},
+	}
+	idlessDedup := opt.DedupRepeatedFileReads(idlessContents)
+	if idlessDedup.Hits != 1 || idlessDedup.SavedBytes < 1000 {
+		t.Fatalf("expected 1 dedup hit on ID-less Gemini read_file history, got %+v", idlessDedup)
+	}
 }
 
 func TestClaudeAdapter_SwarmForkSeed_ThoughtSignatureMerge_SystemSanitize_AndHeadroom(t *testing.T) {

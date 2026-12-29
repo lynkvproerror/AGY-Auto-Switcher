@@ -104,6 +104,7 @@ func TestClaudeRelayAPIAndLogTab_StateConfigDiagnosticsAndUIRendering(t *testing
 		"clSwitchLogsTbody",
 		"clCfgGeminiEnabled",
 		"clCfgGeminiAppendixWords",
+		`id="clCfgGeminiAppendixWords" type="number" min="250" max="2400" value="400"`,
 	} {
 		if !strings.Contains(uiHTML, marker) {
 			t.Fatalf("expected Web UI index.html to contain %q", marker)

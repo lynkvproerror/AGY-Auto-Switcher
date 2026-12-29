@@ -16,17 +16,19 @@ const (
 	FenceCallOpen              = "```tool_call"
 	FenceJSONOpen              = "```json"
 	DefaultEndTag              = "⟦CH_E⟧"
+	DefaultPadFlushTag         = "⟦CH_PAD⟧"
 	DefaultCallOpenTag         = "<agy_call>"
 	DefaultCallCloseTag        = "</agy_call>"
 	DefaultMinPadChars         = 0
 	DefaultAppendixWords       = 350
-	DefaultGeminiAppendixWords = 1800
+	DefaultGeminiAppendixWords = 400
+	MinGeminiAppendixWords     = 250
 	DefaultToolMode            = "text_tool_bridge"
 	TurnBarrierToolName        = "turn_barrier"
 	TurnCommitToolName         = "turn_commit"
 	ToolResultLeakOpen         = "[tool_result:"
 	ToolResultLeakClose        = "[/tool_result]"
-	ClaudeEngineVersion        = "4.5.2-dual-zero-quota"
+	ClaudeEngineVersion        = "4.5.3-dual-zero-quota"
 )
 
 func isToolResultHeaderChar(ch byte) bool {
@@ -676,11 +678,201 @@ type SynthesizedFunctionCall struct {
 	Args map[string]any `json:"args"`
 }
 
-// ParsedToolCallsResult holds parsed tool calls along with repair and coercion telemetry.
+// ParsedToolCallsResult holds parsed tool calls along with repair, coercion, and control-sentinel telemetry.
 type ParsedToolCallsResult struct {
-	Calls        []SynthesizedFunctionCall
-	Repaired     bool
-	CoercedCount int
+	Calls               []SynthesizedFunctionCall
+	Repaired            bool
+	CoercedCount        int
+	ControlSentinelSeen bool
+}
+
+func skipJSONWS(str string, idx int) int {
+	for idx < len(str) && (str[idx] == ' ' || str[idx] == '\t' || str[idx] == '\r' || str[idx] == '\n') {
+		idx++
+	}
+	return idx
+}
+
+func readJSONQuotedStringLiteral(str string, startQuoteIdx int) (val string, nextIdx int, complete bool) {
+	if startQuoteIdx >= len(str) || str[startQuoteIdx] != '"' {
+		return "", startQuoteIdx, false
+	}
+	var b strings.Builder
+	escaped := false
+	for i := startQuoteIdx + 1; i < len(str); i++ {
+		ch := str[i]
+		if escaped {
+			b.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			return b.String(), i + 1, true
+		}
+		b.WriteByte(ch)
+	}
+	return b.String(), len(str), false
+}
+
+func skipBalancedJSONSubvalue(str string, idx int) (nextIdx int, complete bool) {
+	idx = skipJSONWS(str, idx)
+	if idx >= len(str) {
+		return len(str), false
+	}
+	switch str[idx] {
+	case '"':
+		_, next, ok := readJSONQuotedStringLiteral(str, idx)
+		return next, ok
+	case '{', '[':
+		sub := ScanBalancedJSONValue(str, idx)
+		if sub.Status == "complete" {
+			return sub.JSONEnd, true
+		}
+		return len(str), false
+	default:
+		for idx < len(str) {
+			ch := str[idx]
+			if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+				return idx, true
+			}
+			idx++
+		}
+		return len(str), false
+	}
+}
+
+// IsControlSentinelJSONPrefix inspects the top-level JSON structure of a fenced tool block in a quote-aware manner,
+// returning true immediately on chunk 1 for `turn_commit` / `turn_barrier` (including alphabetical `{"args":{"pad":...}`)
+// while never false-positiving when a real workspace tool (`write_file`, `edit_file`, `call_mcp_tool`) mentions `"turn_commit"` inside string content.
+func IsControlSentinelJSONPrefix(str string, allowPadArgHeuristic bool) bool {
+	i := skipJSONWS(str, 0)
+	if i >= len(str) || str[i] != '{' {
+		return false
+	}
+	i++
+	for i < len(str) {
+		i = skipJSONWS(str, i)
+		if i >= len(str) || str[i] == '}' {
+			return false
+		}
+		if str[i] == ',' {
+			i++
+			continue
+		}
+		if str[i] != '"' {
+			return false
+		}
+		key, nextIdx, ok := readJSONQuotedStringLiteral(str, i)
+		if !ok {
+			return false
+		}
+		i = skipJSONWS(str, nextIdx)
+		if i >= len(str) || str[i] != ':' {
+			return false
+		}
+		i = skipJSONWS(str, i+1)
+		if i >= len(str) {
+			return false
+		}
+
+		switch key {
+		case "name", "tool":
+			if str[i] != '"' {
+				return false
+			}
+			val, _, valOK := readJSONQuotedStringLiteral(str, i)
+			if !valOK {
+				return false
+			}
+			trimmedVal := strings.TrimSpace(val)
+			return trimmedVal == TurnCommitToolName || trimmedVal == TurnBarrierToolName
+		case "pad":
+			if allowPadArgHeuristic {
+				return true
+			}
+		case "args", "arguments", "parameters":
+			if allowPadArgHeuristic && str[i] == '{' {
+				j := skipJSONWS(str, i+1)
+				if j < len(str) && str[j] == '"' {
+					argKey, afterArgKey, argKeyOK := readJSONQuotedStringLiteral(str, j)
+					if argKeyOK {
+						k := skipJSONWS(str, afterArgKey)
+						if k < len(str) && str[k] == ':' && argKey == "pad" {
+							return true
+						}
+					}
+				}
+			}
+		}
+
+		afterSub, subOK := skipBalancedJSONSubvalue(str, i)
+		if !subOK {
+			return false
+		}
+		i = afterSub
+	}
+	return false
+}
+
+var extraBraceTrailingFieldPrefixes = []string{
+	`"name"`,
+	`"tool"`,
+	`"id"`,
+	`"args"`,
+	`"arguments"`,
+}
+
+// TryRepairExtraClosingBraceJSON detects and repairs premature extra closing brace typos on tool-call objects
+// such as `{"args":{"Path":"a.go"}},"name":"edit_file"}` where `ScanBalancedJSONValue` reaches depth 0 at the extra `}`.
+func TryRepairExtraClosingBraceJSON(buf string, scan BalancedJSONScan) (repairedBuf string, repairedScan BalancedJSONScan, applied bool) {
+	curBuf := buf
+	curScan := scan
+	anyApplied := false
+	for pass := 0; pass < 2; pass++ {
+		if curScan.Status != "complete" || curScan.JSONEnd <= curScan.JSONStart+1 || curScan.JSONStart >= len(curBuf) || curBuf[curScan.JSONStart] != '{' || curBuf[curScan.JSONEnd-1] != '}' {
+			break
+		}
+		afterIdx := skipJSONWS(curBuf, curScan.JSONEnd)
+		if afterIdx >= len(curBuf) || curBuf[afterIdx] != ',' {
+			break
+		}
+		fieldIdx := skipJSONWS(curBuf, afterIdx+1)
+		if fieldIdx >= len(curBuf) {
+			return curBuf, BalancedJSONScan{Status: "incomplete"}, true
+		}
+		tail := curBuf[fieldIdx:]
+		matchedFullField := false
+		matchedPartialPrefix := false
+		for _, pfx := range extraBraceTrailingFieldPrefixes {
+			if strings.HasPrefix(tail, pfx) {
+				colonIdx := skipJSONWS(tail, len(pfx))
+				if colonIdx >= len(tail) {
+					matchedPartialPrefix = true
+				} else if tail[colonIdx] == ':' {
+					matchedFullField = true
+				}
+				break
+			}
+			if len(tail) < len(pfx) && strings.HasPrefix(pfx, tail) {
+				matchedPartialPrefix = true
+				break
+			}
+		}
+		if matchedPartialPrefix && !matchedFullField {
+			return curBuf, BalancedJSONScan{Status: "incomplete"}, true
+		}
+		if !matchedFullField {
+			break
+		}
+		curBuf = curBuf[:curScan.JSONEnd-1] + curBuf[curScan.JSONEnd:]
+		curScan = ScanBalancedJSONValue(curBuf, 0)
+		anyApplied = true
+	}
+	return curBuf, curScan, anyApplied
 }
 
 func randomRelayToolCallID() string {
@@ -779,7 +971,16 @@ func ParseToolCallsFromJSON(jsonText string, allowedToolNames map[string]bool, s
 
 	var calls []SynthesizedFunctionCall
 	totalCoerced := 0
+	controlSentinelSeen := false
 	for _, item := range items {
+		rawItemName := strings.TrimSpace(asString(item["name"]))
+		if rawItemName == "" {
+			rawItemName = strings.TrimSpace(asString(item["tool"]))
+		}
+		if rawItemName == TurnCommitToolName || rawItemName == TurnBarrierToolName {
+			controlSentinelSeen = true
+			continue
+		}
 		if strictJSONFallback {
 			if strings.TrimSpace(asString(item["name"])) == "" {
 				return ParsedToolCallsResult{}
@@ -806,11 +1007,12 @@ func ParseToolCallsFromJSON(jsonText string, allowedToolNames map[string]bool, s
 		totalCoerced += cCount
 	}
 	if len(calls) == 0 {
-		return ParsedToolCallsResult{}
+		return ParsedToolCallsResult{ControlSentinelSeen: controlSentinelSeen}
 	}
 	return ParsedToolCallsResult{
-		Calls:        calls,
-		Repaired:     repaired,
-		CoercedCount: totalCoerced,
+		Calls:               calls,
+		Repaired:            repaired,
+		CoercedCount:        totalCoerced,
+		ControlSentinelSeen: controlSentinelSeen,
 	}
 }

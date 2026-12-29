@@ -3,7 +3,9 @@ package vault_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -249,15 +251,14 @@ func TestHealthMonitor_CheckAllPreservesConcurrentOutcomes_AndDetectsWrappedInva
 	}
 
 	var mon *vault.HealthMonitor
-	didConcurrentHook := false
+	var hookOnce sync.Once
 	mon = vault.NewHealthMonitor(ms, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
-		if !didConcurrentHook {
-			didConcurrentHook = true
+		hookOnce.Do(func() {
 			// Simulate concurrent account deletion + concurrent quota-check revocation while CheckAll is mid-flight
 			_, _ = ms.DeleteAccountEverywhere("removed.midflight@example.com")
 			mon.Remove("removed.midflight@example.com")
 			mon.RecordOutcome("concurrent@example.com", time.Now(), false, errors.New("HTTP 401 unauthorized invalid_grant"))
-		}
+		})
 		if rt == "rt-revoked.plain@example.com" {
 			return oauthflow.AuthorizedAccount{}, errors.New("oauth2: token refresh failed: invalid_grant")
 		}
@@ -275,6 +276,67 @@ func TestHealthMonitor_CheckAllPreservesConcurrentOutcomes_AndDetectsWrappedInva
 	}
 	if _, exists := mon.Snapshot()["removed.midflight@example.com"]; exists {
 		t.Fatalf("expected account deleted & removed mid-CheckAll NOT to be resurrected in Snapshot, got %+v", mon.Snapshot()["removed.midflight@example.com"])
+	}
+}
+
+func TestHealthMonitor_CheckAll_ParallelWorkerPoolAcceleratesMultiAccountAudit(t *testing.T) {
+	tmp := t.TempDir()
+	ms := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	const totalAccounts = 24
+	for i := 0; i < totalAccounts; i++ {
+		em := fmt.Sprintf("acc%02d@example.com", i)
+		st := "on"
+		if i%5 == 0 {
+			st = "off"
+		}
+		if err := ms.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29.old",
+			RefreshToken: "rt-" + em,
+			Expiry:       time.Now().Add(-5 * time.Minute),
+			Tier:         "PRO",
+			Status:       st,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mon := vault.NewHealthMonitor(ms, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+		select {
+		case <-ctx.Done():
+			return oauthflow.AuthorizedAccount{}, ctx.Err()
+		case <-time.After(75 * time.Millisecond):
+		}
+		if rt == "rt-acc03@example.com" {
+			return oauthflow.AuthorizedAccount{}, errors.New("invalid_grant")
+		}
+		return oauthflow.AuthorizedAccount{
+			AccessToken:  "ya29.parallel_fresh",
+			RefreshToken: rt,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+		}, nil
+	})
+
+	started := time.Now()
+	snap := mon.CheckAll(context.Background(), true)
+	elapsed := time.Since(started)
+	// Sequential 24 * 75ms = 1800ms+; 12-worker pool finishes 2 waves in ~160ms-350ms!
+	if elapsed >= 650*time.Millisecond {
+		t.Fatalf("expected parallel 12-worker HealthMonitor.CheckAll across %d accounts to finish in <650ms, took %v", totalAccounts, elapsed)
+	}
+	if len(snap) != totalAccounts {
+		t.Fatalf("expected %d health states, got %d", totalAccounts, len(snap))
+	}
+	if snap["acc03@example.com"].Status != vault.HealthRevoked {
+		t.Fatalf("expected acc03 marked HealthRevoked, got %+v", snap["acc03@example.com"])
+	}
+	if snap["acc00@example.com"].Status != vault.HealthRefreshed {
+		t.Fatalf("expected acc00 marked HealthRefreshed, got %+v", snap["acc00@example.com"])
+	}
+	disabledCred, err := ms.GetAccountCredential("acc00@example.com")
+	if err != nil || disabledCred.Status != "off" {
+		t.Fatalf("expected disabled account status=off preserved under parallel CheckAll, got %+v err=%v", disabledCred, err)
 	}
 }
 

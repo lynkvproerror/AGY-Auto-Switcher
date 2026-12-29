@@ -257,6 +257,17 @@ func (h *HealthMonitor) CheckAll(ctx context.Context, force bool) map[string]Tok
 	}
 	h.mu.RUnlock()
 
+	const (
+		maxHealthCheckWorkers    = 12
+		perAccountRefreshTimeout = 10 * time.Second
+	)
+
+	type refreshJob struct {
+		key  string
+		cred StoredCredential
+	}
+	var pending []refreshJob
+
 	for _, c := range creds {
 		key := strings.ToLower(strings.TrimSpace(c.Email))
 		if key == "" {
@@ -287,48 +298,87 @@ func (h *HealthMonitor) CheckAll(ctx context.Context, force bool) map[string]Tok
 			}
 			continue
 		}
+		pending = append(pending, refreshJob{key: key, cred: c})
+	}
 
-		refreshed, refErr := h.refreshFn(ctx, c.RefreshToken)
-		if refErr == nil {
-			if !h.store.HasAuthenticatedAccount(key) {
-				continue
-			}
-			finalRT := refreshed.RefreshToken
-			if finalRT == "" {
-				finalRT = c.RefreshToken
-			}
-			_ = h.store.SaveAuthenticatedAccount(AccountInput{
-				Email:        c.Email,
-				AccessToken:  refreshed.AccessToken,
-				RefreshToken: finalRT,
-				IDToken:      refreshed.IDToken,
-				ExpiresIn:    refreshed.ExpiresIn,
-				Expiry:       refreshed.Expiry,
-				Tier:         c.Tier,
-				ProjectID:    c.ProjectID,
-				Status:       c.Status,
-			})
-			nextStates[key] = TokenHealth{
-				Email:     key,
-				Status:    HealthRefreshed,
-				Message:   "Đã kiểm tra & làm mới token thành công",
-				ExpiresAt: refreshed.Expiry,
-				CheckedAt: time.Now(),
-			}
-			continue
+	if len(pending) > 0 {
+		workers := maxHealthCheckWorkers
+		if len(pending) < workers {
+			workers = len(pending)
 		}
+		jobs := make(chan refreshJob, len(pending))
+		for _, j := range pending {
+			jobs <- j
+		}
+		close(jobs)
 
-		status := HealthNetworkError
-		if isRevokedTokenError(refErr) {
-			status = HealthRevoked
+		var (
+			wg     sync.WaitGroup
+			nextMu sync.Mutex
+		)
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for job := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					c := job.cred
+					key := job.key
+					accCtx, cancelAcc := context.WithTimeout(ctx, perAccountRefreshTimeout)
+					refreshed, refErr := h.refreshFn(accCtx, c.RefreshToken)
+					cancelAcc()
+					if refErr == nil {
+						if !h.store.HasAuthenticatedAccount(key) {
+							continue
+						}
+						finalRT := refreshed.RefreshToken
+						if finalRT == "" {
+							finalRT = c.RefreshToken
+						}
+						_ = h.store.SaveAuthenticatedAccount(AccountInput{
+							Email:        c.Email,
+							AccessToken:  refreshed.AccessToken,
+							RefreshToken: finalRT,
+							IDToken:      refreshed.IDToken,
+							ExpiresIn:    refreshed.ExpiresIn,
+							Expiry:       refreshed.Expiry,
+							Tier:         c.Tier,
+							ProjectID:    c.ProjectID,
+							Status:       c.Status,
+						})
+						th := TokenHealth{
+							Email:     key,
+							Status:    HealthRefreshed,
+							Message:   "Đã kiểm tra & làm mới token thành công",
+							ExpiresAt: refreshed.Expiry,
+							CheckedAt: time.Now(),
+						}
+						nextMu.Lock()
+						nextStates[key] = th
+						nextMu.Unlock()
+						continue
+					}
+
+					status := HealthNetworkError
+					if isRevokedTokenError(refErr) {
+						status = HealthRevoked
+					}
+					th := TokenHealth{
+						Email:     key,
+						Status:    status,
+						Message:   refErr.Error(),
+						ExpiresAt: c.Expiry,
+						CheckedAt: time.Now(),
+					}
+					nextMu.Lock()
+					nextStates[key] = th
+					nextMu.Unlock()
+				}
+			}()
 		}
-		nextStates[key] = TokenHealth{
-			Email:     key,
-			Status:    status,
-			Message:   refErr.Error(),
-			ExpiresAt: c.Expiry,
-			CheckedAt: time.Now(),
-		}
+		wg.Wait()
 	}
 
 	validNow := make(map[string]bool, len(creds))

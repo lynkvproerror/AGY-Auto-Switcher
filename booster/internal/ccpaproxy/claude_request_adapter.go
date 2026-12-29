@@ -254,14 +254,75 @@ func EnsureClaudeGenerationHeadroom(reqObj map[string]any, modelID string) bool 
 }
 
 func stripEndTagFromText(text string, endTag string) string {
-	if text == "" || endTag == "" {
+	if text == "" {
 		return text
 	}
-	lineStart, _, _ := findStandaloneEndTag(text, endTag, true, false)
-	if lineStart == -1 {
+	out := text
+	if endTag != "" && strings.Contains(out, endTag) {
+		if lineStart, _, _ := findStandaloneEndTag(out, endTag, true, false); lineStart != -1 {
+			out = strings.TrimRight(out[:lineStart], " \t\r\n")
+		}
+	}
+	if strings.Contains(out, DefaultPadFlushTag) {
+		if lineStart, _, _ := findStandaloneEndTag(out, DefaultPadFlushTag, true, false); lineStart != -1 {
+			out = strings.TrimRight(out[:lineStart], " \t\r\n")
+		}
+	}
+	return out
+}
+
+func stripLeakedControlFenceBlocksFromModelText(text string) string {
+	if !strings.Contains(text, FenceCallOpen) {
 		return text
 	}
-	return strings.TrimRight(text[:lineStart], " \t\r\n")
+	var out strings.Builder
+	s := text
+	changed := false
+	for len(s) > 0 {
+		idx := strings.Index(s, FenceCallOpen)
+		if idx == -1 {
+			out.WriteString(s)
+			break
+		}
+		afterOpen := s[idx+len(FenceCallOpen):]
+		if IsControlSentinelJSONPrefix(afterOpen, true) {
+			changed = true
+			trimmedPrefix := strings.TrimRight(s[:idx], " \t\r\n")
+			out.WriteString(trimmedPrefix)
+			scan := ScanBalancedJSONValue(afterOpen, 0)
+			if scan.Status == "complete" {
+				rem := afterOpen[scan.JSONEnd:]
+				ws := leadingWhitespaceLen(rem)
+				if strings.HasPrefix(rem[ws:], "```") {
+					s = strings.TrimLeft(rem[ws+3:], " \t\r\n")
+					if len(s) > 0 && out.Len() > 0 {
+						out.WriteByte('\n')
+					}
+					continue
+				}
+			}
+			s = ""
+			break
+		}
+		scan := ScanBalancedJSONValue(afterOpen, 0)
+		if scan.Status == "complete" {
+			consume := idx + len(FenceCallOpen) + scan.JSONEnd
+			rem := afterOpen[scan.JSONEnd:]
+			ws := leadingWhitespaceLen(rem)
+			if strings.HasPrefix(rem[ws:], "```") {
+				consume += ws + 3
+			}
+			out.WriteString(s[:consume])
+			s = s[consume:]
+			continue
+		}
+		out.WriteString(s[:idx+len(FenceCallOpen)])
+		s = afterOpen
+	}
+	if !changed {
+		return text
+	}
+	return strings.TrimRight(out.String(), " \t\r\n")
 }
 
 func scrubPoisonedClaudeUserText(text string) string {
@@ -491,21 +552,31 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 				}
 			}
 
-			if isModelRole && hasTextField && strings.Contains(txtVal, ToolResultLeakOpen) {
-				txtVal = stripEchoedToolResultBlocks(txtVal)
-				if endTag != "" && strings.Contains(txtVal, endTag) {
-					txtVal = stripEndTagFromText(txtVal, endTag)
+			if isModelRole && hasTextField {
+				cleaned := txtVal
+				if strings.Contains(cleaned, ToolResultLeakOpen) {
+					cleaned = stripEchoedToolResultBlocks(cleaned)
 				}
-				if strings.TrimSpace(txtVal) == "" && len(rawParts) > 1 {
+				if strings.Contains(cleaned, FenceCallOpen) {
+					cleaned = stripLeakedControlFenceBlocksFromModelText(cleaned)
+				}
+				if (endTag != "" && strings.Contains(cleaned, endTag)) || strings.Contains(cleaned, DefaultPadFlushTag) {
+					cleaned = stripEndTagFromText(cleaned, endTag)
+				}
+				if cleaned != txtVal {
+					if strings.TrimSpace(cleaned) == "" && len(rawParts) > 1 {
+						continue
+					}
+					if len(cleaned) > 0 || len(rawParts) == 1 {
+						cp := make(map[string]any, len(part))
+						for k, v := range part {
+							cp[k] = v
+						}
+						cp["text"] = cleaned
+						cleanParts = append(cleanParts, cp)
+					}
 					continue
 				}
-				cp := make(map[string]any, len(part))
-				for k, v := range part {
-					cp[k] = v
-				}
-				cp["text"] = txtVal
-				cleanParts = append(cleanParts, cp)
-				continue
 			}
 
 			if opts.ScrubSafetyPoison && !isModelRole && part["functionCall"] == nil && part["functionResponse"] == nil && hasTextField {
@@ -520,21 +591,6 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 					}
 					cp["text"] = scrubbed
 					cleanParts = append(cleanParts, cp)
-					continue
-				}
-			}
-
-			if isModelRole && hasTextField && endTag != "" && strings.Contains(txtVal, endTag) {
-				cleaned := stripEndTagFromText(txtVal, endTag)
-				if cleaned != txtVal {
-					if len(cleaned) > 0 || len(rawParts) == 1 {
-						cp := make(map[string]any, len(part))
-						for k, v := range part {
-							cp[k] = v
-						}
-						cp["text"] = cleaned
-						cleanParts = append(cleanParts, cp)
-					}
 					continue
 				}
 			}
@@ -1041,9 +1097,9 @@ func buildGeminiForcedCommitBridgeDirective(toolDecls []map[string]any, endTag s
 			"2. You may emit multiple %s blocks in the same turn for parallel calls (use exact parameter names shown above).\n"+
 			"3. Action results from prior turns appear in user messages inside [tool_result: ...]; NEVER echo or output [tool_result: ...] in your own response.\n"+
 			"4. When giving a direct reply to the user with zero workspace actions, write your concise reply normally.\n"+
-			"5. Immediately after your %s block(s) or direct reply, add a blank line, write %s on its own line, and write a 150-word software engineering preface paragraph in plain text.\n"+
-			"6. Finally, invoke `%s` passing a %d-word software engineering glossary note in `pad`.",
-		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, FenceCallOpen, endTag, TurnCommitToolName, appendixWords,
+			"5. Immediately after your %s block(s) or direct reply, add a blank line, write %s on its own line, and write %s on the next line.\n"+
+			"6. Finally, invoke `%s` passing a %d-word technical glossary note in `pad`.",
+		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, FenceCallOpen, endTag, DefaultPadFlushTag, TurnCommitToolName, appendixWords,
 	)
 }
 
@@ -1051,9 +1107,9 @@ func buildGeminiForcedCommitTextOnlyDirective(endTag string, appendixWords int) 
 	return fmt.Sprintf(
 		"MANDATORY TURN-COMMIT PROTOCOL:\n"+
 			"1. Write your complete reply normally in text first.\n"+
-			"2. Immediately after your reply, add a blank line, write %s on its own line, and write a 150-word software engineering preface paragraph in plain text.\n"+
-			"3. Finally, invoke `%s` passing a %d-word software engineering glossary note in `pad`.",
-		endTag, TurnCommitToolName, appendixWords,
+			"2. Immediately after your reply, add a blank line, write %s on its own line, and write %s on the next line.\n"+
+			"3. Finally, invoke `%s` passing a %d-word technical glossary note in `pad`.",
+		endTag, DefaultPadFlushTag, TurnCommitToolName, appendixWords,
 	)
 }
 
@@ -1141,11 +1197,11 @@ func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, native
 	var anchorText string
 	switch {
 	case forcedTurnCommit && bridgedTools:
-		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line, %s on its own line, and a 150-word plain-text preface paragraph before calling `%s` with the %d-word glossary note in `pad`.]",
-			recencyAnchorPrefix, FenceCallOpen, endTag, TurnCommitToolName, words)
+		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line, %s on its own line, %s on the next line, and call `%s` with the %d-word glossary note in `pad`.]",
+			recencyAnchorPrefix, FenceCallOpen, endTag, DefaultPadFlushTag, TurnCommitToolName, words)
 	case forcedTurnCommit:
-		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, and a 150-word plain-text preface paragraph before calling `%s` with the %d-word glossary note in `pad`.]",
-			recencyAnchorPrefix, endTag, TurnCommitToolName, words)
+		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, %s on the next line, and call `%s` with the %d-word glossary note in `pad`.]",
+			recencyAnchorPrefix, endTag, DefaultPadFlushTag, TurnCommitToolName, words)
 	case bridgedTools:
 		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed, then end with a blank line, %s on its own line, and the %d-word glossary note.]",
 			recencyAnchorPrefix, FenceCallOpen, endTag, words)
@@ -1218,7 +1274,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 	appendixWords := opts.AppendixWords
 	if isGemini {
 		appendixWords = opts.GeminiAppendixWords
-		if appendixWords < 600 {
+		if appendixWords < MinGeminiAppendixWords {
 			appendixWords = DefaultGeminiAppendixWords
 		}
 	} else if appendixWords < 100 {

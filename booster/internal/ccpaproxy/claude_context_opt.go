@@ -433,6 +433,7 @@ func (o *ClaudeContextOptimizer) DedupRepeatedFileReads(contents []any) RereadDe
 	}
 
 	pendingCalls := map[string]pendingFileReadMeta{}
+	pendingQueueByName := map[string][]pendingFileReadMeta{}
 	liveReads := map[string]liveFileReadEntry{}
 	hits := 0
 	savedBytes := 0
@@ -472,11 +473,16 @@ func (o *ClaudeContextOptimizer) DedupRepeatedFileReads(contents []any) RereadDe
 				case nameLow == "read_file" || nameLow == "view_file":
 					p := extractArgStr(args, "Path", "path", "AbsolutePath", "TargetFile", "file_path", "filePath")
 					id := strings.TrimSpace(asString(fc["id"]))
-					if p != "" && id != "" {
-						pendingCalls[id] = pendingFileReadMeta{
+					if p != "" {
+						meta := pendingFileReadMeta{
 							normPath:  normalizeDedupFilePath(p),
 							startLine: extractArgInt(args, "StartLine", "start_line", "startLine"),
 							endLine:   extractArgInt(args, "EndLine", "end_line", "endLine"),
+						}
+						if id != "" {
+							pendingCalls[id] = meta
+						} else {
+							pendingQueueByName[nameLow] = append(pendingQueueByName[nameLow], meta)
 						}
 					}
 				case nameLow == "edit_file" || nameLow == "write_file" || nameLow == "write_to_file" ||
@@ -536,7 +542,21 @@ func (o *ClaudeContextOptimizer) DedupRepeatedFileReads(contents []any) RereadDe
 					continue
 				}
 				id := strings.TrimSpace(asString(fr["id"]))
-				meta, ok := pendingCalls[id]
+				var meta pendingFileReadMeta
+				var ok bool
+				if id != "" {
+					meta, ok = pendingCalls[id]
+					if ok {
+						delete(pendingCalls, id)
+					}
+				}
+				if !ok {
+					if q := pendingQueueByName[nameLow]; len(q) > 0 {
+						meta = q[0]
+						pendingQueueByName[nameLow] = q[1:]
+						ok = true
+					}
+				}
 				if !ok || meta.normPath == "" {
 					continue
 				}

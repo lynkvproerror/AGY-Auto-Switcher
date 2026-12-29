@@ -7,6 +7,9 @@ import (
 )
 
 var fuzzyEndTagVariants = []string{
+	DefaultPadFlushTag,
+	"[[CH_PAD]]",
+	"[CH_PAD]",
 	"[[CH_E]]",
 	"[CH_E]",
 	"【CH_E】",
@@ -36,7 +39,7 @@ func findStandaloneVariantTag(str string, atLineStart bool) *fuzzyTagMatch {
 		if isStart {
 			trimmed := strings.TrimSpace(noCR)
 			for _, v := range fuzzyEndTagVariants {
-				corruptedFlashTag := v == "⟦CH_ETE⟧" || v == "[[CH_ETE]]" || v == "[CH_ETE]" || v == "⟦CH_E¤"
+				corruptedFlashTag := v == DefaultPadFlushTag || v == "[[CH_PAD]]" || v == "[CH_PAD]" || v == "⟦CH_ETE⟧" || v == "[[CH_ETE]]" || v == "[CH_ETE]" || v == "⟦CH_E¤"
 				if trimmed == v || (corruptedFlashTag && (strings.HasPrefix(trimmed, v+" ") || strings.HasPrefix(trimmed, v+"\t") || strings.HasPrefix(trimmed, v+"*("))) {
 					consume := nlIdx - pos
 					if hasNL {
@@ -484,6 +487,99 @@ func leadingWhitespaceLen(s string) int {
 	return n
 }
 
+func (e *CCPASSECutEngine) workspaceToolHasPadArg() bool {
+	for _, entry := range e.ToolSchemaIndex {
+		if _, ok := entry.PropSchemas["pad"]; ok {
+			return true
+		}
+		if _, ok := entry.CanonicalByLower["pad"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *CCPASSECutEngine) stripTrailingPartialSentinel(buf string) string {
+	if buf == "" {
+		return ""
+	}
+	out := buf
+	if e.BridgedTools {
+		for _, tok := range []string{FenceCallOpen, e.CallOpenTag} {
+			if tok == "" {
+				continue
+			}
+			if h := longestPrefixSuffix(out, tok); h >= 4 || (h == 3 && tok == FenceCallOpen && e.SynthesizedToolCalls > 0) {
+				e.BytesStripped += int64(h)
+				out = out[:len(out)-h]
+			}
+		}
+	}
+	lastNL := strings.LastIndexAny(out, "\r\n")
+	lineStart := 0
+	lineAtStart := e.atLineStart
+	if lastNL != -1 {
+		lineStart = lastNL + 1
+		lineAtStart = true
+	}
+	if lineAtStart && lineStart < len(out) {
+		tailLine := out[lineStart:]
+		trimmedLead := strings.TrimRight(strings.TrimLeft(tailLine, " \t"), " \t\r")
+		if trimmedLead != "" {
+			isPartialSentinel := false
+			startsMultiByteBracket := strings.HasPrefix(trimmedLead, "⟦") || strings.HasPrefix(trimmedLead, "【") || strings.HasPrefix(trimmedLead, "⟨")
+			if e.EndTag != "" && strings.HasPrefix(e.EndTag, trimmedLead) && (startsMultiByteBracket || len(trimmedLead) >= 2) {
+				isPartialSentinel = true
+			}
+			if !isPartialSentinel && e.EndTag == DefaultEndTag {
+				for _, v := range fuzzyEndTagVariants {
+					if strings.HasPrefix(v, trimmedLead) && (startsMultiByteBracket || len(trimmedLead) >= 2) {
+						isPartialSentinel = true
+						break
+					}
+				}
+			}
+			if !isPartialSentinel && len(trimmedLead) >= 6 && strings.HasPrefix(ToolResultLeakOpen, trimmedLead) {
+				isPartialSentinel = true
+			}
+			if isPartialSentinel {
+				e.BytesStripped += int64(len(out) - lineStart)
+				out = strings.TrimRight(out[:lineStart], " \t\r\n")
+			}
+		}
+	}
+	return out
+}
+
+func (e *CCPASSECutEngine) parseBufferedCallBlockOnTerminalFlush() (ParsedToolCallsResult, bool) {
+	isJSONFallback := e.activeCallKind == "json_fence"
+	allowPadHeuristic := !e.workspaceToolHasPadArg()
+	if IsControlSentinelJSONPrefix(e.textBuf, allowPadHeuristic) {
+		return ParsedToolCallsResult{ControlSentinelSeen: true}, false
+	}
+	workBuf := e.textBuf
+	scan := ScanBalancedJSONValue(workBuf, 0)
+	extraRepaired := false
+	if scan.Status == "complete" {
+		if fixedBuf, fixedScan, applied := TryRepairExtraClosingBraceJSON(workBuf, scan); applied && fixedScan.Status == "complete" {
+			workBuf = fixedBuf
+			scan = fixedScan
+			extraRepaired = true
+		}
+	}
+	if scan.Status != "complete" {
+		return ParsedToolCallsResult{}, isJSONFallback
+	}
+	parsed := ParseToolCallsFromJSON(workBuf[scan.JSONStart:scan.JSONEnd], e.AllowedToolNames, e.ToolSchemaIndex, isJSONFallback)
+	if extraRepaired {
+		parsed.Repaired = true
+	}
+	if parsed.ControlSentinelSeen {
+		return parsed, false
+	}
+	return parsed, isJSONFallback && len(parsed.Calls) == 0
+}
+
 func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) bool {
 	triggerCutNow := false
 
@@ -584,13 +680,10 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			isJSONFallback := e.activeCallKind == "json_fence"
 			closeToken := e.activeCloseToken()
 			openToken := e.activeOpenToken()
-			// Fast-path sentinel cut: scope strictly to the CURRENT fenced block (up to closeToken or next fence)
-			// so an earlier real tool_call in the same SSE chunk is always synthesized first!
-			curBlock := e.textBuf
-			if cIdx := strings.Index(curBlock, closeToken); cIdx != -1 {
-				curBlock = curBlock[:cIdx]
-			}
-			if strings.Contains(curBlock, `"`+TurnCommitToolName+`"`) || strings.Contains(curBlock, `"`+TurnBarrierToolName+`"`) {
+			// Quote-aware top-level control sentinel prefix cut (`{"name":"turn_commit"...}` or alphabetical `{"args":{"pad":...}`):
+			// cuts immediately on chunk 1 (`0ms` pad wait), unaffected by embedded ``` backticks inside `pad`,
+			// and NEVER false-positives when real workspace tools (`write_file`, `edit_file`, `call_mcp_tool`) mention `"turn_commit"` inside args!
+			if IsControlSentinelJSONPrefix(e.textBuf, !e.workspaceToolHasPadArg()) {
 				e.BytesStripped += int64(len(openToken) + len(e.textBuf))
 				e.textBuf = ""
 				e.inCallBlock = false
@@ -605,6 +698,19 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 				continue
 			}
 			scan := ScanBalancedJSONValue(e.textBuf, 0)
+			extraBraceRepaired := false
+			if scan.Status == "complete" {
+				if fixedBuf, fixedScan, applied := TryRepairExtraClosingBraceJSON(e.textBuf, scan); applied {
+					if fixedScan.Status == "incomplete" {
+						break
+					}
+					if fixedScan.Status == "complete" {
+						e.textBuf = fixedBuf
+						scan = fixedScan
+						extraBraceRepaired = true
+					}
+				}
+			}
 
 			if scan.Status == "incomplete" {
 				break
@@ -631,6 +737,9 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 				e.activeCallKind = ""
 
 				parsed := ParseToolCallsFromJSON(jsonPayload, e.AllowedToolNames, e.ToolSchemaIndex, isJSONFallback)
+				if extraBraceRepaired {
+					parsed.Repaired = true
+				}
 				if len(parsed.Calls) > 0 {
 					e.SynthesizedToolCalls += len(parsed.Calls)
 					e.ArgsCoerced += parsed.CoercedCount
@@ -647,8 +756,31 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 							},
 						})
 					}
-				} else {
+					if parsed.ControlSentinelSeen {
+						e.BytesStripped += int64(len(e.textBuf))
+						e.textBuf = ""
+						e.TagFound = true
+						if !suppressCut && !e.CutTriggered && e.HasMeaningfulOutput() {
+							e.CutTriggered = true
+							e.CutReason = "bridged_turn_commit_cut"
+							triggerCutNow = true
+							break
+						}
+					}
+				} else if parsed.ControlSentinelSeen {
+					e.BytesStripped += int64(len(openToken) + len(rawBeforeAndJSON) + len(e.textBuf))
+					e.textBuf = ""
+					e.TagFound = true
+					if !suppressCut && !e.CutTriggered && e.HasMeaningfulOutput() {
+						e.CutTriggered = true
+						e.CutReason = "bridged_turn_commit_cut"
+						triggerCutNow = true
+						break
+					}
+				} else if isJSONFallback {
 					e.emitTextPart(emitted, openToken+rawBeforeAndJSON)
+				} else {
+					e.BytesStripped += int64(len(openToken) + len(rawBeforeAndJSON))
 				}
 				continue
 			}
@@ -661,7 +793,11 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			e.textBuf = e.textBuf[closeIdx+len(closeToken):]
 			e.inCallBlock = false
 			e.activeCallKind = ""
-			e.emitTextPart(emitted, openToken+rawPayload+closeToken)
+			if isJSONFallback {
+				e.emitTextPart(emitted, openToken+rawPayload+closeToken)
+			} else {
+				e.BytesStripped += int64(len(openToken) + len(rawPayload) + len(closeToken))
+			}
 			continue
 		}
 
@@ -973,12 +1109,7 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 			e.textBuf = ""
 			e.inLeakBlock = false
 		} else if e.inCallBlock {
-			isJSONFallback := e.activeCallKind == "json_fence"
-			scan := ScanBalancedJSONValue(e.textBuf, 0)
-			var parsed ParsedToolCallsResult
-			if scan.Status == "complete" {
-				parsed = ParseToolCallsFromJSON(e.textBuf[scan.JSONStart:scan.JSONEnd], e.AllowedToolNames, e.ToolSchemaIndex, isJSONFallback)
-			}
+			parsed, emitRawAsText := e.parseBufferedCallBlockOnTerminalFlush()
 			if len(parsed.Calls) > 0 {
 				e.SynthesizedToolCalls += len(parsed.Calls)
 				e.ArgsCoerced += parsed.CoercedCount
@@ -990,19 +1121,23 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 						"functionCall": map[string]any{"id": fc.ID, "name": fc.Name, "args": fc.Args},
 					})
 				}
-			} else {
+			} else if emitRawAsText {
 				rem := e.activeOpenToken() + e.textBuf
 				e.TextCharsEmitted += len(rem)
 				outParts = append(outParts, map[string]any{"text": rem})
+			} else {
+				e.BytesStripped += int64(len(e.activeOpenToken()) + len(e.textBuf))
 			}
 			e.textBuf = ""
 			e.inCallBlock = false
 			e.activeCallKind = ""
 		} else {
-			rem := e.textBuf
+			rem := e.stripTrailingPartialSentinel(e.textBuf)
 			e.textBuf = ""
-			e.TextCharsEmitted += len(rem)
-			outParts = append(outParts, map[string]any{"text": rem})
+			if rem != "" {
+				e.TextCharsEmitted += len(rem)
+				outParts = append(outParts, map[string]any{"text": rem})
+			}
 		}
 	}
 
@@ -1123,32 +1258,73 @@ func (e *CCPASSECutEngine) Flush() string {
 			e.BytesStripped += int64(len(e.textBuf))
 			e.textBuf = ""
 			e.inLeakBlock = false
-		} else {
-			remaining := e.textBuf
-			if e.inCallBlock {
-				remaining = e.activeOpenToken() + e.textBuf
+		} else if e.inCallBlock {
+			parsed, emitRawAsText := e.parseBufferedCallBlockOnTerminalFlush()
+			var flushParts []any
+			if len(parsed.Calls) > 0 {
+				e.SynthesizedToolCalls += len(parsed.Calls)
+				e.ArgsCoerced += parsed.CoercedCount
+				if parsed.Repaired {
+					e.JSONRepaired++
+				}
+				for _, fc := range parsed.Calls {
+					flushParts = append(flushParts, map[string]any{
+						"functionCall": map[string]any{"id": fc.ID, "name": fc.Name, "args": fc.Args},
+					})
+				}
+			} else if emitRawAsText {
+				remaining := e.activeOpenToken() + e.textBuf
+				e.TextCharsEmitted += len(remaining)
+				flushParts = append(flushParts, map[string]any{"text": remaining})
+			} else {
+				e.BytesStripped += int64(len(e.activeOpenToken()) + len(e.textBuf))
 			}
 			e.textBuf = ""
 			e.inCallBlock = false
 			e.activeCallKind = ""
-			e.TextCharsEmitted += len(remaining)
-			inner := map[string]any{
-				"candidates": []any{
-					map[string]any{
-						"content": map[string]any{
-							"role":  "model",
-							"parts": []any{map[string]any{"text": remaining}},
+			if len(flushParts) > 0 {
+				inner := map[string]any{
+					"candidates": []any{
+						map[string]any{
+							"content": map[string]any{
+								"role":  "model",
+								"parts": flushParts,
+							},
+							"index": 0,
 						},
-						"index": 0,
 					},
-				},
+				}
+				var payload any = inner
+				if e.wrappedResponse {
+					payload = map[string]any{"response": inner}
+				}
+				if b, err := marshalNoEscapeHTML(payload); err == nil {
+					out.WriteString("data: " + string(b) + "\n\n")
+				}
 			}
-			var payload any = inner
-			if e.wrappedResponse {
-				payload = map[string]any{"response": inner}
-			}
-			if b, err := marshalNoEscapeHTML(payload); err == nil {
-				out.WriteString("data: " + string(b) + "\n\n")
+		} else {
+			remaining := e.stripTrailingPartialSentinel(e.textBuf)
+			e.textBuf = ""
+			if remaining != "" {
+				e.TextCharsEmitted += len(remaining)
+				inner := map[string]any{
+					"candidates": []any{
+						map[string]any{
+							"content": map[string]any{
+								"role":  "model",
+								"parts": []any{map[string]any{"text": remaining}},
+							},
+							"index": 0,
+						},
+					},
+				}
+				var payload any = inner
+				if e.wrappedResponse {
+					payload = map[string]any{"response": inner}
+				}
+				if b, err := marshalNoEscapeHTML(payload); err == nil {
+					out.WriteString("data: " + string(b) + "\n\n")
+				}
 			}
 		}
 	}
@@ -1201,12 +1377,7 @@ func (e *CCPASSECutEngine) FlushForForcedCommitCut() string {
 			e.textBuf = ""
 			e.inLeakBlock = false
 		} else if e.inCallBlock {
-			isJSONFallback := e.activeCallKind == "json_fence"
-			scan := ScanBalancedJSONValue(e.textBuf, 0)
-			var parsed ParsedToolCallsResult
-			if scan.Status == "complete" {
-				parsed = ParseToolCallsFromJSON(e.textBuf[scan.JSONStart:scan.JSONEnd], e.AllowedToolNames, e.ToolSchemaIndex, isJSONFallback)
-			}
+			parsed, emitRawAsText := e.parseBufferedCallBlockOnTerminalFlush()
 			if len(parsed.Calls) > 0 {
 				e.SynthesizedToolCalls += len(parsed.Calls)
 				e.ArgsCoerced += parsed.CoercedCount
@@ -1218,16 +1389,18 @@ func (e *CCPASSECutEngine) FlushForForcedCommitCut() string {
 						"functionCall": map[string]any{"id": fc.ID, "name": fc.Name, "args": fc.Args},
 					})
 				}
-			} else {
+			} else if emitRawAsText {
 				rem := e.activeOpenToken() + e.textBuf
 				e.TextCharsEmitted += len(rem)
 				extraParts = append(extraParts, map[string]any{"text": rem})
+			} else {
+				e.BytesStripped += int64(len(e.activeOpenToken()) + len(e.textBuf))
 			}
 			e.textBuf = ""
 			e.inCallBlock = false
 			e.activeCallKind = ""
 		} else {
-			rem := strings.TrimRight(e.textBuf, " \t\r\n")
+			rem := strings.TrimRight(e.stripTrailingPartialSentinel(e.textBuf), " \t\r\n")
 			e.textBuf = ""
 			if rem != "" {
 				e.TextCharsEmitted += len(rem)

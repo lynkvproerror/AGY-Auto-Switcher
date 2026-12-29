@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,10 @@ import (
 
 	"as-oauth-booster/internal/ccpaproxy"
 )
+
+func writeTestFile(path string, content string) error {
+	return os.WriteFile(path, []byte(content), 0o644)
+}
 
 func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 	eligible := []string{
@@ -375,6 +380,170 @@ func TestGeminiZeroQuota_InlineEndTagProseNotTruncatedAndUserContextSummaryPrese
 	fiRes := flashInlineEndCutter.Feed(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"PONG_OK ⟦CH_E⟧"}]}}]}}` + "\n\n")
 	if !fiRes.ShouldCut || strings.Contains(fiRes.Downstream, "⟦CH_E⟧") || !strings.Contains(fiRes.Downstream, "PONG_OK") {
 		t.Fatalf("expected trailing `PONG_OK ⟦CH_E⟧` cut cleanly with tag stripped, got cut=%v out=%s", fiRes.ShouldCut, fiRes.Downstream)
+	}
+}
+
+func TestGeminiZeroQuota_ZeroFencedUILeaks_AlphabeticalTurnCommitExtraBraceAndTruncatedFence(t *testing.T) {
+	// Case A1: Alphabetical `{"args":{"pad":"... ```tool_call ..."},"name":"turn_commit"}` split across chunks
+	// MUST cut on Chunk 1 (`0ms` pad wait) without waiting for `"name":"turn_commit"` at the end of 7,000+ chars,
+	// AND even when coalesced into a single chunk with embedded ``` inside `pad`, MUST NEVER leak raw JSON text to UI!
+	alphaStreamCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		ForcedTurnCommit: true,
+		AllowedToolNames: map[string]bool{"call_mcp_tool": true, "write_file": true, "edit_file": true},
+	})
+	chunk1 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"args\\\":{\\\"ServerName\\\":\\\"fastsh\\\"},\\\"name\\\":\\\"call_mcp_tool\\\"}\\n```\\n```tool_call\\n{\\\"args\\\":{\\\"pad\\\":\\\"Software Engineering Glossary Note with embedded ```` ```tool_call ```` fence inside pad...\"}]}}]}}\n\n"
+	r1 := alphaStreamCutter.Feed(chunk1)
+	if !r1.ShouldCut || r1.CutReason != "bridged_turn_commit_cut" {
+		t.Fatalf("expected alphabetical `turn_commit` (`{\"args\":{\"pad\":...`) to cut IMMEDIATELY on chunk 1 with reason=bridged_turn_commit_cut, got ShouldCut=%v Reason=%q Downstream=%s", r1.ShouldCut, r1.CutReason, r1.Downstream)
+	}
+	if !strings.Contains(r1.Downstream, `"call_mcp_tool"`) || strings.Contains(r1.Downstream, "Software Engineering Glossary Note") || strings.Contains(r1.Downstream, "turn_commit") {
+		t.Fatalf("expected call_mcp_tool synthesized and zero turn_commit/glossary text leaked, got: %s", r1.Downstream)
+	}
+
+	// Case A2: Single coalesced chunk containing alphabetical `turn_commit` with embedded ``` fences inside `pad`
+	alphaCoalescedCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		ForcedTurnCommit: true,
+		AllowedToolNames: map[string]bool{"call_mcp_tool": true, "write_file": true, "edit_file": true},
+	})
+	coalescedChunk := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"args\\\":{\\\"ServerName\\\":\\\"fastsh\\\"},\\\"name\\\":\\\"call_mcp_tool\\\"}\\n```\\n```tool_call\\n{\\\"args\\\":{\\\"pad\\\":\\\"Glossary mentioning ```tool_call and ``` fences before closing.\\\"},\\\"name\\\":\\\"turn_commit\\\"}\\n```\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+	rCoal := alphaCoalescedCutter.Feed(coalescedChunk)
+	if !rCoal.ShouldCut || strings.Contains(rCoal.Downstream, "Glossary mentioning") || strings.Contains(rCoal.Downstream, "turn_commit") {
+		t.Fatalf("expected coalesced alphabetical turn_commit with embedded backticks to cut cleanly with zero UI leak, got ShouldCut=%v out=%s", rCoal.ShouldCut, rCoal.Downstream)
+	}
+
+	// Case A3 (Negative Guard): Real `write_file` tool call whose `Content` mentions `"turn_commit"` and embedded ``` fences
+	// MUST NOT be mistaken for `turn_commit` — it MUST synthesize `write_file` intact!
+	writeGuardCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		ForcedTurnCommit: true,
+		AllowedToolNames: map[string]bool{"write_file": true},
+	})
+	wfChunk := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"args\\\":{\\\"Content\\\":\\\"test \\\\\\\"turn_commit\\\\\\\" inside ```code``` block\\\",\\\"Path\\\":\\\"demo.go\\\"},\\\"name\\\":\\\"write_file\\\"}\\n```\\n\\n⟦CH_E⟧\"}]}}]}}\n\n"
+	rWF := writeGuardCutter.Feed(wfChunk)
+	if !rWF.ShouldCut || !strings.Contains(rWF.Downstream, `"write_file"`) || !strings.Contains(rWF.Downstream, `"demo.go"`) {
+		t.Fatalf("expected write_file mentioning turn_commit in Content to synthesize intact before cutting on ⟦CH_E⟧, got cut=%v out=%s", rWF.ShouldCut, rWF.Downstream)
+	}
+
+	// Case B: Premature extra closing brace typo (`{"args":{...}},"name":"edit_file"}`) MUST repair into native functionCall!
+	extraBraceCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		ForcedTurnCommit: true,
+		AllowedToolNames: map[string]bool{"edit_file": true},
+	})
+	ebChunk := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"args\\\":{\\\"Path\\\":\\\"claude_runtime.go\\\",\\\"Replacement\\\":\\\"new\\\",\\\"Target\\\":\\\"old\\\"}},\\\"name\\\":\\\"edit_file\\\"}\\n```\\n\\n⟦CH_E⟧\"}]}}]}}\n\n"
+	rEB := extraBraceCutter.Feed(ebChunk)
+	if !rEB.ShouldCut || extraBraceCutter.SynthesizedToolCalls != 1 || strings.Contains(rEB.Downstream, "```tool_call") || !strings.Contains(rEB.Downstream, `"functionCall"`) || !strings.Contains(rEB.Downstream, `"claude_runtime.go"`) {
+		t.Fatalf("expected extra-brace edit_file JSON repaired into native functionCall with zero raw fence leak, got synth=%d out=%s", extraBraceCutter.SynthesizedToolCalls, rEB.Downstream)
+	}
+
+	// Case C: Truncated `MAX_TOKENS` / `Flush()` / `FlushForForcedCommitCut()` mid-`tool_call` fence MUST strip incomplete fence,
+	// while normal assistant `json` markdown prose blocks MUST render intact!
+	truncCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		ForcedTurnCommit: true,
+		AllowedToolNames: map[string]bool{"read_file": true, "write_file": true},
+	})
+	truncChunk := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Example config:\\n```json\\n{\\\"hello\\\":\\\"world\\\"}\\n```\\n```tool_call\\n{\\\"name\\\":\\\"read_file\\\",\\\"args\\\":{\\\"Path\\\":\\\"ok.go\\\"}}\\n```\\n```tool_call\\n{\\\"args\\\":{\\\"Content\\\":\\\"package huge_truncated_file...\"}]},\"finishReason\":\"MAX_TOKENS\"}]}}\n\n"
+	rTrunc := truncCutter.Feed(truncChunk).Downstream + truncCutter.Flush()
+	if !strings.Contains(rTrunc, "hello") || !strings.Contains(rTrunc, "```json") || !strings.Contains(rTrunc, `"ok.go"`) {
+		t.Fatalf("expected valid prose ```json block and completed read_file call preserved, got: %s", rTrunc)
+	}
+	if strings.Contains(rTrunc, "huge_truncated_file") || strings.Contains(rTrunc, "```tool_call") {
+		t.Fatalf("expected truncated MAX_TOKENS ```tool_call block stripped instead of leaked to UI, got: %s", rTrunc)
+	}
+
+	// Case D: Silence cut (`FlushForForcedCommitCut`) or `Flush` while `textBuf` holds a partial end-tag / fence prefix (e.g. `\n\n⟦CH`)
+	// MUST strip the partial sentinel prefix instead of leaking `⟦CH` into chat!
+	partialTagCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		ForcedTurnCommit: true,
+		AllowedToolNames: map[string]bool{"read_file": true},
+	})
+	ptChunk := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"name\\\":\\\"read_file\\\",\\\"args\\\":{\\\"Path\\\":\\\"main.go\\\"}}\\n```\\n\\n⟦CH\"}]}}]}}\n\n"
+	rPT := partialTagCutter.Feed(ptChunk).Downstream + partialTagCutter.FlushForForcedCommitCut()
+	if !strings.Contains(rPT, `"main.go"`) || strings.Contains(rPT, "⟦CH") {
+		t.Fatalf("expected partial sentinel prefix `⟦CH` stripped on FlushForForcedCommitCut, got: %s", rPT)
+	}
+}
+
+func TestGeminiZeroQuota_Fast400WordV7MigrationStaticFlushSentinelAndHistoricalScrub(t *testing.T) {
+	if ccpaproxy.DefaultGeminiAppendixWords != 400 {
+		t.Fatalf("expected DefaultGeminiAppendixWords == 400 for low-latency Gemini ForcedTurnCommit, got %d", ccpaproxy.DefaultGeminiAppendixWords)
+	}
+
+	// 1. Persisted v6 state file with 1800 words MUST auto-migrate to 400 words (`version: 7`)
+	tmpDir := t.TempDir()
+	stateFile := filepath.Join(tmpDir, "claude_relay_state.json")
+	v6JSON := `{"version":6,"config":{"enabled":true,"geminiEnabled":true,"geminiAppendixWords":1800,"toolMode":"text_tool_bridge","appendixWords":350,"warmPoolSize":2}}`
+	if err := writeTestFile(stateFile, v6JSON); err != nil {
+		t.Fatal(err)
+	}
+	eng := ccpaproxy.NewNativeClaudeEngine(ccpaproxy.NativeClaudeConfig{
+		Enabled:        true,
+		GeminiEnabled:  true,
+		StateFilePath:  stateFile,
+		WarmPoolSize:   0,
+		PrewarmOnStart: false,
+	})
+	defer eng.Close()
+	snap := eng.SnapshotState()
+	if snap.Config.GeminiAppendixWords != 400 {
+		t.Fatalf("expected v6 state geminiAppendixWords=1800 auto-migrated to 400, got %d", snap.Config.GeminiAppendixWords)
+	}
+
+	// 2. AdaptCCPARequest MUST use static `⟦CH_PAD⟧` flush sentinel (no 150-word preface essay!) and scrub historical leaked model turn_commit fences
+	env := map[string]any{
+		"project": "proj-fast",
+		"model":   "gemini-4-carbon-high",
+		"request": map[string]any{
+			"tools": []any{
+				map[string]any{"functionDeclarations": []any{map[string]any{"name": "read_file"}}},
+			},
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Inspect repo"}}},
+				map[string]any{
+					"role": "model",
+					"parts": []any{
+						map[string]any{"text": "Checking files.\n```tool_call\n{\"args\":{\"pad\":\"Historical leaked glossary\"},\"name\":\"turn_commit\"}\n```\n⟦CH_PAD⟧"},
+					},
+				},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Next step"}}},
+			},
+		},
+	}
+	adapted := ccpaproxy.AdaptCCPARequest(env, ccpaproxy.AdaptOptions{
+		AllowGemini:          true,
+		ToolMode:             "text_tool_bridge",
+		RecencyAnchorEnabled: true,
+	})
+	rawAdapted, _ := json.Marshal(adapted.Body)
+	adaptedStr := string(rawAdapted)
+	if strings.Contains(adaptedStr, "150-word") {
+		t.Fatalf("expected 150-word essay preface eliminated from Gemini ForcedTurnCommit prompt, still found in: %s", adaptedStr)
+	}
+	if !strings.Contains(adaptedStr, "⟦CH_PAD⟧") || !strings.Contains(adaptedStr, "400-word") {
+		t.Fatalf("expected static ⟦CH_PAD⟧ flush sentinel and 400-word pad in adapted Gemini request, got: %s", adaptedStr)
+	}
+	if strings.Contains(adaptedStr, "Historical leaked glossary") {
+		t.Fatalf("expected historical leaked turn_commit fenced block scrubbed from model history, got: %s", adaptedStr)
+	}
+
+	// 3. `⟦CH_PAD⟧` on a standalone line MUST also cut at 0ms even if model omits `⟦CH_E⟧`!
+	padCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		ForcedTurnCommit: true,
+	})
+	pRes := padCutter.Feed(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Fast answer.\n\n⟦CH_PAD⟧\n"}]}}]}}` + "\n\n")
+	if !pRes.ShouldCut || strings.Contains(pRes.Downstream, "⟦CH_PAD⟧") || !strings.Contains(pRes.Downstream, "Fast answer.") {
+		t.Fatalf("expected standalone ⟦CH_PAD⟧ to cut at 0ms with zero leak, got cut=%v out=%s", pRes.ShouldCut, pRes.Downstream)
 	}
 }
 

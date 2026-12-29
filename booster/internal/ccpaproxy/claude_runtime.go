@@ -34,8 +34,8 @@ const (
 	defaultSafetyBurstWindow       = 30 * time.Second
 	defaultPreCommitTimeout        = 75 * time.Second
 	defaultStreamIdleTimeout       = 90 * time.Second
-	defaultForcedCommitToolSilence = 2200 * time.Millisecond
-	defaultForcedCommitTextSilence = 3800 * time.Millisecond
+	defaultForcedCommitToolSilence = 950 * time.Millisecond
+	defaultForcedCommitTextSilence = 1600 * time.Millisecond
 )
 
 var (
@@ -331,7 +331,7 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 		appendix = DefaultAppendixWords
 	}
 	gemAppendix := initCfg.GeminiAppendixWords
-	if gemAppendix < 600 {
+	if gemAppendix < MinGeminiAppendixWords {
 		gemAppendix = DefaultGeminiAppendixWords
 	}
 	minPad := initCfg.MinPadChars
@@ -377,18 +377,18 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 			if json.Unmarshal(raw, &persisted) == nil && persisted.Version >= 1 {
 				prevVer := persisted.Version
 				view = persisted.Config
-				// Smooth upgrade from v4 (Claude-only) -> v5/v6 (Claude + Gemini 1800-word TPU buffer for 0.00% barrier cut)
+				// Smooth upgrade from v4/v5/v6 (1800-word heavy TPU buffer) -> v7 (fast 400-word runway + ⟦CH_PAD⟧ static flush sentinel)
 				if prevVer < 5 {
 					view.GeminiEnabled = initCfg.GeminiEnabled
 					view.GeminiAppendixWords = gemAppendix
-				} else if prevVer < 6 && view.GeminiAppendixWords <= 1200 {
+				} else if prevVer < 7 && (view.GeminiAppendixWords == 1800 || view.GeminiAppendixWords == 1200) {
 					view.GeminiAppendixWords = DefaultGeminiAppendixWords
 				}
 				view.ToolMode = NormalizeClaudeToolMode(view.ToolMode)
 				if view.AppendixWords < 100 {
 					view.AppendixWords = DefaultAppendixWords
 				}
-				if view.GeminiAppendixWords < 600 {
+				if view.GeminiAppendixWords < MinGeminiAppendixWords {
 					view.GeminiAppendixWords = DefaultGeminiAppendixWords
 				}
 				if view.MinPadChars < 0 {
@@ -518,8 +518,8 @@ func (e *NativeClaudeEngine) UpdateConfig(patch ClaudeConfigPatch) ClaudeRuntime
 	}
 	if patch.GeminiAppendixWords != nil {
 		v := *patch.GeminiAppendixWords
-		if v < 600 {
-			v = 600
+		if v < MinGeminiAppendixWords {
+			v = MinGeminiAppendixWords
 		}
 		if v > 2400 {
 			v = 2400
@@ -659,7 +659,7 @@ func (e *NativeClaudeEngine) PersistState() {
 	poolSum := e.h2Pool.Summary()
 	e.mu.Lock()
 	payload := persistedClaudeStateFile{
-		Version:  6,
+		Version:  7,
 		SavedAt:  time.Now().UTC().Format(time.RFC3339),
 		Config:   e.cfg,
 		Lifetime: e.computeLifetimeLocked(optSum, poolSum),

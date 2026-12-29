@@ -76,9 +76,23 @@ func (e *Engine) recordPoolActivity(modelID string) {
 	switch inferPoolFromRequestModel(modelID, "") {
 	case PoolModeClaude:
 		e.claudeStepNano.Store(now)
+		if !ccpaproxy.IsAnthropicClaudeModel(modelID) {
+			e.nonRelay3PStepNano.Store(now)
+		}
 	case PoolModeGemini:
 		e.geminiStepNano.Store(now)
 	}
+}
+
+func (e *Engine) isClaudePoolImmortalViaRelay() bool {
+	if e == nil || !e.IsClaudeRelayActive() {
+		return false
+	}
+	cutoff := time.Now().Add(-poolActivityWindow).UnixNano()
+	if n := e.nonRelay3PStepNano.Load(); n > 0 && n >= cutoff {
+		return false
+	}
+	return true
 }
 
 // RecentPoolActivity reports whether Gemini / Claude·GPT generation steps passed through the proxy within window.
@@ -518,7 +532,11 @@ func (e *Engine) ProactiveRotateSplitClaudeSlotIfNeeded(ctx context.Context) (ro
 	}
 	// No dedicated slot yet (sharing primary): only proactively split out if Claude steps ran recently AND primary can't serve Claude
 	_, clRecent := e.RecentPoolActivity(poolActivityWindow)
-	if !clRecent || primaryNorm == "" || e.claudeSlotCandidateInvalidReason(primaryNorm, cfg) == "" {
+	if !clRecent || primaryNorm == "" {
+		return false, primaryNorm
+	}
+	primInv := e.claudeSlotCandidateInvalidReason(primaryNorm, cfg)
+	if primInv == "" || (primInv == splitReasonClaudeThreshold && e.isClaudePoolImmortalViaRelay() && e.claudeSlotFallbackInvalidReason(primaryNorm, cfg) == "") {
 		return false, primaryNorm
 	}
 	bestCl, ok := e.pickBestValidSplitClaudeTarget(ctx, cfg, primaryNorm)
@@ -710,8 +728,10 @@ func (e *Engine) EvacuateSplitClaudeSlotIfInvalid(ctx context.Context, triggerRe
 	if inv == "" {
 		return false, cur.Email
 	}
-	// If the only reason is below-threshold (still > 0% Claude) and NO other account clears the threshold, keep draining it cleanly!
-	if inv == splitReasonClaudeThreshold && e.claudeSlotFallbackInvalidReason(cur.Email, cfg) == "" && !e.hasClaudeCandidateAboveThreshold(cur.Email, cfg) {
+	// If the only reason is below-threshold (still > 0% Claude) and BypassQuota Relay is protecting Claude at 0.00% drop
+	// (or NO other account clears the threshold), keep the current positive-Claude slot steady without needless churn!
+	if inv == splitReasonClaudeThreshold && e.claudeSlotFallbackInvalidReason(cur.Email, cfg) == "" &&
+		(e.isClaudePoolImmortalViaRelay() || !e.hasClaudeCandidateAboveThreshold(cur.Email, cfg)) {
 		return false, cur.Email
 	}
 	oldEmail := strings.ToLower(strings.TrimSpace(cur.Email))
@@ -861,10 +881,11 @@ func (e *Engine) validateProxyPoolTarget(_ context.Context, pool string, target 
 		return "", true
 	}
 	if reason := claudeSlotRejectReason(q, cfg); reason != "" {
-		// When the ONLY issue is below-threshold (still > 0% Claude) and NO other account clears the threshold,
-		// allow this drain-zone Claude account to execute the request instead of looping or dropping back to 0%!
+		// When the ONLY issue is below-threshold (still > 0% Claude) and either BypassQuota Relay is active for Anthropic Claude
+		// (0.00% quota burn per step) or NO other account clears the threshold, allow this positive-Claude slot without churn!
+		relayProtectsClaude := e.IsClaudeRelayActive() && (strings.TrimSpace(modelID) == "" || ccpaproxy.IsAnthropicClaudeModel(modelID))
 		if reason == splitReasonClaudeThreshold && q.ClaudeWeeklyFraction > 0 && q.ClaudeFiveHourFraction > 0 &&
-			!e.hasClaudeCandidateAboveThreshold(em, cfg) {
+			(relayProtectsClaude || !e.hasClaudeCandidateAboveThreshold(em, cfg)) {
 			return "", true
 		}
 		if m := strings.TrimSpace(modelID); m != "" {

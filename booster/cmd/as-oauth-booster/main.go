@@ -183,6 +183,35 @@ func shouldDaemonCheckUIPI(port int, importFile string, shortLivedCLI bool) bool
 	return port != 0 && strings.TrimSpace(importFile) == "" && !shortLivedCLI
 }
 
+func resolveClaudeRelayURLs(flagVal string) []string {
+	trimmed := strings.TrimSpace(flagVal)
+	switch strings.ToLower(trimmed) {
+	case "off", "none", "false", "0", "disable", "disabled":
+		return []string{"off"}
+	}
+	if trimmed == "" {
+		return ccpaproxy.DefaultClaudeRelayCandidates()
+	}
+	seen := make(map[string]bool, 4)
+	var out []string
+	for _, part := range strings.Split(trimmed, ",") {
+		u := strings.TrimRight(strings.TrimSpace(part), "/")
+		if u == "" {
+			continue
+		}
+		low := strings.ToLower(u)
+		if strings.HasSuffix(low, ccpaproxy.DefaultMountPrefix) {
+			u = strings.TrimRight(u[:len(u)-len(ccpaproxy.DefaultMountPrefix)], "/")
+			low = strings.ToLower(u)
+		}
+		if !seen[low] {
+			seen[low] = true
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
 func main() {
 	var (
 		showVersion      = flag.Bool("version", false, "In phiên bản AGY Auto Switcher Pure-Go")
@@ -199,6 +228,7 @@ func main() {
 		elevatedRelaunch = flag.Bool("elevated-relaunch", false, "Cờ nội bộ đánh dấu tiến trình đã tự nâng quyền UIPI")
 		importFile       = flag.String("import-file", "", "Đường dẫn tệp chứa refresh_token / JSON cần nạp hàng loạt")
 		proxyURL         = flag.String("proxy", "", "Proxy HTTP/HTTPS tùy chọn (VD: http://127.0.0.1:7890)")
+		claudeRelayURL   = flag.String("claude-relay-url", "", "URL BypassQuota Relay Co-op (mặc định tự dò 127.0.0.1:18995, 127.0.0.1:18991; truyền 'off' để tắt)")
 		watchdogMode     = flag.Bool("watchdog", false, "Chế độ nội bộ: tiến trình giám sát tự hồi sinh daemon khi crash")
 		watchdogEnsure   = flag.Bool("watchdog-ensure", false, "Chế độ nội bộ: kiểm tra nhanh <5ms từ Task Scheduler hồi sinh daemon/watchdog")
 		restartDaemon    = flag.Bool("restart", false, "Khởi động lại nóng daemon AGY Auto Switcher trên cổng hiện tại mà không ngắt Antigravity")
@@ -514,7 +544,7 @@ func main() {
 			uiSyncHub.SetProfile(email, displayName, avatarURL)
 		},
 	})
-	ccpaProxy := swEngine.AttachNewCloudCodeProxy("")
+	ccpaProxy := swEngine.AttachNewCloudCodeProxyWithRelay("", resolveClaudeRelayURLs(*claudeRelayURL))
 	uiSyncHub.SeedEmailWithOverride(swEngine.InitialActiveEmail(), swEngine.IsDeferredWinCredPending())
 	go swEngine.Run(watchCtx)
 

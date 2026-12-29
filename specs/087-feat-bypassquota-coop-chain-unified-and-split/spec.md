@@ -1,0 +1,23 @@
+# Spec: Feat Bypassquota Coop Chain Unified And Split
+- **Status:** `completed`
+- **Profile:** `fullstack`
+- **Created:** `2026-12-29`
+
+## Objective (What & Why)
+- **What:** Tích hợp nối chuỗi hợp tác hai chiều (Co-op v4.2) giữa **AGY Auto Switcher** và **BypassQuota Relay** cho cả hai chế độ vận hành **Gộp chung 1 tài khoản (`auto`)** lẫn **Tách riêng 2 luồng (`split`)**, bao gồm: tự động phát hiện Relay đang chạy để chuyển tiếp luồng sinh văn bản Claude sau khi đã đóng dấu tài khoản/dự án đúng nhánh, tự động chuyển thẳng lên máy chủ gốc không gián đoạn khi Relay tắt, bảo vệ hạn mức Claude `100%` khỏi các lệnh mồi đồng hồ nền tự động, giữ ổn định tài khoản Claude còn dương (`> 0%`) không bị đảo tài khoản oan khi dưới ngưỡng cảnh báo, và bàn giao liền mạch không độ trễ điểm cuối IDE về Relay khi người dùng đóng Auto Switcher.
+- **Why:** Đảm bảo việc vận hành của `BypassQuota` (cắt luồng giữ `0.00%` hao hụt quota Claude) không bao giờ bị tranh chấp điểm cuối IDE, không bị chọc thủng hạn mức bởi tiến trình mồi nền 15 phút/lần, và không bị ép đổi tài khoản không cần thiết dù người dùng chọn **Gộp chung 1 tài khoản** hay **Tách riêng 2 luồng**.
+- **Target Users:** Người dùng chạy song song **AGY Auto Switcher** cùng **BypassQuota Relay v4.x** trên Antigravity IDE với một hoặc nhiều tài khoản đa gói (`ULTRA`, `PRO`, `PLUS`, `PRO_TRIAL`, `FREE`).
+
+## Boundaries
+- **Always do:** Run automated tests before marking tasks done; preserve UTF-8 encoding (`encoding="utf-8"`, `ensure_ascii=False`); giữ tương thích ngược 100% khi `BypassQuota` không bật.
+- **Ask first:** Database/contract breaking changes, adding new external dependencies, destructive file operations.
+- **Never do:** Commit secrets, bypass failing tests, invent duplicate tables/utilities, kill or restart live `Antigravity.exe` or `language_server_windows_x64.exe`.
+
+## Acceptance Criteria (Given / When / Then)
+- **AC-1 (Nối chuỗi Co-op & Tự phục hồi trong suốt cho cả Gộp chung & Tách riêng):** Cho trước `BypassQuota Relay` đang hoạt động trên cổng loopback (`18995` hoặc `18991`), Khi IDE gửi yêu cầu sinh luồng hội thoại mô hình Anthropic Claude ở bất kỳ chế độ nào (`Gộp chung 1 tài khoản` hoặc `Tách riêng 2 luồng`), Thì bộ chuyển mạch phải gắn đúng thông tin xác thực và mã dự án của tài khoản phục vụ (tài khoản chính ở chế độ Gộp chung, hoặc tài khoản nhánh Claude ở chế độ Tách riêng), đính kèm nhãn nhận diện tài khoản chính/nhánh cho bảng điều khiển Relay, chuyển tiếp luồng qua Relay và công bố trạng thái hợp tác chuẩn Co-op v4.2 trên trạng thái hệ thống; nếu Relay đột ngột dừng trước khi phản hồi, yêu cầu đang bay phải tự động chuyển thẳng lên máy chủ gốc mà không báo lỗi cho phiên chat.
+- **AC-2 (Bảo vệ hạn mức Claude 0.00% khỏi tiến trình mồi đồng hồ nền):** Cho trước `BypassQuota Relay` đang hoạt động và nối chuỗi hợp tác, Khi chu kỳ mồi đồng hồ tự động nền (Auto-Prime) chạy định kỳ, Thì hệ thống vẫn mồi bình thường đồng hồ Tuần và 5h cho luồng Gemini nhưng phải tự động bỏ qua mọi lệnh gọi mồi trực tiếp vào mô hình Claude để không làm sứt mẻ hạn mức Claude `100.0%`; ngược lại khi người dùng chủ động bấm nút mồi thủ công hoặc khi `BypassQuota Relay` tắt thì vẫn mồi đầy đủ như cũ.
+- **AC-3 (Điều phối xoay vòng thông minh theo trạng thái Relay ở cả Gộp chung & Tách riêng):** Cho trước `BypassQuota Relay` đang hoạt động giữ mức tiêu hao Claude ở `0.00%` và tài khoản đang phục vụ có hạn mức Claude dương (`> 0%`) nhưng thấp hơn ngưỡng cảnh báo cấu hình (ví dụ `5% < 10%`), Khi người dùng chat Claude ở chế độ `Gộp chung 1 tài khoản` hoặc `Tách riêng 2 luồng`, Thì hệ thống không tự ý đảo tài khoản chính hay thu hồi/đổi nhánh Claude chỉ vì chạm ngưỡng cảnh báo Claude; chỉ khi tài khoản đang phục vụ thực sự chạm `0%` Claude (hoặc gặp lỗi `429/403/401`) hoặc luồng Gemini chạm ngưỡng Gemini thì mới xoay vòng sang tài khoản kế tiếp phù hợp.
+- **AC-4 (Bàn giao điểm cuối 0ms không khe hở khi thoát & Lan truyền hủy luồng):** Cho trước `BypassQuota Relay` đang hoạt động song song với Auto Switcher, Khi Auto Switcher thực hiện ngắt kết nối proxy để thoát chủ động, Thì hệ thống phải bàn giao ngay lập tức URL điểm cuối của các tiến trình IDE trực tiếp sang địa chỉ loopback của `BypassQuota Relay` (thay vì trả về máy chủ gốc gây hở 0–3 giây), và chỉ trả về máy chủ gốc khi `BypassQuota Relay` không chạy.
+
+## Clarifications & Open Questions
+- [x] Clarified: Hỗ trợ tự động dò cả cổng mặc định mới `127.0.0.1:18995` (BypassQuota v4.2) lẫn cổng legacy `127.0.0.1:18991` (hoặc biến môi trường `CLAUDE_RELAY_URL` / `CLAUDE_RELAY_PORT`) thông qua xác thực JSON `/healthz` (`ok: true` + `mountPrefix`), đồng thời cô lập hoàn toàn trong môi trường unit test dùng `UpstreamBaseURL` giả lập để không va chạm tiến trình thật trên máy.

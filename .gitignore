@@ -14,10 +14,12 @@ logs/
 switch_timeline/
 switcher_config.json
 
-# OS / Python / IDE junk
+# OS / Python / IDE junk & local code-intelligence graph caches
 __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
 .env
 .env.*
+project-understanding/
+.superpowers/

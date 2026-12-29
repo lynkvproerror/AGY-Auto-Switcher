@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"as-oauth-booster/internal/ccpaproxy"
@@ -46,6 +47,219 @@ func gunzipIfNeeded(t *testing.T, hdr http.Header, raw []byte) []byte {
 		t.Fatalf("gunzip read: %v", err)
 	}
 	return out
+}
+
+// The language server received a JSON error under an event-stream content type.
+// A single missing entity does not establish that the model is unsupported.
+const geminiEntity404 = `{
+  "error": {
+    "code": 404,
+    "message": "Requested entity was not found.",
+    "status": "NOT_FOUND"
+  }
+}`
+
+func TestProxy_GeminiEntity404(t *testing.T) {
+	const success = "data: {\"result\":\"ok\"}\n\n"
+	const payload = `{"model":"gemini-4-carbon-high","requestId":"test-step","project":"original","request":{"contents":[{"parts":[{"text":"hello"}]}]}}`
+	for _, tc := range []struct {
+		name   string
+		path   string
+		gzip   bool
+		repeat bool
+	}{
+		{"stream", ":streamGenerateContent?alt=sse", true, false},
+		{"nonstream", ":generateContent", false, false},
+		{"persistent", ":streamGenerateContent?alt=sse", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls, failovers, validations atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request: %v", err)
+				}
+				if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1internal"+tc.path ||
+					r.Header.Get("Authorization") != "Bearer test-token" || (r.Header.Get("Content-Encoding") == "gzip") != tc.gzip {
+					t.Error("request method, URI, credentials or encoding changed")
+				}
+				got := gunzipIfNeeded(t, r.Header, raw)
+				var env struct {
+					Model     string
+					Project   string
+					RequestID string
+					Request   json.RawMessage
+				}
+				if err := json.Unmarshal(got, &env); err != nil || env.Project != "current" || env.Model != "gemini-4-carbon-high" ||
+					env.RequestID != "test-step" || string(env.Request) != `{"contents":[{"parts":[{"text":"hello"}]}]}` {
+					t.Error("unexpected generation envelope")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				if calls.Add(1) == 1 || tc.repeat {
+					w.Header().Set("X-Test-Error", "missing")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, geminiEntity404)
+					return
+				}
+				_, _ = io.WriteString(w, success)
+			}))
+			defer up.Close()
+			p := ccpaproxy.New(ccpaproxy.Config{
+				UpstreamBaseURL:           up.URL,
+				DisableDefaultClaudeRelay: true,
+				ValidateGenerationTarget: func(context.Context, ccpaproxy.TargetAccount, string) (string, bool) {
+					validations.Add(1)
+					return "", true
+				},
+				FailoverAccount: func(context.Context, string, int, string) (ccpaproxy.TargetAccount, bool) {
+					failovers.Add(1)
+					return ccpaproxy.TargetAccount{}, false
+				},
+			})
+			p.SetTarget(ccpaproxy.TargetAccount{Email: "current@example.com", AccessToken: "test-token", ProjectID: "current"})
+			body := []byte(payload)
+			if tc.gzip {
+				body = gzipBytes(t, body)
+			}
+			r := httptest.NewRequest(http.MethodPost, "/cloudcode-pa/v1internal"+tc.path, bytes.NewReader(body))
+			r.RemoteAddr = "127.0.0.1:12345"
+			if tc.gzip {
+				r.Header.Set("Content-Encoding", "gzip")
+			}
+			w := httptest.NewRecorder()
+			p.ServeHTTP(w, r)
+			if calls.Load() != 2 || failovers.Load() != 0 || validations.Load() != 1 {
+				t.Fatalf("upstream calls=%d, model failovers=%d, validations=%d, want 2, 0, 1", calls.Load(), failovers.Load(), validations.Load())
+			}
+			wantStatus, wantBody, wantHeader := http.StatusOK, success, ""
+			if tc.repeat {
+				wantStatus, wantBody, wantHeader = http.StatusNotFound, geminiEntity404, "missing"
+			}
+			if w.Code != wantStatus || w.Body.String() != wantBody || w.Header().Get("X-Test-Error") != wantHeader {
+				t.Fatalf("response = %d %q, error header=%q", w.Code, w.Body.String(), w.Header().Get("X-Test-Error"))
+			}
+			if st := p.SnapshotStats(); st.ForwardedSteps != 1 || st.TargetEmail != "current@example.com" || p.InFlightSteps() != 0 {
+				t.Fatalf("expected one finished step on original target, got %+v", st)
+			}
+		})
+	}
+}
+
+func TestProxy_GeminiEntity404Boundaries(t *testing.T) {
+	const stream = "/cloudcode-pa/v1internal:streamGenerateContent"
+	const model = "gemini-4-carbon-high"
+	for _, tc := range []struct {
+		name, path, reply string
+		code              int
+		wantReason        string
+	}{
+		{"safety", stream, `data: {"promptFeedback":{"blockReason":"SAFETY"}}`, 200, ""},
+		{"catalog", "/cloudcode-pa/v1internal:loadCodeAssist", geminiEntity404, 404, ""},
+		{"different_method_name", stream + "Batch", geminiEntity404, 404, "model_404:" + model},
+		{"oversized", stream, geminiEntity404 + strings.Repeat(" ", 4096), 404, "model_404:" + model},
+		{"model", stream, `{"error":{"code":404,"status":"NOT_FOUND","message":"Model not found."}}`, 404, "model_404:" + model},
+		{"details", stream, strings.Replace(geminiEntity404, `"code":`, `"details":[{"reason":"MODEL_NOT_FOUND"}],"code":`, 1), 404, "model_404:" + model},
+		{"malformed", stream, geminiEntity404 + "not-json", 404, "model_404:" + model},
+		{"other_status", stream, geminiEntity404, 400, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer up.Close()
+			var reason string
+			p := ccpaproxy.New(ccpaproxy.Config{
+				UpstreamBaseURL: up.URL, DisableDefaultClaudeRelay: true,
+				FailoverAccount: func(_ context.Context, _ string, _ int, why string) (ccpaproxy.TargetAccount, bool) {
+					reason = why
+					return ccpaproxy.TargetAccount{}, false
+				},
+			})
+			p.SetTarget(ccpaproxy.TargetAccount{Email: "current@example.com", AccessToken: "test-token"})
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"`+model+`","request":{}}`))
+			req.RemoteAddr = "127.0.0.1:12345"
+			rec := httptest.NewRecorder()
+			p.ServeHTTP(rec, req)
+			if calls.Load() != 1 || rec.Code != tc.code || rec.Body.String() != tc.reply || reason != tc.wantReason {
+				t.Fatalf("calls=%d, status=%d, reason=%q, output=%q", calls.Load(), rec.Code, reason, rec.Body.String())
+			}
+		})
+	}
+}
+
+type entity404Transport func(*http.Request) (*http.Response, error)
+
+func (f entity404Transport) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer r.Body.Close()
+	return f(r)
+}
+
+func TestProxy_GeminiEntity404Interrupted(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		wantCalls, wantFailovers int
+	}{
+		{"cancel", 1, 0},
+		{"retry_transport_failure", 2, 0},
+		{"incomplete_body", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls, failovers := 0, 0
+			transport := entity404Transport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls > 1 {
+					return nil, errors.New("connection lost")
+				}
+				var body io.Reader = strings.NewReader(geminiEntity404)
+				if tc.name == "cancel" {
+					cancel()
+				}
+				if tc.name == "incomplete_body" {
+					body = io.MultiReader(body, iotest.ErrReader(io.ErrUnexpectedEOF))
+				}
+				return &http.Response{
+					StatusCode: http.StatusNotFound, Header: http.Header{"X-Test-Error": {"original"}},
+					Body: io.NopCloser(body), ContentLength: -1, Request: r,
+				}, nil
+			})
+			p := ccpaproxy.New(ccpaproxy.Config{
+				HTTPClient: &http.Client{Transport: transport}, DisableDefaultClaudeRelay: true,
+				FailoverAccount: func(context.Context, string, int, string) (ccpaproxy.TargetAccount, bool) {
+					failovers++
+					return ccpaproxy.TargetAccount{}, false
+				},
+			})
+			p.SetTarget(ccpaproxy.TargetAccount{Email: "current@example.com", AccessToken: "test-token"})
+			req := httptest.NewRequest(http.MethodPost, "/cloudcode-pa/v1internal:streamGenerateContent",
+				strings.NewReader(`{"model":"gemini-4-carbon-high","request":{}}`)).WithContext(ctx)
+			req.RemoteAddr = "127.0.0.1:12345"
+			rec := httptest.NewRecorder()
+			// A broken upstream stream must still abort the downstream connection.
+			var aborted any
+			func() {
+				defer func() { aborted = recover() }()
+				p.ServeHTTP(rec, req)
+			}()
+			if tc.name == "incomplete_body" {
+				if aborted != http.ErrAbortHandler {
+					t.Fatalf("incomplete body: got %v, want http.ErrAbortHandler", aborted)
+				}
+			} else if aborted != nil {
+				t.Fatalf("unexpected panic: %v", aborted)
+			}
+			if calls != tc.wantCalls || failovers != tc.wantFailovers || p.InFlightSteps() != 0 {
+				t.Fatalf("calls=%d, failovers=%d, in-flight=%d", calls, failovers, p.InFlightSteps())
+			}
+			if rec.Code != http.StatusNotFound || rec.Header().Get("X-Test-Error") != "original" || rec.Body.String() != geminiEntity404 {
+				t.Fatalf("original response lost: status=%d, body=%q", rec.Code, rec.Body.String())
+			}
+		})
+	}
 }
 
 func TestProxy_RejectsNonLoopbackRemoteAddr(t *testing.T) {
@@ -1002,10 +1216,6 @@ func TestLoadCodeAssistDoneCallback_FiresOnlyOnLoadCodeAssistAfterCatalogInFligh
 		t.Fatalf("expected InFlightCatalogFetches()==0 when OnLoadCodeAssistDone fires, got %d", catInFlight)
 	}
 }
-
-
-
-
 
 func TestSplitPoolRouting_ClaudeAndGeminiUseIndependentSlotsAndFailover(t *testing.T) {
 	var mu sync.Mutex

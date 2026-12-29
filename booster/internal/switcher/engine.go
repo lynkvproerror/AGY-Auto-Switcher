@@ -177,6 +177,7 @@ type Engine struct {
 	pendingWinCredCommit  bool
 	geminiStepNano        atomic.Int64
 	claudeStepNano        atomic.Int64
+	nonRelay3PStepNano    atomic.Int64
 	pendingStepIdleRebind       atomic.Bool
 	hotSwapInFlight             atomic.Bool
 	uiSyncRelockSeq             atomic.Uint64
@@ -1713,7 +1714,26 @@ func (e *Engine) rankCandidatesWithConfig(cfg Config, activeEmail string, active
 	if (e.deps.IdleGate == nil || agentBusy) && e.deps.QueryMaxContextTokens != nil {
 		maxCtxTokens = e.deps.QueryMaxContextTokens()
 	}
+	rawRanked := ranked
 	ranked = FilterCandidatesAboveRuntimeExitForModels(ranked, qSnap, evalCfg, activePool, reqModels, activeAgents, activeSubs, maxCtxTokens, time.Now().UTC())
+	if len(ranked) == 0 && len(rawRanked) > 0 && e.isClaudePoolImmortalViaRelay() && (evalPool == PoolModeClaude || evalPool == PoolModeBoth) {
+		// When BypassQuota Relay protects Claude at 0.00% drop, accept positive (> 0%) Claude backups if none clears the 10-15% Claude threshold.
+		if evalPool == PoolModeClaude {
+			relaxCfg := evalCfg
+			relaxCfg.QuotaThreshold = 0.0001
+			relaxCfg.WeeklyQuotaThreshold = 0.0001
+			ranked = FilterCandidatesAboveRuntimeExitForModels(rawRanked, qSnap, relaxCfg, activePool, reqModels, 1, 0, 0, time.Now().UTC())
+		} else {
+			gemCfg := evalCfg
+			gemCfg.QuotaPoolMode = PoolModeGemini
+			gemPass := FilterCandidatesAboveRuntimeExitForModels(rawRanked, qSnap, gemCfg, PoolModeGemini, reqModels, activeAgents, activeSubs, maxCtxTokens, time.Now().UTC())
+			for _, cand := range gemPass {
+				if q, okQ := qSnap[strings.ToLower(strings.TrimSpace(cand.Email))]; !okQ || (q.HasClaudeQuota && q.ClaudeWeeklyFraction > 0 && q.ClaudeFiveHourFraction > 0) {
+					ranked = append(ranked, cand)
+				}
+			}
+		}
+	}
 	return ranked, nil
 }
 
@@ -4043,12 +4063,8 @@ func (e *Engine) Run(ctx context.Context) {
 			if (e.deps.IdleGate == nil || agentBusy) && e.deps.QueryMaxContextTokens != nil {
 				maxCtxTokens = e.deps.QueryMaxContextTokens()
 			}
-			evalCfg := cfg
-			if normalizePoolMode(cfg.QuotaPoolMode) == PoolModeAuto {
-				evalCfg.QuotaPoolMode = e.ResolveRuntimeEffectivePool(cfg, sum.ActiveModelPool)
-			}
 			accQuota, hasQuota := e.deps.Quotas.Get(sum.Email)
-			_, reason := EvaluateAutoSwitchTriggerWithContext(sum, accQuota, hasQuota, evalCfg, quotaStalled, activeAgents, activeSubs, maxCtxTokens)
+			_, reason := e.EvaluateAutoSwitchTriggerLive(sum, accQuota, hasQuota, cfg, quotaStalled, activeAgents, activeSubs, maxCtxTokens)
 			gemRecent, _ := e.RecentPoolActivity(poolActivityWindow)
 			splitGate := SplitPrimaryTriggerAllowed(cfg.QuotaPoolMode, gemRecent, false)
 			if reason != "" && !SplitPrimaryTriggerAllowed(cfg.QuotaPoolMode, gemRecent, quotaStalled) {
@@ -4633,12 +4649,68 @@ func (e *Engine) CloudCodeProxy() *ccpaproxy.Proxy {
 	return e.cloudCodeProxy
 }
 
+// IsClaudeRelayActive reports whether the attached CCPA proxy currently chains Anthropic Claude streams
+// through a live local BypassQuota Co-op Relay (:18995 / :18991).
+func (e *Engine) IsClaudeRelayActive() bool {
+	if e == nil {
+		return false
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	return p != nil && p.IsClaudeRelayActive()
+}
+
+// ActiveClaudeRelayEndpoint returns the active BypassQuota Co-op Relay mount endpoint when live, or "".
+func (e *Engine) ActiveClaudeRelayEndpoint() string {
+	if e == nil {
+		return ""
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	if p == nil {
+		return ""
+	}
+	return p.ActiveClaudeRelayEndpoint()
+}
+
+// ProbeActiveClaudeRelayEndpoint performs an immediate uncached loopback /healthz probe and returns
+// the live BypassQuota Co-op Relay mount endpoint (e.g. "http://127.0.0.1:18995/cloudcode-pa"), or "" when offline.
+func (e *Engine) ProbeActiveClaudeRelayEndpoint() string {
+	if e == nil {
+		return ""
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	if p == nil {
+		return ""
+	}
+	return p.ProbeActiveClaudeRelayEndpoint()
+}
+
 // AttachNewCloudCodeProxy creates and attaches a loopback CCPA reverse proxy wired to Engine's token refresh,
 // project resolution, and transparent 401/429 pre-stream failover callbacks.
 func (e *Engine) AttachNewCloudCodeProxy(upstreamBaseURL string) *ccpaproxy.Proxy {
+	return e.AttachNewCloudCodeProxyWithRelay(upstreamBaseURL, nil)
+}
+
+// AttachNewCloudCodeProxyWithRelay creates and attaches a loopback CCPA reverse proxy with optional local
+// BypassQuota Co-op Relay candidate URLs (e.g. ["http://127.0.0.1:18995", "http://127.0.0.1:18991"]).
+// Passing ["off"] explicitly disables Co-op Relay chaining.
+func (e *Engine) AttachNewCloudCodeProxyWithRelay(upstreamBaseURL string, claudeRelayURLs []string) *ccpaproxy.Proxy {
+	disableRelay := false
+	relayURLs := claudeRelayURLs
+	if len(claudeRelayURLs) == 1 && strings.EqualFold(strings.TrimSpace(claudeRelayURLs[0]), "off") {
+		disableRelay = true
+		relayURLs = nil
+	}
 	p := ccpaproxy.New(ccpaproxy.Config{
-		UpstreamBaseURL: upstreamBaseURL,
-		MountPrefix:     ccpaproxy.DefaultMountPrefix,
+		UpstreamBaseURL:           upstreamBaseURL,
+		MountPrefix:               ccpaproxy.DefaultMountPrefix,
+		ClaudeRelayURLs:           relayURLs,
+		DisableDefaultClaudeRelay: disableRelay,
 		RefreshAccount: func(ctx context.Context, email string, force bool) (ccpaproxy.TargetAccount, error) {
 			em := strings.ToLower(strings.TrimSpace(email))
 			if e.deps.Store == nil || em == "" {
@@ -4678,9 +4750,23 @@ func (e *Engine) AttachNewCloudCodeProxy(upstreamBaseURL string) *ccpaproxy.Prox
 			return e.buildProxyTarget(ctx, cred), nil
 		},
 		ResolveProjectID: func(ctx context.Context, email string, _ string) (string, error) {
-			if e.deps.Store != nil {
-				if cred, err := e.deps.Store.GetAccountCredential(email); err == nil {
-					return e.resolveAccountProjectID(ctx, cred), nil
+			em := strings.ToLower(strings.TrimSpace(email))
+			if e.deps.Store != nil && em != "" {
+				if cred, err := e.deps.Store.GetAccountCredential(em); err == nil {
+					if p := strings.TrimSpace(cred.ProjectID); p != "" && !strings.EqualFold(p, "aicode-consumers") {
+						return p, nil
+					}
+				}
+			}
+			if e.deps.Quotas != nil && em != "" {
+				if q, ok := e.deps.Quotas.Get(em); ok && strings.TrimSpace(q.ProjectID) != "" && !strings.EqualFold(strings.TrimSpace(q.ProjectID), "aicode-consumers") {
+					return strings.TrimSpace(q.ProjectID), nil
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				_, _ = e.RefreshQuotas(qCtx, em)
+				if q, ok := e.deps.Quotas.Get(em); ok && strings.TrimSpace(q.ProjectID) != "" {
+					return strings.TrimSpace(q.ProjectID), nil
 				}
 			}
 			return "aicode-consumers", nil
@@ -4778,7 +4864,11 @@ func (e *Engine) validateProxyTargetBeforeGeneration(target ccpaproxy.TargetAcco
 		if hydrated && q.HasClaudeQuota && (q.ClaudeWeeklyFraction <= 0 || q.ClaudeFiveHourFraction <= 0) {
 			return withModel("pre_gen_claude_zero"), false
 		}
-		if hydrated && cfg.AutoSwitchEnabled && totalLoad >= 2 && isPoolAtOrBelowBurstThreshold(q, cfg, PoolModeClaude, nowUTC) &&
+		if hydrated && !q.HasClaudeQuota && e.hasPositiveQuotaModelCompatibleBackup(em, cfg, PoolModeClaude, modelID) {
+			return withModel("pre_gen_claude_zero"), false
+		}
+		relayProtectsClaude := e.IsClaudeRelayActive() && (strings.TrimSpace(modelID) == "" || ccpaproxy.IsAnthropicClaudeModel(modelID))
+		if !relayProtectsClaude && hydrated && cfg.AutoSwitchEnabled && totalLoad >= 2 && isPoolAtOrBelowBurstThreshold(q, cfg, PoolModeClaude, nowUTC) &&
 			e.hasHealthyBackupAbovePoolThreshold(em, cfg, PoolModeClaude, modelID) {
 			return withModel("pre_gen_claude_burst_threshold"), false
 		}
@@ -6184,8 +6274,9 @@ func (e *Engine) MaintainWinCredSessionLease(ctx context.Context) bool {
 	return false
 }
 
-// DetachCloudCodeProxy commits any safe idle WinCred state and restores Google's direct upstream CloudCode URL
-// across all live language_server hubs before the daemon exits on intentional user quit.
+// DetachCloudCodeProxy commits any safe idle WinCred state and hands off all live language_server hubs
+// in 0ms directly to a live BypassQuota Co-op Relay mount endpoint (if running), or restores Google's
+// direct upstream CloudCode URL cleanly before the daemon exits on intentional user quit.
 func (e *Engine) DetachCloudCodeProxy(ctx context.Context) {
 	if e == nil {
 		return
@@ -6193,12 +6284,16 @@ func (e *Engine) DetachCloudCodeProxy(ctx context.Context) {
 	cCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	e.CommitDeferredWinCredIfSafe(cCtx)
+	targetCloudCodeURL := ccpaproxy.DefaultUpstreamBaseURL
+	if relayEndpoint := strings.TrimSpace(e.ProbeActiveClaudeRelayEndpoint()); relayEndpoint != "" {
+		targetCloudCodeURL = relayEndpoint
+	}
 	bindFn := e.deps.ForceBindCloudCodeURL
 	if bindFn == nil {
 		bindFn = e.deps.BindCloudCodeURL
 	}
 	if bindFn != nil {
-		_, _ = bindFn(cCtx, ccpaproxy.DefaultUpstreamBaseURL)
+		_, _ = bindFn(cCtx, targetCloudCodeURL)
 	}
 	e.proxyMu.Lock()
 	e.proxyEndpointURL = ""

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"time"
 	"unsafe"
 
+	"as-oauth-booster/internal/ccpaproxy"
 	"as-oauth-booster/internal/idlegate"
 	"as-oauth-booster/internal/oauthflow"
 	"as-oauth-booster/internal/server"
@@ -527,4 +529,275 @@ func TestDispatchAutoSwitchToggleEvacuation_Uses25MinuteDeadlineAndCancelsWithPa
 		}
 	})
 }
+
+func TestCoopDetachHandoff_MainRelayWiringAndStatusContract(t *testing.T) {
+	// 1. Verify CLI / env default Co-op Relay candidate resolution
+	defURLs := resolveClaudeRelayURLs("")
+	found18995, found18991 := false, false
+	for _, u := range defURLs {
+		if u == "http://127.0.0.1:18995" {
+			found18995 = true
+		}
+		if u == "http://127.0.0.1:18991" {
+			found18991 = true
+		}
+	}
+	if !found18995 || !found18991 {
+		t.Fatalf("expected default Co-op Relay candidates to include :18995 and :18991, got %v", defURLs)
+	}
+	customURLs := resolveClaudeRelayURLs("http://127.0.0.1:19995, http://127.0.0.1:19996")
+	if len(customURLs) < 2 || customURLs[0] != "http://127.0.0.1:19995" || customURLs[1] != "http://127.0.0.1:19996" {
+		t.Fatalf("expected custom Co-op Relay URLs prioritized first, got %v", customURLs)
+	}
+	offURLs := resolveClaudeRelayURLs("off")
+	if len(offURLs) != 1 || offURLs[0] != "off" {
+		t.Fatalf("expected resolveClaudeRelayURLs(\"off\") -> [\"off\"], got %v", offURLs)
+	}
+
+	// 2. End-to-end /api/status Co-op v4.2 JSON contract across Unified (auto) -> Split (split) -> Unified (auto) + 0ms Detach
+	var relayMu sync.Mutex
+	relayAlive := true
+	var lastTargetHdr, lastPrimaryHdr, lastOffloadedHdr string
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relayMu.Lock()
+		alive := relayAlive
+		relayMu.Unlock()
+		if !alive {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"port":18995,"mountPrefix":"/cloudcode-pa","toolMode":"native_tool_pad"}`))
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/cloudcode-pa/v1internal:streamGenerateContent") {
+			relayMu.Lock()
+			lastTargetHdr = r.Header.Get("X-Agy-Target-Email")
+			lastPrimaryHdr = r.Header.Get("X-Agy-Primary-Email")
+			lastOffloadedHdr = r.Header.Get("X-Agy-Offloaded")
+			relayMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok_coop\"}]}}]}}\n\n"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer relaySrv.Close()
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok_google\"}]}}]}}\n\n"))
+	}))
+	defer upstreamSrv.Close()
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "accounts_store")})
+	now := time.Now()
+	for _, em := range []string{"primary@example.com", "claude.slot@example.com"} {
+		if err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "tok-" + em,
+			RefreshToken: "rt-" + em,
+			Expiry:       now.Add(time.Hour),
+			Tier:         "PRO",
+			Status:       "on",
+		}); err != nil {
+			t.Fatalf("SaveAuthenticatedAccount(%s): %v", em, err)
+		}
+	}
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "switcher_config.json"))
+	_, _ = cfgStore.Modify(func(c switcher.Config) switcher.Config {
+		c.AutoSwitchEnabled = true
+		c.QuotaPoolMode = switcher.PoolModeAuto
+		return c
+	})
+	qStore := switcher.NewQuotaStore(filepath.Join(tmp, "quota_log"), "")
+	qStore.Set(switcher.AccountQuota{
+		Email:                  "primary@example.com",
+		Tier:                   "PRO",
+		WeeklyFraction:         0.85,
+		FiveHourFraction:       0.85,
+		HasClaudeQuota:         true,
+		ClaudeWeeklyFraction:   0.90,
+		ClaudeFiveHourFraction: 0.90,
+		ProjectID:              "proj-primary",
+	})
+	qStore.Set(switcher.AccountQuota{
+		Email:                  "claude.slot@example.com",
+		Tier:                   "PRO",
+		WeeklyFraction:         0.80,
+		FiveHourFraction:       0.80,
+		HasClaudeQuota:         true,
+		ClaudeWeeklyFraction:   1.00,
+		ClaudeFiveHourFraction: 1.00,
+		ProjectID:              "proj-claude-slot",
+	})
+
+	var boundURLMu sync.Mutex
+	var lastBoundCloudCodeURL string
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:  vStore,
+		Config: cfgStore,
+		Quotas: qStore,
+		WriteCredentials: func(_ vault.StoredCredential) error {
+			return nil
+		},
+		ReadStoredEmail: func() string {
+			return "primary@example.com"
+		},
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "primary@example.com", ActiveModelPool: "claude"}
+		},
+		ForceBindCloudCodeURL: func(_ context.Context, cloudCodeURL string) ([]uint32, error) {
+			boundURLMu.Lock()
+			lastBoundCloudCodeURL = cloudCodeURL
+			boundURLMu.Unlock()
+			return []uint32{777}, nil
+		},
+	})
+	ccpaProxy := eng.AttachNewCloudCodeProxyWithRelay(upstreamSrv.URL, resolveClaudeRelayURLs(relaySrv.URL))
+	ccpaProxy.SetTarget(ccpaproxy.TargetAccount{
+		Email:       "primary@example.com",
+		AccessToken: "tok-primary@example.com",
+		ProjectID:   "proj-primary",
+		Expiry:      now.Add(time.Hour),
+	})
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	appSrv.SetCloudCodeProxy(ccpaProxy)
+
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+	eng.SetProxyEndpointURL(ts.URL + "/cloudcode-pa")
+
+	fetchProxyStats := func() map[string]any {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/api/status")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/status failed: %v %v", resp, err)
+		}
+		defer resp.Body.Close()
+		var payload map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode /api/status: %v", err)
+		}
+		sw, _ := payload["switcher"].(map[string]any)
+		if sw == nil {
+			t.Fatalf("missing switcher in /api/status: %+v", payload)
+		}
+		ps, _ := sw["proxy_stats"].(map[string]any)
+		if ps == nil {
+			t.Fatalf("missing switcher.proxy_stats in /api/status: %+v", sw)
+		}
+		return ps
+	}
+
+	// Verify initial Co-op v4.2 contract keys required by BypassQuota's probeBoosterCoopCapability
+	psInit := fetchProxyStats()
+	for _, reqKey := range []string{"claude_relay_chain_active", "claude_relay_chained_steps", "claude_3p_offloaded_steps"} {
+		if _, exists := psInit[reqKey]; !exists {
+			t.Fatalf("missing required Co-op v4.2 key %q in /api/status proxy_stats: %+v", reqKey, psInit)
+		}
+	}
+	if psInit["claude_relay_chain_active"] != true || psInit["claude_relay_endpoint"] != relaySrv.URL+"/cloudcode-pa" {
+		t.Fatalf("expected active Co-op Relay endpoint in /api/status, got %+v", psInit)
+	}
+
+	// Send Claude generation step in Unified (auto) mode
+	respAuto, err := http.Post(
+		ts.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse",
+		"application/json",
+		strings.NewReader(`{"project":"old","model":"claude-sonnet-4-6","request":{"contents":[]}}`),
+	)
+	if err != nil || respAuto.StatusCode != http.StatusOK {
+		t.Fatalf("Unified Claude stream failed: %v %v", respAuto, err)
+	}
+	bodyAuto, _ := io.ReadAll(respAuto.Body)
+	_ = respAuto.Body.Close()
+	if !strings.Contains(string(bodyAuto), "ok_coop") {
+		t.Fatalf("expected unified Claude stream chained via BypassQuota Relay, got %s", string(bodyAuto))
+	}
+	relayMu.Lock()
+	if lastTargetHdr != "primary@example.com" || lastPrimaryHdr != "primary@example.com" || lastOffloadedHdr != "0" {
+		relayMu.Unlock()
+		t.Fatalf("unexpected unified headers: target=%q primary=%q offloaded=%q", lastTargetHdr, lastPrimaryHdr, lastOffloadedHdr)
+	}
+	relayMu.Unlock()
+
+	psAuto := fetchProxyStats()
+	if psAuto["claude_relay_chained_steps"] != float64(1) || psAuto["claude_3p_offloaded_steps"] != float64(0) || psAuto["claude_3p_target_email"] != "primary@example.com" {
+		t.Fatalf("unexpected proxy_stats after unified step: %+v", psAuto)
+	}
+
+	// Switch to Split (split) mode and assign dedicated Claude slot
+	_, _ = cfgStore.Modify(func(c switcher.Config) switcher.Config {
+		c.QuotaPoolMode = switcher.PoolModeSplit
+		return c
+	})
+	ccpaProxy.SetPoolTarget(ccpaproxy.PoolClaude, ccpaproxy.TargetAccount{
+		Email:       "claude.slot@example.com",
+		AccessToken: "tok-claude.slot@example.com",
+		ProjectID:   "proj-claude-slot",
+		Expiry:      now.Add(time.Hour),
+	})
+	respSplit, err := http.Post(
+		ts.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse",
+		"application/json",
+		strings.NewReader(`{"project":"old","model":"claude-opus-4-6-thinking","request":{"contents":[]}}`),
+	)
+	if err != nil || respSplit.StatusCode != http.StatusOK {
+		t.Fatalf("Split Claude stream failed: %v %v", respSplit, err)
+	}
+	bodySplit, _ := io.ReadAll(respSplit.Body)
+	_ = respSplit.Body.Close()
+	if !strings.Contains(string(bodySplit), "ok_coop") {
+		t.Fatalf("expected split Claude stream chained via BypassQuota Relay, got %s", string(bodySplit))
+	}
+	relayMu.Lock()
+	if lastTargetHdr != "claude.slot@example.com" || lastPrimaryHdr != "primary@example.com" || lastOffloadedHdr != "1" {
+		relayMu.Unlock()
+		t.Fatalf("unexpected split headers: target=%q primary=%q offloaded=%q", lastTargetHdr, lastPrimaryHdr, lastOffloadedHdr)
+	}
+	relayMu.Unlock()
+
+	psSplit := fetchProxyStats()
+	if psSplit["claude_relay_chained_steps"] != float64(2) || psSplit["claude_3p_offloaded_steps"] != float64(1) || psSplit["claude_3p_target_email"] != "claude.slot@example.com" {
+		t.Fatalf("unexpected proxy_stats after split step: %+v", psSplit)
+	}
+
+	// Switch back from Split -> Unified (auto): /api/status must IMMEDIATELY report primary@example.com as claude_3p_target_email!
+	_, _ = cfgStore.Modify(func(c switcher.Config) switcher.Config {
+		c.QuotaPoolMode = switcher.PoolModeAuto
+		return c
+	})
+	psBackToAuto := fetchProxyStats()
+	if psBackToAuto["claude_3p_target_email"] != "primary@example.com" {
+		t.Fatalf("expected /api/status claude_3p_target_email to immediately revert to primary@example.com on split->auto, got %+v", psBackToAuto)
+	}
+
+	// Verify 0ms DetachCloudCodeProxy handoff to live Relay, and fallback to Google when Relay stops
+	eng.DetachCloudCodeProxy(context.Background())
+	boundURLMu.Lock()
+	gotBoundLive := lastBoundCloudCodeURL
+	boundURLMu.Unlock()
+	if gotBoundLive != relaySrv.URL+"/cloudcode-pa" {
+		t.Fatalf("expected 0ms DetachCloudCodeProxy handoff to live Relay %q, got %q", relaySrv.URL+"/cloudcode-pa", gotBoundLive)
+	}
+
+	relayMu.Lock()
+	relayAlive = false
+	relayMu.Unlock()
+	eng.DetachCloudCodeProxy(context.Background())
+	boundURLMu.Lock()
+	gotBoundStopped := lastBoundCloudCodeURL
+	boundURLMu.Unlock()
+	if gotBoundStopped != ccpaproxy.DefaultUpstreamBaseURL {
+		t.Fatalf("expected DetachCloudCodeProxy fallback to %q when Relay is stopped, got %q", ccpaproxy.DefaultUpstreamBaseURL, gotBoundStopped)
+	}
+}
+
 

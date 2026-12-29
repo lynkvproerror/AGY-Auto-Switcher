@@ -498,8 +498,9 @@ func (e *Engine) PrimeTimersWithOptions(ctx context.Context, opts PrimeOptions) 
 		rep.CheckedAccounts++
 
 		freeWkOnly := IsFreeWeeklyOnlyGemini(q.Tier, q.WeeklyFraction, q.FiveHourFraction, q.FiveHourReset)
+		suppressAutoClaudePrime := !manual && e.IsClaudeRelayActive()
 		needGemWk := q.WeeklyReset == "" && q.WeeklyFraction >= 0.999 && (freeWkOnly || q.FiveHourFraction >= 0.999)
-		needClWk := q.HasClaudeQuota && q.ClaudeWeeklyReset == "" && q.ClaudeWeeklyFraction >= 0.999 && q.ClaudeFiveHourFraction >= 0.999
+		needClWk := !suppressAutoClaudePrime && q.HasClaudeQuota && q.ClaudeWeeklyReset == "" && q.ClaudeWeeklyFraction >= 0.999 && q.ClaudeFiveHourFraction >= 0.999
 
 		if needGemWk || needClWk {
 			p := ensurePlan(c, q.ProjectID)
@@ -551,6 +552,11 @@ func (e *Engine) PrimeTimersWithOptions(ctx context.Context, opts PrimeOptions) 
 			// ticking across eligible paid accounts without requiring any manual button or IDE default model flip.
 			warmGemini, warmClaude = true, true
 		}
+	}
+	if !manual && e.IsClaudeRelayActive() {
+		// When BypassQuota Co-op Relay is active, Anthropic Claude streams burn 0.00% quota via early SSE cut;
+		// never send direct un-cut background Claude priming requests that would dent an untouched 100.0% bucket.
+		warmClaude = false
 	}
 
 	minPreWarmWk := math.Min(0.95, cfg.EffectiveWeeklyThreshold()+0.05)

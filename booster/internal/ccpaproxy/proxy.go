@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,13 @@ const maxBufferedRequestBytes = 64 * 1024 * 1024 // 64 MiB cap for multi-file LL
 
 // PoolClaude identifies the dedicated Claude·GPT generation slot used when split-pool routing is enabled.
 const PoolClaude = "claude"
+
+const (
+	defaultClaudeRelayURLPrimary = "http://127.0.0.1:18995"
+	defaultClaudeRelayURLLegacy  = "http://127.0.0.1:18991"
+	claudeRelayHealthCacheTTL    = 2 * time.Second
+	claudeRelayHealthTimeout     = 200 * time.Millisecond
+)
 
 // TargetAccount represents the active OAuth identity and Cloud Code project stamped onto new LLM steps.
 type TargetAccount struct {
@@ -64,16 +72,25 @@ type Config struct {
 	FailoverPoolAccount func(ctx context.Context, pool string, failedEmail string, statusCode int, reason string) (TargetAccount, bool)
 	// ValidatePoolTarget validates a target for a pool slot right before a generation step.
 	ValidatePoolTarget func(ctx context.Context, pool string, target TargetAccount, modelID string) (reason string, ok bool)
+	// ClaudeRelayURLs optionally overrides candidate loopback URLs for BypassQuota Relay Co-op chaining.
+	ClaudeRelayURLs []string
+	// DisableDefaultClaudeRelay disables automatic loopback discovery on 127.0.0.1:18995 / 127.0.0.1:18991.
+	DisableDefaultClaudeRelay bool
 }
 
-// Stats exposes live per-step proxy telemetry for /api/status observability.
+// Stats exposes live per-step proxy telemetry for /api/status observability and BypassQuota Co-op v4.2 negotiation.
 type Stats struct {
-	TargetEmail       string    `json:"target_email,omitempty"`
-	TargetProjectID   string    `json:"target_project_id,omitempty"`
-	ClaudeTargetEmail string    `json:"claude_target_email,omitempty"`
-	ForwardedSteps    uint64    `json:"forwarded_steps"`
-	FailoverRescues   uint64    `json:"failover_rescues"`
-	LastActivityAt    time.Time `json:"last_activity_at,omitempty"`
+	TargetEmail             string    `json:"target_email,omitempty"`
+	TargetProjectID         string    `json:"target_project_id,omitempty"`
+	ClaudeTargetEmail       string    `json:"claude_target_email,omitempty"`
+	Claude3PTargetEmail     string    `json:"claude_3p_target_email,omitempty"`
+	ClaudeRelayChainActive  bool      `json:"claude_relay_chain_active"`
+	ClaudeRelayEndpoint     string    `json:"claude_relay_endpoint,omitempty"`
+	ClaudeRelayChainedSteps uint64    `json:"claude_relay_chained_steps"`
+	Claude3POffloadedSteps  uint64    `json:"claude_3p_offloaded_steps"`
+	ForwardedSteps          uint64    `json:"forwarded_steps"`
+	FailoverRescues         uint64    `json:"failover_rescues"`
+	LastActivityAt          time.Time `json:"last_activity_at,omitempty"`
 }
 
 // Proxy intercepts loopback Cloud Code PA requests at per-step HTTP boundaries and stamps the active TargetAccount.
@@ -99,6 +116,8 @@ type Proxy struct {
 	target               atomic.Pointer[TargetAccount]
 	forwardedSteps       atomic.Uint64
 	failoverRescues      atomic.Uint64
+	relayChainedSteps    atomic.Uint64
+	claudeOffloadedSteps atomic.Uint64
 	lastActivityUnixNano atomic.Int64
 	inFlightMu           sync.Mutex
 	inFlightCount        int64
@@ -106,6 +125,13 @@ type Proxy struct {
 	catalogMu            sync.Mutex
 	catalogInFlight      int64
 	catalogZeroCh        chan struct{}
+
+	relayCandidates   []string
+	relayHealthClient *http.Client
+	relayMu           sync.Mutex
+	relayCachedBase   string
+	relayCachedMount  string
+	relayCheckedAt    time.Time
 }
 
 // New constructs a loopback CCPA reverse proxy ready to mount on the daemon HTTP mux.
@@ -124,7 +150,7 @@ func New(cfg Config) *Proxy {
 		tr.ForceAttemptHTTP2 = true
 		tr.MaxIdleConns = 64
 		tr.MaxIdleConnsPerHost = 32
-		tr.IdleConnTimeout = 90 * time.Second
+		tr.IdleConnTimeout = 330 * time.Second
 		tr.ResponseHeaderTimeout = DefaultResponseHeaderTimeout
 		// Disable automatic transport decompression so non-SSE responses keep exact upstream semantics unless requested.
 		client = &http.Client{
@@ -132,6 +158,16 @@ func New(cfg Config) *Proxy {
 			Timeout:   0, // Never kill multi-minute deep-thinking SSE streams mid-turn
 		}
 	}
+	var relayCands []string
+	if len(cfg.ClaudeRelayURLs) > 0 {
+		relayCands = normalizeRelayBaseURLs(cfg.ClaudeRelayURLs)
+	} else if !cfg.DisableDefaultClaudeRelay && (strings.TrimSpace(cfg.UpstreamBaseURL) == "" || strings.EqualFold(up, DefaultUpstreamBaseURL)) {
+		relayCands = defaultClaudeRelayCandidates()
+	}
+	healthTr := http.DefaultTransport.(*http.Transport).Clone()
+	healthTr.MaxIdleConns = 4
+	healthTr.MaxIdleConnsPerHost = 2
+	healthTr.IdleConnTimeout = 15 * time.Second
 	p := &Proxy{
 		upstreamBase:             up,
 		mountPrefix:              prefix,
@@ -144,6 +180,11 @@ func New(cfg Config) *Proxy {
 		classifyRequestPool:      cfg.ClassifyRequestPool,
 		failoverPoolAccount:      cfg.FailoverPoolAccount,
 		validatePoolTarget:       cfg.ValidatePoolTarget,
+		relayCandidates:          relayCands,
+		relayHealthClient: &http.Client{
+			Transport: healthTr,
+			Timeout:   claudeRelayHealthTimeout,
+		},
 	}
 	if cfg.OnStepIdle != nil {
 		p.SetOnStepIdle(cfg.OnStepIdle)
@@ -360,6 +401,9 @@ func (p *Proxy) SnapshotStats() Stats {
 	if p == nil {
 		return Stats{}
 	}
+	if p.splitPoolRouting != nil {
+		_ = p.splitActive()
+	}
 	var st Stats
 	if cur, ok := p.CurrentTarget(); ok {
 		st.TargetEmail = cur.Email
@@ -368,10 +412,165 @@ func (p *Proxy) SnapshotStats() Stats {
 	if ct, ok := p.CurrentPoolTarget(PoolClaude); ok {
 		st.ClaudeTargetEmail = ct.Email
 	}
+	if st.ClaudeTargetEmail != "" {
+		st.Claude3PTargetEmail = st.ClaudeTargetEmail
+	} else if st.TargetEmail != "" {
+		st.Claude3PTargetEmail = st.TargetEmail
+	}
+	relayEndpoint := p.ActiveClaudeRelayEndpoint()
+	st.ClaudeRelayChainActive = relayEndpoint != ""
+	st.ClaudeRelayEndpoint = relayEndpoint
+	st.ClaudeRelayChainedSteps = p.relayChainedSteps.Load()
+	st.Claude3POffloadedSteps = p.claudeOffloadedSteps.Load()
 	st.ForwardedSteps = p.forwardedSteps.Load()
 	st.FailoverRescues = p.failoverRescues.Load()
 	st.LastActivityAt = p.LastActivityAt()
 	return st
+}
+
+// IsAnthropicClaudeModel reports whether modelID belongs specifically to Anthropic Claude models
+// (which BypassQuota Relay intercepts for SSE cut), excluding OpenAI GPT/o-series models.
+func IsAnthropicClaudeModel(modelID string) bool {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	if low == "" || strings.Contains(low, "gemini") || strings.Contains(low, "gpt") {
+		return false
+	}
+	return strings.Contains(low, "claude") ||
+		strings.Contains(low, "sonnet") ||
+		strings.Contains(low, "opus") ||
+		strings.Contains(low, "haiku") ||
+		strings.Contains(low, "anthropic")
+}
+
+func normalizeRelayBaseURLs(raw []string) []string {
+	seen := make(map[string]bool, len(raw))
+	var out []string
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			u := strings.TrimRight(strings.TrimSpace(part), "/")
+			if u == "" {
+				continue
+			}
+			low := strings.ToLower(u)
+			if strings.HasSuffix(low, DefaultMountPrefix) {
+				u = strings.TrimRight(u[:len(u)-len(DefaultMountPrefix)], "/")
+				low = strings.ToLower(u)
+			}
+			if !seen[low] {
+				seen[low] = true
+				out = append(out, u)
+			}
+		}
+	}
+	return out
+}
+
+// DefaultClaudeRelayCandidates returns the prioritized loopback BypassQuota Co-op Relay base URLs
+// resolved from CLAUDE_RELAY_URL / CLAUDE_RELAY_PORT and the standard v4.2 (:18995) + legacy (:18991) ports.
+func DefaultClaudeRelayCandidates() []string {
+	return defaultClaudeRelayCandidates()
+}
+
+func defaultClaudeRelayCandidates() []string {
+	var raw []string
+	if envURL := strings.TrimSpace(os.Getenv("CLAUDE_RELAY_URL")); envURL != "" {
+		raw = append(raw, envURL)
+	}
+	if envPort := strings.TrimSpace(os.Getenv("CLAUDE_RELAY_PORT")); envPort != "" {
+		raw = append(raw, "http://127.0.0.1:"+envPort)
+	}
+	raw = append(raw, defaultClaudeRelayURLPrimary, defaultClaudeRelayURLLegacy)
+	return normalizeRelayBaseURLs(raw)
+}
+
+func (p *Proxy) resolveClaudeRelay(force bool) (baseURL string, mountPrefix string) {
+	if p == nil || len(p.relayCandidates) == 0 || p.relayHealthClient == nil {
+		return "", ""
+	}
+	p.relayMu.Lock()
+	defer p.relayMu.Unlock()
+
+	if !force && !p.relayCheckedAt.IsZero() && time.Since(p.relayCheckedAt) < claudeRelayHealthCacheTTL {
+		return p.relayCachedBase, p.relayCachedMount
+	}
+
+	var healthPayload struct {
+		OK          bool   `json:"ok"`
+		MountPrefix string `json:"mountPrefix"`
+	}
+	for _, cand := range p.relayCandidates {
+		resp, err := p.relayHealthClient.Get(cand + "/healthz")
+		if err != nil {
+			continue
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if rErr != nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		healthPayload.OK = false
+		healthPayload.MountPrefix = ""
+		if json.Unmarshal(raw, &healthPayload) != nil || !healthPayload.OK || strings.TrimSpace(healthPayload.MountPrefix) == "" {
+			continue
+		}
+		mount := "/" + strings.Trim(strings.TrimSpace(healthPayload.MountPrefix), "/")
+		p.relayCachedBase = cand
+		p.relayCachedMount = mount
+		p.relayCheckedAt = time.Now()
+		return cand, mount
+	}
+
+	p.relayCachedBase = ""
+	p.relayCachedMount = ""
+	p.relayCheckedAt = time.Now()
+	return "", ""
+}
+
+func (p *Proxy) invalidateClaudeRelayCache(failedBase string) {
+	if p == nil {
+		return
+	}
+	p.relayMu.Lock()
+	if failedBase == "" ||
+		strings.EqualFold(p.relayCachedBase, failedBase) ||
+		strings.EqualFold(p.relayCachedBase+p.relayCachedMount, failedBase) {
+		p.relayCachedBase = ""
+		p.relayCachedMount = ""
+		p.relayCheckedAt = time.Now()
+	}
+	p.relayMu.Unlock()
+}
+
+// IsClaudeRelayActive reports whether a verified BypassQuota Relay instance is reachable for Co-op chaining.
+func (p *Proxy) IsClaudeRelayActive() bool {
+	base, _ := p.resolveClaudeRelay(false)
+	return base != ""
+}
+
+// ActiveClaudeRelayEndpoint returns the full SetCloudCodeURL-compatible mount endpoint (e.g. "http://127.0.0.1:18995/cloudcode-pa")
+// of the live BypassQuota Relay if active, or "" when offline.
+func (p *Proxy) ActiveClaudeRelayEndpoint() string {
+	base, mount := p.resolveClaudeRelay(false)
+	if base == "" {
+		return ""
+	}
+	if mount == "" {
+		mount = DefaultMountPrefix
+	}
+	return base + mount
+}
+
+// ProbeActiveClaudeRelayEndpoint performs an uncached live /healthz loopback verification and returns
+// the full SetCloudCodeURL-compatible mount endpoint of BypassQuota Relay if live right now, or "" when offline.
+func (p *Proxy) ProbeActiveClaudeRelayEndpoint() string {
+	base, mount := p.resolveClaudeRelay(true)
+	if base == "" {
+		return ""
+	}
+	if mount == "" {
+		mount = DefaultMountPrefix
+	}
+	return base + mount
 }
 
 // LastActivityAt returns the timestamp of the most recent loopback request received on /cloudcode-pa.
@@ -637,7 +836,7 @@ func RewriteEnvelopeForTarget(rawBody []byte, isGzip bool, targetProject string,
 					}
 				}
 				if reqChanged {
-					if encReq, mErr := json.Marshal(reqMap); mErr == nil {
+					if encReq, mErr := marshalNoEscapeHTML(reqMap); mErr == nil {
 						top["request"] = encReq
 						changed = true
 					}
@@ -649,7 +848,7 @@ func RewriteEnvelopeForTarget(rawBody []byte, isGzip bool, targetProject string,
 		return rawBody, isGzip
 	}
 
-	rewritten, err := json.Marshal(top)
+	rewritten, err := marshalNoEscapeHTML(top)
 	if err != nil {
 		return rawBody, isGzip
 	}
@@ -740,14 +939,14 @@ func isInsufficientAICreditsErrorPayload(statusCode int, body []byte) bool {
 	return strings.Contains(up, `"ERROR_NUMBER"`) && strings.Contains(up, `"2008"`) && strings.Contains(up, "CREDITS")
 }
 
-func peekResponseBody(resp *http.Response, maxBytes int64) []byte {
+func peekResponseBody(resp *http.Response, maxBytes int64) ([]byte, error) {
 	if resp == nil || resp.Body == nil || maxBytes <= 0 {
-		return nil
+		return nil, nil
 	}
 	orig := resp.Body
-	chunk, _ := io.ReadAll(io.LimitReader(orig, maxBytes))
+	chunk, err := io.ReadAll(io.LimitReader(orig, maxBytes))
 	if len(chunk) == 0 {
-		return nil
+		return nil, err
 	}
 	resp.Body = struct {
 		io.Reader
@@ -756,10 +955,74 @@ func peekResponseBody(resp *http.Response, maxBytes int64) []byte {
 		Reader: io.MultiReader(bytes.NewReader(chunk), orig),
 		Closer: orig,
 	}
-	return chunk
+	return chunk, err
 }
 
-// ServeHTTP forwards loopback Cloud Code PA requests to upstream with per-step credential stamping and 401/429/2008 auto-rescue.
+// A generation error can arrive as JSON, a 1-element streaming JSON array, or an SSE data frame
+// even with Content-Type: text/event-stream. Only match the unqualified error. In particular,
+// preserve explicit model errors and structured details for the normal failover path.
+func isEntityNotFound(resp *http.Response) bool {
+	const limit = 4096
+	if resp.StatusCode != http.StatusNotFound || resp.ContentLength > limit {
+		return false
+	}
+	body, err := peekResponseBody(resp, limit+1)
+	if err != nil || len(body) > limit {
+		return false
+	}
+	candidate := bytes.TrimSpace(body)
+	if bytes.HasPrefix(candidate, []byte("data:")) {
+		lines := bytes.Split(candidate, []byte("\n"))
+		var dataPayload []byte
+		for _, ln := range lines {
+			t := bytes.TrimSpace(ln)
+			if len(t) == 0 {
+				continue
+			}
+			if !bytes.HasPrefix(t, []byte("data:")) || dataPayload != nil {
+				return false
+			}
+			dataPayload = bytes.TrimSpace(t[len("data:"):])
+		}
+		if len(dataPayload) == 0 {
+			return false
+		}
+		candidate = dataPayload
+	}
+	if !json.Valid(candidate) {
+		return false
+	}
+	if len(candidate) > 2 && candidate[0] == '[' {
+		var arr []json.RawMessage
+		if json.Unmarshal(candidate, &arr) != nil || len(arr) != 1 {
+			return false
+		}
+		candidate = bytes.TrimSpace(arr[0])
+		if !json.Valid(candidate) {
+			return false
+		}
+	}
+	var envelope struct {
+		Error struct {
+			Code    int
+			Status  string
+			Message string
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(candidate))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&envelope) != nil {
+		return false
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		return false
+	}
+	return envelope.Error.Code == http.StatusNotFound &&
+		envelope.Error.Status == "NOT_FOUND" && envelope.Error.Message == "Requested entity was not found."
+}
+
+// ServeHTTP forwards loopback Cloud Code PA requests and handles pre-stream errors.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !isLoopbackRemoteAddr(r.RemoteAddr) {
 		http.Error(w, "forbidden: loopback only", http.StatusForbidden)
@@ -778,10 +1041,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !strings.HasPrefix(subPath, "/") {
 		subPath = "/" + subPath
-	}
-	upstreamURL := p.upstreamBase + subPath
-	if r.URL.RawQuery != "" {
-		upstreamURL += "?" + r.URL.RawQuery
 	}
 
 	var origBody []byte
@@ -822,6 +1081,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	refreshedCurrentOnce := false
 	retriedSuppressCreditsSameAcc := false
+	retriedFallbackProject403 := false
+	retriedEntity404 := false
+	contextOverflowRetries := 0
+	workingOrigBody := origBody
+	workingOrigIsGzip := origIsGzip
 	triedFailoverEmails := map[string]bool{}
 
 	// Split-pool routing: Claude·GPT generation steps use a dedicated parallel slot that rotates independently
@@ -885,6 +1149,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
+	eligibleForClaudeRelay := isGeneration && IsAnthropicClaudeModel(reqModelID) && len(origBody) > 0
+	usedRelayFinal := false
+	usedOffloadedFinal := false
+
 	var resp *http.Response
 	for attempt := 0; attempt < MaxFailoverAttempts; attempt++ {
 		if isGeneration && hasTarget && curTarget.Email != "" && attempt+1 < MaxFailoverAttempts && validateFn != nil && failoverFn != nil {
@@ -904,8 +1172,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		bodyToSend := origBody
-		sendGzip := origIsGzip
+		bodyToSend := workingOrigBody
+		sendGzip := workingOrigIsGzip
 		authHeader := r.Header.Get("Authorization")
 
 		if hasTarget && strings.TrimSpace(curTarget.AccessToken) != "" {
@@ -914,11 +1182,29 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if proj == "" && !isLoadCA {
 				proj = "aicode-consumers"
 			}
-			bodyToSend, sendGzip = RewriteEnvelopeForTarget(origBody, origIsGzip, proj, isLoadCA, curTarget.SuppressAICredits)
+			bodyToSend, sendGzip = RewriteEnvelopeForTarget(workingOrigBody, workingOrigIsGzip, proj, isLoadCA, curTarget.SuppressAICredits)
 		}
 
-		buildUpReq := func() (*http.Request, error) {
-			uReq, bErr := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, bytes.NewReader(bodyToSend))
+		primaryAcc, hasPrimary := p.CurrentTarget()
+		primaryEmail := ""
+		if hasPrimary && primaryAcc.Email != "" {
+			primaryEmail = primaryAcc.Email
+		} else if hasTarget {
+			primaryEmail = curTarget.Email
+		}
+		isOffloaded := hasTarget && curTarget.Email != "" && primaryEmail != "" && !strings.EqualFold(curTarget.Email, primaryEmail)
+
+		relayBase := ""
+		if eligibleForClaudeRelay {
+			relayBase = p.ActiveClaudeRelayEndpoint()
+		}
+
+		buildUpReqForBase := func(baseURL string, viaRelay bool) (*http.Request, error) {
+			targetURL := baseURL + subPath
+			if r.URL.RawQuery != "" {
+				targetURL += "?" + r.URL.RawQuery
+			}
+			uReq, bErr := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(bodyToSend))
 			if bErr != nil {
 				return nil, bErr
 			}
@@ -938,27 +1224,109 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			} else {
 				uReq.Header.Del("Content-Encoding")
 			}
+			if viaRelay {
+				uReq.Header.Set("X-Agy-Coop-Source", "agy-auto-switcher")
+				if curTarget.Email != "" {
+					uReq.Header.Set("X-Agy-Target-Email", curTarget.Email)
+				}
+				if primaryEmail != "" {
+					uReq.Header.Set("X-Agy-Primary-Email", primaryEmail)
+				}
+				if isOffloaded {
+					uReq.Header.Set("X-Agy-Offloaded", "1")
+				} else {
+					uReq.Header.Set("X-Agy-Offloaded", "0")
+				}
+			}
 			uReq.ContentLength = int64(len(bodyToSend))
 			return uReq, nil
 		}
 
-		upReq, err := buildUpReq()
+		usingRelay := relayBase != ""
+		activeBase := p.upstreamBase
+		if usingRelay {
+			activeBase = relayBase
+		}
+		upReq, err := buildUpReqForBase(activeBase, usingRelay)
 		if err != nil {
 			http.Error(w, "bad gateway: request build failed", http.StatusBadGateway)
 			return
 		}
 
 		upResp, doErr := p.client.Do(upReq)
-		if doErr != nil && r.Context().Err() == nil {
+		if doErr != nil && usingRelay && r.Context().Err() == nil {
+			// BypassQuota Relay closed or stopped mid-flight before headers: invalidate Relay cache and
+			// fall back transparently to Google Direct on the exact same step with zero user disruption!
+			p.invalidateClaudeRelayCache(relayBase)
+			usingRelay = false
+			if directReq, dErr := buildUpReqForBase(p.upstreamBase, false); dErr == nil {
+				upResp, doErr = p.client.Do(directReq)
+			}
+		} else if doErr != nil && r.Context().Err() == nil {
 			// Stale pooled HTTP/2 or TCP idle socket closed by upstream right before headers: flush idle pool and retry once!
 			p.client.CloseIdleConnections()
-			if retryReq, rErr := buildUpReq(); rErr == nil {
+			if retryReq, rErr := buildUpReqForBase(p.upstreamBase, false); rErr == nil {
 				upResp, doErr = p.client.Do(retryReq)
 			}
 		}
 		if doErr != nil {
 			http.Error(w, "bad gateway: "+doErr.Error(), http.StatusBadGateway)
 			return
+		}
+
+		// Automatic pre-stream context-window overflow rescue (HTTP 400 input token count exceeds maximum):
+		// Compacts middle historical turns while keeping turn 0, recent tail turns, tool pairs, and thoughtSignature byte-exact,
+		// rescuing both long coding turns and /compact on 1M+ token trajectories!
+		if isGeneration && contextOverflowRetries < 2 && attempt+1 < MaxFailoverAttempts && r.Context().Err() == nil && isContextOverflowResponse(upResp) {
+			contextOverflowRetries++
+			ratio := 0.42
+			if contextOverflowRetries >= 2 {
+				ratio = 0.18
+			}
+			if compBody, compGzip, okComp := CompactEnvelopeForContextOverflow(workingOrigBody, workingOrigIsGzip, ratio, contextOverflowRetries >= 2); okComp {
+				_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+				_ = upResp.Body.Close()
+				workingOrigBody = compBody
+				workingOrigIsGzip = compGzip
+				p.failoverRescues.Add(1)
+				continue
+			}
+		}
+
+		// A generic generation 404 is not evidence that the account lacks the model.
+		// Replay the already prepared request once, without revalidating or rotating
+		// the account; if it still 404s and ResolveProjectID yields a fresh project ID
+		// (healing a stale/deleted Cloud Companion project), rewrite & replay once more.
+		// Never replay after sending any bytes to the language server.
+		entity404 := r.Method == http.MethodPost &&
+			(subPath == "/v1internal:streamGenerateContent" || subPath == "/v1internal:generateContent") &&
+			reqModelID != "" && !IsAnthropicClaudeModel(reqModelID) && isEntityNotFound(upResp)
+		if entity404 && !retriedEntity404 && attempt+1 < MaxFailoverAttempts && r.Context().Err() == nil {
+			retriedEntity404 = true
+			if retryReq, err := buildUpReqForBase(activeBase, usingRelay); err == nil {
+				if retryResp, err := p.client.Do(retryReq); err == nil {
+					_ = upResp.Body.Close()
+					upResp = retryResp
+					entity404 = isEntityNotFound(upResp)
+				}
+			}
+			if entity404 && hasTarget && p.resolveProject != nil && strings.TrimSpace(curTarget.AccessToken) != "" && r.Context().Err() == nil {
+				if freshProj, pErr := p.resolveProject(r.Context(), curTarget.Email, curTarget.AccessToken); pErr == nil {
+					freshProj = strings.TrimSpace(freshProj)
+					if freshProj != "" && freshProj != strings.TrimSpace(curTarget.ProjectID) {
+						curTarget.ProjectID = freshProj
+						setTarget(curTarget)
+						bodyToSend, sendGzip = RewriteEnvelopeForTarget(workingOrigBody, workingOrigIsGzip, freshProj, isLoadCA, curTarget.SuppressAICredits)
+						if projRetryReq, err := buildUpReqForBase(activeBase, usingRelay); err == nil {
+							if projRetryResp, err := p.client.Do(projRetryReq); err == nil {
+								_ = upResp.Body.Close()
+								upResp = projRetryResp
+								entity404 = isEntityNotFound(upResp)
+							}
+						}
+					}
+				}
+			}
 		}
 
 		// Check transparent pre-stream rescue BEFORE committing response headers to language_server.exe!
@@ -986,15 +1354,36 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						setTarget(curTarget)
 						refreshedCurrentOnce = false
 						retriedSuppressCreditsSameAcc = false
+						retriedFallbackProject403 = false
 						p.failoverRescues.Add(1)
 						continue
 					}
 				}
 			} else {
 				isCredits2008 := false
+				var errSample []byte
 				if upResp.StatusCode == http.StatusBadRequest || upResp.StatusCode == http.StatusPaymentRequired || upResp.StatusCode == http.StatusForbidden || upResp.StatusCode == http.StatusTooManyRequests {
-					errSample := peekResponseBody(upResp, 16*1024)
+					errSample, _ = peekResponseBody(upResp, 16*1024)
 					isCredits2008 = isInsufficientAICreditsErrorPayload(upResp.StatusCode, errSample)
+				}
+				if upResp.StatusCode == http.StatusForbidden &&
+					!retriedFallbackProject403 &&
+					p.resolveProject != nil &&
+					strings.TrimSpace(curTarget.AccessToken) != "" &&
+					(strings.TrimSpace(curTarget.ProjectID) == "" || strings.EqualFold(strings.TrimSpace(curTarget.ProjectID), "aicode-consumers")) &&
+					bytes.Contains(bytes.ToLower(errSample), []byte("do not have a valid license")) {
+					retriedFallbackProject403 = true
+					if freshProj, pErr := p.resolveProject(r.Context(), curTarget.Email, curTarget.AccessToken); pErr == nil {
+						freshProj = strings.TrimSpace(freshProj)
+						if freshProj != "" && !strings.EqualFold(freshProj, "aicode-consumers") {
+							_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+							_ = upResp.Body.Close()
+							curTarget.ProjectID = freshProj
+							setTarget(curTarget)
+							p.failoverRescues.Add(1)
+							continue
+						}
+					}
 				}
 				if isCredits2008 && !curTarget.SuppressAICredits && !retriedSuppressCreditsSameAcc {
 					// Account burned overage AI credits below minimumCreditAmountForUsage mid-session before RefreshQuotas ran:
@@ -1009,7 +1398,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				shouldFailover := upResp.StatusCode == http.StatusTooManyRequests ||
 					upResp.StatusCode == http.StatusForbidden ||
-					(upResp.StatusCode == http.StatusNotFound && isGeneration && reqModelID != "") ||
+					(upResp.StatusCode == http.StatusNotFound && !entity404 && isGeneration && reqModelID != "") ||
 					isCredits2008
 				if shouldFailover && failoverFn != nil && curTarget.Email != "" {
 					failStatus := upResp.StatusCode
@@ -1030,6 +1419,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						setTarget(curTarget)
 						refreshedCurrentOnce = false
 						retriedSuppressCreditsSameAcc = false
+						retriedFallbackProject403 = false
 						p.failoverRescues.Add(1)
 						continue
 					}
@@ -1038,6 +1428,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		resp = upResp
+		usedRelayFinal = usingRelay
+		usedOffloadedFinal = isGeneration && isOffloaded
 		break
 	}
 
@@ -1048,6 +1440,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	finalStatusCode = resp.StatusCode
 	defer resp.Body.Close()
 	p.forwardedSteps.Add(1)
+	if usedRelayFinal {
+		p.relayChainedSteps.Add(1)
+	}
+	if usedOffloadedFinal {
+		p.claudeOffloadedSteps.Add(1)
+	}
 
 	for k, vals := range resp.Header {
 		if hopByHopHeaders[http.CanonicalHeaderKey(k)] {
@@ -1076,6 +1474,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if rErr != nil {
+			if rErr != io.EOF && r.Context().Err() == nil {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 	}

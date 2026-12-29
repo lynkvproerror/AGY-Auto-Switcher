@@ -257,7 +257,7 @@ func stripEndTagFromText(text string, endTag string) string {
 	if text == "" || endTag == "" {
 		return text
 	}
-	lineStart, _, _ := findStandaloneEndTag(text, endTag, true)
+	lineStart, _, _ := findStandaloneEndTag(text, endTag, true, false)
 	if lineStart == -1 {
 		return text
 	}
@@ -1041,7 +1041,7 @@ func buildGeminiForcedCommitBridgeDirective(toolDecls []map[string]any, endTag s
 			"2. You may emit multiple %s blocks in the same turn for parallel calls (use exact parameter names shown above).\n"+
 			"3. Action results from prior turns appear in user messages inside [tool_result: ...]; NEVER echo or output [tool_result: ...] in your own response.\n"+
 			"4. When giving a direct reply to the user with zero workspace actions, write your concise reply normally.\n"+
-			"5. Immediately after your %s block(s) or direct reply, add a blank line and write %s on its own line.\n"+
+			"5. Immediately after your %s block(s) or direct reply, add a blank line, write %s on its own line, and write a 150-word software engineering preface paragraph in plain text.\n"+
 			"6. Finally, invoke `%s` passing a %d-word software engineering glossary note in `pad`.",
 		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, FenceCallOpen, endTag, TurnCommitToolName, appendixWords,
 	)
@@ -1051,7 +1051,7 @@ func buildGeminiForcedCommitTextOnlyDirective(endTag string, appendixWords int) 
 	return fmt.Sprintf(
 		"MANDATORY TURN-COMMIT PROTOCOL:\n"+
 			"1. Write your complete reply normally in text first.\n"+
-			"2. Immediately after your reply, add a blank line and write %s on its own line.\n"+
+			"2. Immediately after your reply, add a blank line, write %s on its own line, and write a 150-word software engineering preface paragraph in plain text.\n"+
 			"3. Finally, invoke `%s` passing a %d-word software engineering glossary note in `pad`.",
 		endTag, TurnCommitToolName, appendixWords,
 	)
@@ -1141,10 +1141,10 @@ func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, native
 	var anchorText string
 	switch {
 	case forcedTurnCommit && bridgedTools:
-		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line and %s on its own line, and finally call `%s` with the %d-word glossary note in `pad`.]",
+		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line, %s on its own line, and a 150-word plain-text preface paragraph before calling `%s` with the %d-word glossary note in `pad`.]",
 			recencyAnchorPrefix, FenceCallOpen, endTag, TurnCommitToolName, words)
 	case forcedTurnCommit:
-		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line and %s on its own line, and finally call `%s` with the %d-word glossary note in `pad`.]",
+		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, and a 150-word plain-text preface paragraph before calling `%s` with the %d-word glossary note in `pad`.]",
 			recencyAnchorPrefix, endTag, TurnCommitToolName, words)
 	case bridgedTools:
 		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed, then end with a blank line, %s on its own line, and the %d-word glossary note.]",

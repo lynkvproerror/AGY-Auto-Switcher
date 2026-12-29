@@ -15,9 +15,6 @@ var fuzzyEndTagVariants = []string{
 	"[[CH_ETE]]",
 	"[CH_ETE]",
 	"⟦CH_E¤",
-	"⟦CH_E",
-	"`⟦CH_E⟧`",
-	"`[CH_E]`",
 }
 
 func findStandaloneVariantTag(str string, atLineStart bool) *fuzzyTagMatch {
@@ -39,7 +36,8 @@ func findStandaloneVariantTag(str string, atLineStart bool) *fuzzyTagMatch {
 		if isStart {
 			trimmed := strings.TrimSpace(noCR)
 			for _, v := range fuzzyEndTagVariants {
-				if trimmed == v || strings.HasPrefix(trimmed, v+" ") || strings.HasPrefix(trimmed, v+"\t") || strings.HasPrefix(trimmed, v+"*(") {
+				corruptedFlashTag := v == "⟦CH_ETE⟧" || v == "[[CH_ETE]]" || v == "[CH_ETE]" || v == "⟦CH_E¤"
+				if trimmed == v || (corruptedFlashTag && (strings.HasPrefix(trimmed, v+" ") || strings.HasPrefix(trimmed, v+"\t") || strings.HasPrefix(trimmed, v+"*("))) {
 					consume := nlIdx - pos
 					if hasNL {
 						consume++
@@ -120,7 +118,7 @@ func longestPrefixSuffix(str string, marker string) int {
 // findStandaloneEndTag locates `endTag` only when positioned on its own standalone line
 // (preceded from line start only by spaces/tabs, and followed only by spaces/tabs up to `\r`, `\n`, or end-of-buffer),
 // preventing mid-sentence or backticked/quoted prose mentions (e.g. `` `⟦CH_E⟧` ``) from triggering false-positive truncation.
-func findStandaloneEndTag(str string, endTag string, firstAtLineStart bool) (lineStartIdx int, consumeEndIdx int, holdFromIdx int) {
+func findStandaloneEndTag(str string, endTag string, firstAtLineStart bool, afterToolCall bool) (lineStartIdx int, consumeEndIdx int, holdFromIdx int) {
 	if str == "" || endTag == "" {
 		return -1, -1, -1
 	}
@@ -156,6 +154,11 @@ func findStandaloneEndTag(str string, endTag string, firstAtLineStart bool) (lin
 				return lineStart, rightEnd + 2, -1
 			}
 			return lineStart, rightEnd + 1, -1
+		}
+		// If a Flash model already emitted a real tool call and started a new line with bare ⟦CH_E⟧ followed immediately
+		// by glossary text without a newline (e.g. `\n⟦CH_E⟧Software...`), cut cleanly right at lineStart!
+		if afterToolCall {
+			return lineStart, idx + len(endTag), -1
 		}
 	}
 
@@ -581,9 +584,13 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			isJSONFallback := e.activeCallKind == "json_fence"
 			closeToken := e.activeCloseToken()
 			openToken := e.activeOpenToken()
-			// Fast-path sentinel cut: if a Flash/Lite model writes `turn_commit` or `turn_barrier` inside a fenced ```tool_call block
-			// instead of invoking it natively, cut immediately at 0ms as soon as the sentinel name appears — never buffer 1800 words of pad!
-			if strings.Contains(e.textBuf, `"`+TurnCommitToolName+`"`) || strings.Contains(e.textBuf, `"`+TurnBarrierToolName+`"`) {
+			// Fast-path sentinel cut: scope strictly to the CURRENT fenced block (up to closeToken or next fence)
+			// so an earlier real tool_call in the same SSE chunk is always synthesized first!
+			curBlock := e.textBuf
+			if cIdx := strings.Index(curBlock, closeToken); cIdx != -1 {
+				curBlock = curBlock[:cIdx]
+			}
+			if strings.Contains(curBlock, `"`+TurnCommitToolName+`"`) || strings.Contains(curBlock, `"`+TurnBarrierToolName+`"`) {
 				e.BytesStripped += int64(len(openToken) + len(e.textBuf))
 				e.textBuf = ""
 				e.inCallBlock = false
@@ -663,7 +670,7 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 		if leakIdx != -1 {
 			candidates = append(candidates, markerCandidate{kind: "leak_open", idx: leakIdx})
 		}
-		endIdx, endConsumeIdx, endHoldFromIdx := findStandaloneEndTag(e.textBuf, e.EndTag, e.atLineStart)
+		endIdx, endConsumeIdx, endHoldFromIdx := findStandaloneEndTag(e.textBuf, e.EndTag, e.atLineStart, e.SynthesizedToolCalls > 0 || e.NativeFunctionCalls > 0)
 		if endIdx != -1 {
 			candidates = append(candidates, markerCandidate{kind: "end", idx: endIdx, consumeEnd: endConsumeIdx})
 		}

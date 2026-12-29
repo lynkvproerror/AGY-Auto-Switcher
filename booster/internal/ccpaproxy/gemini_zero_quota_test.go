@@ -514,6 +514,7 @@ func TestGeminiZeroQuota_ProxyStreamCutSyncUpgradeEntity404ReplayAndImagePassthr
 		t.Fatalf("expected image model to bypass adaptation untouched, body=%s", string(bImg))
 	}
 
+	time.Sleep(40 * time.Millisecond)
 	snap := nativeEng.SnapshotState()
 	if snap.Stats.GeminiStreamsTotal != 2 || snap.Stats.GeminiCutsTotal != 2 {
 		t.Fatalf("expected GeminiStreamsTotal=2 GeminiCutsTotal=2, got %+v", snap.Stats)
@@ -619,6 +620,7 @@ func TestGeminiZeroQuota_H2PoolHardDestroyAppliesZeroLingerTCPResetAndLogsForced
 		t.Fatalf("expected plain-text answer preserved on silence-window cut, got: %s", string(b2))
 	}
 
+	time.Sleep(40 * time.Millisecond)
 	snap := nativeEng.SnapshotState()
 	if snap.Stats.GeminiCutsTotal != 2 || snap.H2Pool.ZeroLingerResetsTotal < 2 {
 		t.Fatalf("expected 2 Gemini cuts and >=2 ZeroLingerResetsTotal, got stats=%+v pool=%+v", snap.Stats, snap.H2Pool)

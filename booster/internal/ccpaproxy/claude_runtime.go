@@ -1935,15 +1935,11 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 		e.appendLog(fmt.Sprintf("[ZeroQuota] CUT family=%s model=%s account=%s mode=%s reason=%s toolCalls=%d coerced=%d h2Warm=%v elapsed=%dms chunks=%d",
 			evtType, modelID, step.AccountEmail, modeLabel, reason, totalToolCalls, cutEngine.ArgsCoerced, sess.FromPool, elapsedMs, cutEngine.ChunksProcessed))
 
-		// For fast TPU Gemini streams, close the dedicated socket immediately so zero queued TCP window bytes settle;
-		// for Claude, 15ms lets the HTTP/2 RST_STREAM(0x8) frame flush cleanly first.
-		if isGemCut {
+		// Allow 15ms for Go's http2ClientConn writer goroutine to encrypt and flush HTTP/2 RST_STREAM(CANCEL=0x8)
+		// onto the TLS socket before DestroyWithReset(true) tears down the dedicated TCP socket with SO_LINGER=0.
+		time.AfterFunc(15*time.Millisecond, func() {
 			e.h2Pool.Release(sess, true)
-		} else {
-			time.AfterFunc(15*time.Millisecond, func() {
-				e.h2Pool.Release(sess, true)
-			})
-		}
+		})
 		go e.PersistState()
 
 		return singleAttemptResult{

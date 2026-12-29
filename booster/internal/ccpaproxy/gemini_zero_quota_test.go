@@ -47,9 +47,9 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 	}
 
 	// Adapt a multi-turn Gemini Carbon request with tools:
-	// 1) MUST use NativeToolBarrier (BridgedTools=false) so historical functionResponse NEVER becomes `[tool_result: ...]` text,
-	// 2) MUST inject `turn_barrier` + `turn_commit` into native `tools` declarations,
-	// 3) MUST rehydrate historical model tool turns with synthetic `turn_barrier` + `turn_commit` call/response pairs while preserving `thoughtSignature`,
+	// 1) MUST use ForcedTurnCommit + BridgedTools (ConvertToolsToText=true) with toolConfig.functionCallingConfig={mode:"ANY", allowedFunctionNames:["turn_commit"]},
+	// 2) MUST expose ONLY `turn_commit` in native `tools` so Google's TPU constrained decoder hard-masks EOS (STOP) until `turn_commit` is generated,
+	// 3) MUST preserve historical `thoughtSignature` both on `thought:true` parts AND when attached directly to historical native `functionCall` parts,
 	// 4) MUST NOT inject Claude-only `cacheControl` or `sessionId`, and MUST raise maxOutputTokens >= 32768.
 	env := map[string]any{
 		"project": "proj-gem",
@@ -66,7 +66,7 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 								"type":       "OBJECT",
 								"properties": map[string]any{"Path": map[string]any{"type": "STRING"}},
 								"required":   []any{"Path"},
-						},
+							},
 						},
 					},
 				},
@@ -77,7 +77,7 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 					"role": "model",
 					"parts": []any{
 						map[string]any{"thought": true, "text": "Reading...", "thoughtSignature": "sig_turn1"},
-						map[string]any{"functionCall": map[string]any{"id": "fc_1", "name": "read_file", "args": map[string]any{"Path": "main.go"}}},
+						map[string]any{"functionCall": map[string]any{"id": "fc_1", "name": "read_file", "args": map[string]any{"Path": "main.go"}}, "thoughtSignature": "sig_on_fc1"},
 					},
 				},
 				map[string]any{
@@ -92,12 +92,12 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 
 	res := ccpaproxy.AdaptCCPARequest(env, ccpaproxy.AdaptOptions{
 		AllowGemini:          true,
-		GeminiAppendixWords:  1200,
+		GeminiAppendixWords:  1800,
 		ToolMode:             "text_tool_bridge",
 		RecencyAnchorEnabled: true,
 	})
-	if !res.Adapted || !res.NativeToolBarrier || res.BridgedTools || !res.RecencyAnchored || !res.HeadroomAdjusted {
-		t.Fatalf("expected Gemini envelope adapted with NativeToolBarrier=true BridgedTools=false, got %+v", res)
+	if !res.Adapted || !res.ForcedTurnCommit || !res.BridgedTools || res.NativeToolBarrier || !res.RecencyAnchored || !res.HeadroomAdjusted {
+		t.Fatalf("expected Gemini envelope adapted with ForcedTurnCommit=true BridgedTools=true, got %+v", res)
 	}
 	reqMap := res.Body["request"].(map[string]any)
 	if reqMap["cacheControl"] != nil || reqMap["sessionId"] != nil {
@@ -107,29 +107,57 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 	if maxOut, ok := gc["maxOutputTokens"].(int); !ok || maxOut < 32768 {
 		t.Fatalf("expected Gemini maxOutputTokens >= 32768, got %v (%T)", gc["maxOutputTokens"], gc["maxOutputTokens"])
 	}
+	tcCfg, _ := reqMap["toolConfig"].(map[string]any)
+	fcCfg, _ := tcCfg["functionCallingConfig"].(map[string]any)
+	if fcCfg == nil || fcCfg["mode"] != "ANY" {
+		t.Fatalf("expected toolConfig.functionCallingConfig.mode == ANY, got %+v", reqMap["toolConfig"])
+	}
 	rawBytes, _ := json.Marshal(res.Body)
 	rawStr := string(rawBytes)
-	if strings.Contains(rawStr, "[tool_result:") {
-		t.Fatalf("CRITICAL: Gemini native barrier mode must NEVER serialize functionResponse into [tool_result: ...] text! got: %s", rawStr)
+	if !strings.Contains(rawStr, `"allowedFunctionNames":["turn_commit"]`) || strings.Contains(rawStr, `"turn_barrier"`) {
+		t.Fatalf("expected ONLY turn_commit in allowedFunctionNames and zero turn_barrier declarations, got: %s", rawStr)
 	}
-	if !strings.Contains(rawStr, `"name":"turn_barrier"`) || !strings.Contains(rawStr, `"name":"turn_commit"`) {
-		t.Fatalf("expected turn_barrier + turn_commit declarations & rehydrated history in Gemini envelope, got: %s", rawStr)
-	}
-	if !strings.Contains(rawStr, `"thoughtSignature":"sig_turn1"`) {
-		t.Fatalf("expected historical thoughtSignature preserved byte-exact, got: %s", rawStr)
+	if !strings.Contains(rawStr, `"thoughtSignature":"sig_on_fc1"`) {
+		t.Fatalf("expected thoughtSignature attached to historical native functionCall preserved byte-exact, got: %s", rawStr)
 	}
 
-	// Verify rehydrated Turn 1 model parts contain read_file + turn_barrier + turn_commit
-	contents := reqMap["contents"].([]any)
-	modelTurn := contents[1].(map[string]any)
-	modelBytes, _ := json.Marshal(modelTurn)
-	if !strings.Contains(string(modelBytes), `"turn_barrier"`) || !strings.Contains(string(modelBytes), `"turn_commit"`) {
-		t.Fatalf("expected historical model tool turn rehydrated with turn_barrier + turn_commit, got: %s", string(modelBytes))
+	// 0-tool plain-text Gemini request (e.g. Q&A or /compact) MUST also get decoder-locked ForcedTurnCommit (`mode: ANY` on `turn_commit`),
+	// while structured JSON (`responseMimeType: "application/json"`) MUST remain untouched passthrough!
+	textOnlyEnv := map[string]any{
+		"project": "proj-gem",
+		"model":   "gemini-3-flash",
+		"request": map[string]any{
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Summarize context"}}},
+			},
+		},
 	}
-	userTurn := contents[2].(map[string]any)
-	userBytes, _ := json.Marshal(userTurn)
-	if strings.Count(string(userBytes), `"functionResponse"`) != 3 {
-		t.Fatalf("expected 3 native functionResponse parts (read_file + turn_barrier + turn_commit) in following user turn, got: %s", string(userBytes))
+	textRes := ccpaproxy.AdaptCCPARequest(textOnlyEnv, ccpaproxy.AdaptOptions{
+		AllowGemini:          true,
+		GeminiAppendixWords:  1800,
+		ToolMode:             "text_tool_bridge",
+		RecencyAnchorEnabled: true,
+	})
+	if !textRes.Adapted || !textRes.ForcedTurnCommit || textRes.BridgedTools {
+		t.Fatalf("expected 0-tool Gemini request to enable ForcedTurnCommit=true BridgedTools=false, got %+v", textRes)
+	}
+
+	jsonMimeEnv := map[string]any{
+		"project": "proj-gem",
+		"model":   "gemini-3-flash",
+		"request": map[string]any{
+			"generationConfig": map[string]any{"responseMimeType": "application/json"},
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Return JSON"}}},
+			},
+		},
+	}
+	jsonRes := ccpaproxy.AdaptCCPARequest(jsonMimeEnv, ccpaproxy.AdaptOptions{
+		AllowGemini: true,
+		ToolMode:    "text_tool_bridge",
+	})
+	if jsonRes.Adapted || jsonRes.ForcedTurnCommit {
+		t.Fatalf("structured JSON responseMimeType request must bypass ForcedTurnCommit, got %+v", jsonRes)
 	}
 }
 
@@ -241,8 +269,12 @@ func TestGeminiZeroQuota_ProxyStreamCutSyncUpgradeEntity404ReplayAndImagePassthr
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		fl, _ := w.(http.Flusher)
-		// Emit native parallel functionCall + turn_barrier while holding stream open as if TPU is generating turn_commit(1200w pad)!
-		_, _ = w.Write([]byte(`data: {"response":{"modelVersion":"gemini-4-carbon-high","candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Thinking...","thoughtSignature":"sig_gem"},{"functionCall":{"id":"fc1","name":"read_file","args":{"Path":"go.mod"}}},{"functionCall":{"id":"fb1","name":"turn_barrier","args":{"ok":true}}}]}}]}}` + "\n\n"))
+		if !strings.Contains(bodyStr, `"mode":"ANY"`) || !strings.Contains(bodyStr, `"allowedFunctionNames":["turn_commit"]`) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Emit bridged tool_call + ⟦CH_E⟧ while holding stream open as if TPU is buffering turn_commit(1800w pad)!
+		_, _ = w.Write([]byte("data: {\"response\":{\"modelVersion\":\"gemini-4-carbon-high\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Thinking...\",\"thoughtSignature\":\"sig_gem\"},{\"text\":\"```tool_call\\n{\\\"name\\\":\\\"read_file\\\",\\\"args\\\":{\\\"Path\\\":\\\"go.mod\\\"}}\\n```\\n\\n⟦CH_E⟧\"}]}}]}}\n\n"))
 		if fl != nil {
 			fl.Flush()
 		}
@@ -349,16 +381,30 @@ func TestGeminiZeroQuota_ProxyStreamCutSyncUpgradeEntity404ReplayAndImagePassthr
 	}
 }
 
-func TestGeminiZeroQuota_H2PoolHardDestroyAppliesZeroLingerTCPResetAndLogsBarrierMode(t *testing.T) {
+func TestGeminiZeroQuota_H2PoolHardDestroyAppliesZeroLingerTCPResetAndLogsForcedCommitSilenceCut(t *testing.T) {
 	upSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		bodyStr := string(raw)
+
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		fl, _ := w.(http.Flusher)
-		_, _ = w.Write([]byte(`data: {"response":{"modelVersion":"gemini-4-carbon-high","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc1","name":"read_file","args":{"Path":"main.go"}}},{"functionCall":{"id":"fb1","name":"turn_barrier","args":{"ok":true}}}]}}]}}` + "\n\n"))
+		if strings.Contains(bodyStr, "Plain text without tag") {
+			// Model forgot ⟦CH_E⟧ on plain-text turn and transitioned directly into buffering 1800-word turn_commit(pad)!
+			_, _ = w.Write([]byte(`data: {"response":{"modelVersion":"gemini-4-carbon-high","candidates":[{"content":{"role":"model","parts":[{"text":"Direct concise answer without end tag."}]}}]}}` + "\n\n"))
+		} else {
+			// Model forgot ⟦CH_E⟧ after fenced tool_call and transitioned directly into buffering 1800-word turn_commit(pad)!
+			_, _ = w.Write([]byte("data: {\"response\":{\"modelVersion\":\"gemini-4-carbon-high\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"name\\\":\\\"read_file\\\",\\\"args\\\":{\\\"Path\\\":\\\"main.go\\\"}}\\n```\"}]}}]}}\n\n"))
+		}
 		if fl != nil {
 			fl.Flush()
 		}
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
 	}))
 	upSrv.EnableHTTP2 = true
 	upSrv.StartTLS()
@@ -367,15 +413,17 @@ func TestGeminiZeroQuota_H2PoolHardDestroyAppliesZeroLingerTCPResetAndLogsBarrie
 	tmp := t.TempDir()
 	logFile := filepath.Join(tmp, "relay.log")
 	nativeEng := ccpaproxy.NewNativeClaudeEngine(ccpaproxy.NativeClaudeConfig{
-		Enabled:             true,
-		GeminiEnabled:       true,
-		GeminiAppendixWords: 1200,
-		UpstreamURL:         upSrv.URL,
-		InsecureSkipVerify:  true,
-		ToolMode:            "text_tool_bridge",
-		WarmPoolSize:        2,
-		PrewarmOnStart:      true,
-		LogFilePath:         logFile,
+		Enabled:                 true,
+		GeminiEnabled:           true,
+		GeminiAppendixWords:     1800,
+		UpstreamURL:             upSrv.URL,
+		InsecureSkipVerify:      true,
+		ToolMode:                "text_tool_bridge",
+		WarmPoolSize:            2,
+		PrewarmOnStart:          true,
+		ForcedCommitToolSilence: 90 * time.Millisecond,
+		ForcedCommitTextSilence: 130 * time.Millisecond,
+		LogFilePath:             logFile,
 	})
 	defer nativeEng.Close()
 
@@ -394,24 +442,51 @@ func TestGeminiZeroQuota_H2PoolHardDestroyAppliesZeroLingerTCPResetAndLogsBarrie
 	srv := httptest.NewServer(p)
 	defer srv.Close()
 
-	resp, err := http.Post(
-		srv.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse",
+	// 1. Tool turn omitting ⟦CH_E⟧ -> cut via silence window during turn_commit buffering!
+	t0 := time.Now()
+	resp1, err := http.Post(
+		srv.URL+"/cloudcode-pa/v1internal:generateContent",
 		"application/json",
 		strings.NewReader(`{"project":"p","model":"gemini-4-carbon-high","request":{"tools":[{"functionDeclarations":[{"name":"read_file"}]}],"contents":[{"role":"user","parts":[{"text":"Read main.go"}]}]}}`),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if time.Since(t0) >= 1200*time.Millisecond {
+		t.Fatalf("expected silence-window cut well before 2s upstream hold, took %v", time.Since(t0))
+	}
+	if !strings.Contains(string(b1), `"functionCall"`) || !strings.Contains(string(b1), `"main.go"`) {
+		t.Fatalf("expected synthesized functionCall preserved on silence-window cut, got: %s", string(b1))
+	}
+
+	// 2. Plain-text 0-tool turn omitting ⟦CH_E⟧ -> cut via silence window during turn_commit buffering!
+	t1 := time.Now()
+	resp2, err := http.Post(
+		srv.URL+"/cloudcode-pa/v1internal:generateContent",
+		"application/json",
+		strings.NewReader(`{"project":"p","model":"gemini-4-carbon-high","request":{"contents":[{"role":"user","parts":[{"text":"Plain text without tag"}]}]}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if time.Since(t1) >= 1200*time.Millisecond {
+		t.Fatalf("expected plain-text silence-window cut well before 2s upstream hold, took %v", time.Since(t1))
+	}
+	if !strings.Contains(string(b2), "Direct concise answer without end tag.") {
+		t.Fatalf("expected plain-text answer preserved on silence-window cut, got: %s", string(b2))
+	}
 
 	snap := nativeEng.SnapshotState()
-	if snap.H2Pool.ZeroLingerResetsTotal < 1 {
-		t.Fatalf("expected ZeroLingerResetsTotal >= 1 after Gemini early cut hard-destroy, got %+v", snap.H2Pool)
+	if snap.Stats.GeminiCutsTotal != 2 || snap.H2Pool.ZeroLingerResetsTotal < 2 {
+		t.Fatalf("expected 2 Gemini cuts and >=2 ZeroLingerResetsTotal, got stats=%+v pool=%+v", snap.Stats, snap.H2Pool)
 	}
 	lines := ccpaproxy.ReadRecentLogLines(logFile, 10)
 	joined := strings.Join(lines, "\n")
-	if !strings.Contains(joined, "mode=native_tool_barrier") || !strings.Contains(joined, "reason=native_turn_barrier_cut") {
-		t.Fatalf("expected log entry to record mode=native_tool_barrier & reason=native_turn_barrier_cut, got: %s", joined)
+	if !strings.Contains(joined, "mode=gemini_forced_commit") || !strings.Contains(joined, "reason=forced_commit_silence_cut") {
+		t.Fatalf("expected log entry to record mode=gemini_forced_commit & reason=forced_commit_silence_cut, got: %s", joined)
 	}
 }

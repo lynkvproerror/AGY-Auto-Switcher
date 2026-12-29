@@ -26,7 +26,7 @@ const (
 	TurnCommitToolName         = "turn_commit"
 	ToolResultLeakOpen         = "[tool_result:"
 	ToolResultLeakClose        = "[/tool_result]"
-	ClaudeEngineVersion        = "4.4.2-dual-zero-quota"
+	ClaudeEngineVersion        = "4.5.0-dual-zero-quota"
 )
 
 func isToolResultHeaderChar(ch byte) bool {

@@ -121,6 +121,7 @@ type SSECutOptions struct {
 	BridgedTools              bool
 	NativeToolPad             bool
 	NativeToolBarrier         bool
+	ForcedTurnCommit          bool
 	AllowedToolNames          map[string]bool
 	ToolSchemaIndex           ToolSchemaIndex
 	EstimatedOrigPromptTokens int
@@ -144,6 +145,7 @@ type CCPASSECutEngine struct {
 	BridgedTools              bool
 	NativeToolPad             bool
 	NativeToolBarrier         bool
+	ForcedTurnCommit          bool
 	AllowedToolNames          map[string]bool
 	ToolSchemaIndex           ToolSchemaIndex
 	EstimatedOrigPromptTokens int
@@ -207,6 +209,7 @@ func NewCCPASSECutEngine(opts SSECutOptions) *CCPASSECutEngine {
 		BridgedTools:              opts.BridgedTools,
 		NativeToolPad:             opts.NativeToolPad,
 		NativeToolBarrier:         opts.NativeToolBarrier,
+		ForcedTurnCommit:          opts.ForcedTurnCommit,
 		AllowedToolNames:          opts.AllowedToolNames,
 		ToolSchemaIndex:           opts.ToolSchemaIndex,
 		EstimatedOrigPromptTokens: opts.EstimatedOrigPromptTokens,
@@ -1012,6 +1015,110 @@ func (e *CCPASSECutEngine) Flush() string {
 	if (!e.Usage.Found || e.ProxySavedTokens > 0 || e.AutoCompactTokenFloor > 0) && (e.EstimatedOrigPromptTokens > 0 || e.AutoCompactTokenFloor > 0) {
 		out.WriteString(e.buildSyntheticStopEvent())
 	}
+	return out.String()
+}
+
+// ReadyForForcedCommitSilenceCut reports whether an active `ForcedTurnCommit` stream has already emitted complete
+// tool call(s) or visible text and is not mid-JSON, so sustained upstream silence means the TPU is buffering `turn_commit(pad)`.
+func (e *CCPASSECutEngine) ReadyForForcedCommitSilenceCut() (bool, bool) {
+	if !e.ForcedTurnCommit || e.CutTriggered || e.TagFound {
+		return false, false
+	}
+	if e.inCallBlock {
+		scan := ScanBalancedJSONValue(e.textBuf, 0)
+		if scan.Status == "complete" {
+			return true, true
+		}
+		return false, false
+	}
+	if e.SynthesizedToolCalls > 0 {
+		return true, true
+	}
+	if e.TextCharsEmitted > 0 && !e.inLeakBlock {
+		return true, false
+	}
+	return false, false
+}
+
+// FlushForForcedCommitCut drains any buffered complete tool call or non-marker text and emits a synthetic STOP frame
+// when an upstream `ForcedTurnCommit` stream enters multi-second `turn_commit(pad)` buffering silence without `⟦CH_E⟧`.
+func (e *CCPASSECutEngine) FlushForForcedCommitCut() string {
+	if e.CutTriggered {
+		return ""
+	}
+	var out strings.Builder
+	if strings.HasPrefix(strings.TrimSpace(e.lineBuf), "data:") {
+		res := e.Feed("\n")
+		out.WriteString(res.Downstream)
+		if res.ShouldCut {
+			return out.String()
+		}
+	}
+	var extraParts []any
+	if len(e.textBuf) > 0 && !e.TagFound {
+		if e.inLeakBlock {
+			e.BytesStripped += int64(len(e.textBuf))
+			e.textBuf = ""
+			e.inLeakBlock = false
+		} else if e.inCallBlock {
+			isJSONFallback := e.activeCallKind == "json_fence"
+			scan := ScanBalancedJSONValue(e.textBuf, 0)
+			var parsed ParsedToolCallsResult
+			if scan.Status == "complete" {
+				parsed = ParseToolCallsFromJSON(e.textBuf[scan.JSONStart:scan.JSONEnd], e.AllowedToolNames, e.ToolSchemaIndex, isJSONFallback)
+			}
+			if len(parsed.Calls) > 0 {
+				e.SynthesizedToolCalls += len(parsed.Calls)
+				e.ArgsCoerced += parsed.CoercedCount
+				if parsed.Repaired {
+					e.JSONRepaired++
+				}
+				for _, fc := range parsed.Calls {
+					extraParts = append(extraParts, map[string]any{
+						"functionCall": map[string]any{"id": fc.ID, "name": fc.Name, "args": fc.Args},
+					})
+				}
+			} else {
+				rem := e.activeOpenToken() + e.textBuf
+				e.TextCharsEmitted += len(rem)
+				extraParts = append(extraParts, map[string]any{"text": rem})
+			}
+			e.textBuf = ""
+			e.inCallBlock = false
+			e.activeCallKind = ""
+		} else {
+			rem := strings.TrimRight(e.textBuf, " \t\r\n")
+			e.textBuf = ""
+			if rem != "" {
+				e.TextCharsEmitted += len(rem)
+				extraParts = append(extraParts, map[string]any{"text": rem})
+			}
+		}
+	}
+	if len(extraParts) > 0 {
+		inner := map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"role":  "model",
+						"parts": extraParts,
+					},
+					"index": 0,
+				},
+			},
+		}
+		var payload any = inner
+		if e.wrappedResponse {
+			payload = map[string]any{"response": inner}
+		}
+		if b, err := marshalNoEscapeHTML(payload); err == nil {
+			out.WriteString("data: " + string(b) + "\n\n")
+		}
+	}
+	e.TagFound = true
+	e.CutTriggered = true
+	e.CutReason = "forced_commit_silence_cut"
+	out.WriteString(e.buildSyntheticStopEvent())
 	return out.String()
 }
 

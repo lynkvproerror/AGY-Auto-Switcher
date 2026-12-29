@@ -451,6 +451,26 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 
 			if fc := asMap(part["functionCall"]); fc != nil {
 				fcName := asString(fc["name"])
+				if (fcName == TurnCommitToolName || fcName == TurnBarrierToolName || opts.ConvertToolsToText) && sigStr != "" {
+					if len(cleanParts) > 0 {
+						prevPart := asMap(cleanParts[len(cleanParts)-1])
+						if prevThought, _ := prevPart["thought"].(bool); prevThought && asString(prevPart["thoughtSignature"]) == "" {
+							prevPart["thoughtSignature"] = sigStr
+						} else {
+							cleanParts = append(cleanParts, map[string]any{
+								"thought":          true,
+								"text":             "",
+								"thoughtSignature": sigStr,
+							})
+						}
+					} else {
+						cleanParts = append(cleanParts, map[string]any{
+							"thought":          true,
+							"text":             "",
+							"thoughtSignature": sigStr,
+						})
+					}
+				}
 				if fcName == TurnCommitToolName || fcName == TurnBarrierToolName {
 					continue
 				}
@@ -977,6 +997,70 @@ func buildNativeToolPadDirective(endTag string, appendixWords int) string {
 	)
 }
 
+func hasStructuredResponseConfig(reqObj map[string]any) bool {
+	gc := asMap(reqObj["generationConfig"])
+	if gc == nil {
+		gc = asMap(reqObj["generation_config"])
+	}
+	if gc == nil {
+		return false
+	}
+	if gc["responseSchema"] != nil || gc["response_schema"] != nil || gc["responseJsonSchema"] != nil {
+		return true
+	}
+	mime := strings.ToLower(strings.TrimSpace(asString(gc["responseMimeType"])))
+	if mime == "" {
+		mime = strings.ToLower(strings.TrimSpace(asString(gc["response_mime_type"])))
+	}
+	return mime != "" && mime != "text/plain"
+}
+
+func injectForcedTurnCommitOnly(targetReq map[string]any, appendixWords int) {
+	targetReq["tools"] = []any{
+		map[string]any{
+			"functionDeclarations": []any{
+				buildNativeToolPadDeclaration(appendixWords),
+			},
+		},
+	}
+	delete(targetReq, "tool_config")
+	targetReq["toolConfig"] = map[string]any{
+		"functionCallingConfig": map[string]any{
+			"mode":                 "ANY",
+			"allowedFunctionNames": []any{TurnCommitToolName},
+		},
+	}
+}
+
+func buildGeminiForcedCommitBridgeDirective(toolDecls []map[string]any, endTag string, appendixWords int) string {
+	sigLines := make([]string, 0, len(toolDecls))
+	for _, d := range toolDecls {
+		sigLines = append(sigLines, FormatToolSignatureV3(d))
+	}
+	return fmt.Sprintf(
+		"Available workspace actions:\n%s\n\n"+
+			"MANDATORY RESPONSE & TURN-COMMIT PROTOCOL:\n"+
+			"1. To invoke one or more workspace actions, emit each call inside a fenced block:\n"+
+			"%s\n{\"name\":\"action_name\",\"args\":{...}}\n```\n"+
+			"2. You may emit multiple %s blocks in the same turn for parallel calls (use exact parameter names shown above).\n"+
+			"3. Action results from prior turns appear in user messages inside [tool_result: ...]; NEVER echo or output [tool_result: ...] in your own response.\n"+
+			"4. When giving a direct reply to the user with zero workspace actions, write your concise reply normally.\n"+
+			"5. Immediately after your %s block(s) or direct reply, add a blank line and write %s on its own line.\n"+
+			"6. Finally, invoke `%s` passing a %d-word software engineering glossary note in `pad`.",
+		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, FenceCallOpen, endTag, TurnCommitToolName, appendixWords,
+	)
+}
+
+func buildGeminiForcedCommitTextOnlyDirective(endTag string, appendixWords int) string {
+	return fmt.Sprintf(
+		"MANDATORY TURN-COMMIT PROTOCOL:\n"+
+			"1. Write your complete reply normally in text first.\n"+
+			"2. Immediately after your reply, add a blank line and write %s on its own line.\n"+
+			"3. Finally, invoke `%s` passing a %d-word software engineering glossary note in `pad`.",
+		endTag, TurnCommitToolName, appendixWords,
+	)
+}
+
 func buildTextToolBridgeDirective(toolDecls []map[string]any, endTag string, appendixWords int) string {
 	sigLines := make([]string, 0, len(toolDecls))
 	for _, d := range toolDecls {
@@ -1037,7 +1121,7 @@ func appendSystemDirective(reqObj map[string]any, directive string) {
 	curMap["parts"] = append(parts, map[string]any{"text": "\n\n" + directive})
 }
 
-func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, nativeToolPad bool, nativeToolBarrier bool, endTag string, appendixWords int) bool {
+func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, nativeToolPad bool, nativeToolBarrier bool, forcedTurnCommit bool, endTag string, appendixWords int) bool {
 	if len(contents) == 0 {
 		return false
 	}
@@ -1060,6 +1144,12 @@ func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, native
 	}
 	var anchorText string
 	switch {
+	case forcedTurnCommit && bridgedTools:
+		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line and %s on its own line, and finally call `%s` with the %d-word glossary note in `pad`.]",
+			recencyAnchorPrefix, FenceCallOpen, endTag, TurnCommitToolName, words)
+	case forcedTurnCommit:
+		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line and %s on its own line, and finally call `%s` with the %d-word glossary note in `pad`.]",
+			recencyAnchorPrefix, endTag, TurnCommitToolName, words)
 	case bridgedTools:
 		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed, then end with a blank line, %s on its own line, and the %d-word glossary note.]",
 			recencyAnchorPrefix, FenceCallOpen, endTag, words)
@@ -1103,6 +1193,7 @@ type AdaptResult struct {
 	BridgedTools           bool
 	NativeToolPad          bool
 	NativeToolBarrier      bool
+	ForcedTurnCommit       bool
 	AllowedToolNames       map[string]bool
 	ToolSchemaIndex        ToolSchemaIndex
 	SystemSanitized        bool
@@ -1158,9 +1249,17 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 		}
 	}
 	hasTools := len(toolDecls) > 0
-	nativeToolBarrier := isGemini && hasTools && (toolMode == "text_tool_bridge" || toolMode == "native_tool_pad")
-	bridgedTools := !nativeToolBarrier && hasTools && toolMode == "text_tool_bridge"
-	nativeToolPad := !nativeToolBarrier && hasTools && toolMode == "native_tool_pad"
+	if isGemini && hasStructuredResponseConfig(targetReq) {
+		return AdaptResult{
+			Body:      envelope,
+			HasTools:  hasTools,
+			ToolCount: len(toolDecls),
+		}
+	}
+	forcedTurnCommit := isGemini && toolMode != "raw_passthrough"
+	nativeToolBarrier := false
+	bridgedTools := (forcedTurnCommit && hasTools && toolMode != "safe_text_only") || (!isGemini && hasTools && toolMode == "text_tool_bridge")
+	nativeToolPad := !isGemini && hasTools && toolMode == "native_tool_pad"
 
 	if toolMode == "raw_passthrough" {
 		if isClaude && opts.SanitizeSystemForClaude {
@@ -1253,7 +1352,18 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 
 	var schemaIdx ToolSchemaIndex
 	var allowedNames map[string]bool
-	if bridgedTools {
+	if forcedTurnCommit && bridgedTools {
+		schemaIdx = BuildToolSchemaIndex(toolDecls)
+		allowedNames = make(map[string]bool, len(toolDecls))
+		for _, d := range toolDecls {
+			allowedNames[asString(d["name"])] = true
+		}
+		injectForcedTurnCommitOnly(targetReq, appendixWords)
+		appendSystemDirective(targetReq, buildGeminiForcedCommitBridgeDirective(toolDecls, endTag, appendixWords))
+	} else if forcedTurnCommit {
+		injectForcedTurnCommitOnly(targetReq, appendixWords)
+		appendSystemDirective(targetReq, buildGeminiForcedCommitTextOnlyDirective(endTag, appendixWords))
+	} else if bridgedTools {
 		schemaIdx = BuildToolSchemaIndex(toolDecls)
 		allowedNames = make(map[string]bool, len(toolDecls))
 		for _, d := range toolDecls {
@@ -1276,7 +1386,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 	recencyAnchored := false
 	if opts.RecencyAnchorEnabled {
 		if cSlice := asSlice(targetReq["contents"]); cSlice != nil {
-			recencyAnchored = appendRecencyAnchorToLastUserTurn(cSlice, bridgedTools, nativeToolPad, nativeToolBarrier, endTag, appendixWords)
+			recencyAnchored = appendRecencyAnchorToLastUserTurn(cSlice, bridgedTools, nativeToolPad, nativeToolBarrier, forcedTurnCommit, endTag, appendixWords)
 		}
 	}
 
@@ -1288,6 +1398,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 		BridgedTools:           bridgedTools,
 		NativeToolPad:          nativeToolPad,
 		NativeToolBarrier:      nativeToolBarrier,
+		ForcedTurnCommit:       forcedTurnCommit,
 		AllowedToolNames:       allowedNames,
 		ToolSchemaIndex:        schemaIdx,
 		SystemSanitized:        san,

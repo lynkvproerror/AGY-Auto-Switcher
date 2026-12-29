@@ -34,6 +34,8 @@ const (
 	defaultSafetyBurstWindow       = 30 * time.Second
 	defaultPreCommitTimeout        = 75 * time.Second
 	defaultStreamIdleTimeout       = 90 * time.Second
+	defaultForcedCommitToolSilence = 2200 * time.Millisecond
+	defaultForcedCommitTextSilence = 3800 * time.Millisecond
 )
 
 var (
@@ -70,6 +72,8 @@ type NativeClaudeConfig struct {
 	SafetyDiagPath          string
 	PreCommitTimeout        time.Duration
 	StreamIdleTimeout       time.Duration
+	ForcedCommitToolSilence time.Duration
+	ForcedCommitTextSilence time.Duration
 }
 
 // ClaudeRuntimeConfigView is the JSON-serializable runtime configuration exposed to `/api/claude-relay/state` & `POST /api/claude-relay/config`.
@@ -251,6 +255,8 @@ type inFlightStreamTrack struct {
 	lastDataUnixNano    atomic.Int64
 	cutEngine           *CCPASSECutEngine
 	downstreamCommitted atomic.Bool
+	readyForSilenceCut  atomic.Bool
+	hasSynthTools       atomic.Bool
 }
 
 type persistedClaudeStateFile struct {
@@ -272,8 +278,10 @@ type NativeClaudeEngine struct {
 	logFilePath      string
 	nonCutDiagPath   string
 	safetyDiagPath   string
-	preCommitTimeout time.Duration
-	streamIdleTimeout time.Duration
+	preCommitTimeout        time.Duration
+	streamIdleTimeout       time.Duration
+	forcedCommitToolSilence time.Duration
+	forcedCommitTextSilence time.Duration
 
 	stats         ClaudeEngineStats
 	lifetimeBase  ClaudeLifetimeSummary
@@ -337,6 +345,14 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 	idleTimeout := initCfg.StreamIdleTimeout
 	if idleTimeout <= 0 {
 		idleTimeout = defaultStreamIdleTimeout
+	}
+	fcToolSilence := initCfg.ForcedCommitToolSilence
+	if fcToolSilence <= 0 {
+		fcToolSilence = defaultForcedCommitToolSilence
+	}
+	fcTextSilence := initCfg.ForcedCommitTextSilence
+	if fcTextSilence <= 0 {
+		fcTextSilence = defaultForcedCommitTextSilence
 	}
 
 	view := ClaudeRuntimeConfigView{
@@ -406,8 +422,10 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 		logFilePath:          strings.TrimSpace(initCfg.LogFilePath),
 		nonCutDiagPath:       strings.TrimSpace(initCfg.NonCutDiagPath),
 		safetyDiagPath:       strings.TrimSpace(initCfg.SafetyDiagPath),
-		preCommitTimeout:     preCommit,
-		streamIdleTimeout:    idleTimeout,
+		preCommitTimeout:        preCommit,
+		streamIdleTimeout:       idleTimeout,
+		forcedCommitToolSilence: fcToolSilence,
+		forcedCommitTextSilence: fcTextSilence,
 		stats: ClaudeEngineStats{
 			StartedAt:    time.Now().UTC().Format(time.RFC3339),
 			RecentEvents: []ClaudeStreamEvent{},
@@ -1603,7 +1621,9 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 ) singleAttemptResult {
 	startedAt := time.Now()
 	modelID := asString(adaptRes.Body["model"])
-	if adaptRes.NativeToolBarrier {
+	if adaptRes.ForcedTurnCommit {
+		modeLabel = "gemini_forced_commit"
+	} else if adaptRes.NativeToolBarrier {
 		modeLabel = "native_tool_barrier"
 	}
 	payloadBuf, err := marshalNoEscapeHTML(adaptRes.Body)
@@ -1622,6 +1642,7 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 
 	attemptCtx, cancelAttempt := context.WithCancel(step.IncomingReq.Context())
 	var stalledFlag atomic.Bool
+	var silenceCutRequested atomic.Bool
 
 	targetURL := e.upstreamBaseURL + streamSubPath
 	if streamQuery != "" {
@@ -1663,6 +1684,7 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 		BridgedTools:              adaptRes.BridgedTools,
 		NativeToolPad:             adaptRes.NativeToolPad,
 		NativeToolBarrier:         adaptRes.NativeToolBarrier,
+		ForcedTurnCommit:          adaptRes.ForcedTurnCommit,
 		AllowedToolNames:          adaptRes.AllowedToolNames,
 		ToolSchemaIndex:           adaptRes.ToolSchemaIndex,
 		EstimatedOrigPromptTokens: estOrigPromptTokens,
@@ -1686,8 +1708,13 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 	e.inFlightMu.Unlock()
 
 	watchdogDone := make(chan struct{})
+	var removeOnce sync.Once
 	go func() {
-		ticker := time.NewTicker(1 * time.Second)
+		tickDur := 1 * time.Second
+		if adaptRes.ForcedTurnCommit {
+			tickDur = 30 * time.Millisecond
+		}
+		ticker := time.NewTicker(tickDur)
 		defer ticker.Stop()
 		for {
 			select {
@@ -1697,11 +1724,23 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 				return
 			case nowTick := <-ticker.C:
 				last := time.Unix(0, track.lastDataUnixNano.Load())
+				idle := nowTick.Sub(last)
+				if adaptRes.ForcedTurnCommit && track.readyForSilenceCut.Load() {
+					silLimit := e.forcedCommitTextSilence
+					if track.hasSynthTools.Load() {
+						silLimit = e.forcedCommitToolSilence
+					}
+					if silLimit > 0 && idle >= silLimit {
+						silenceCutRequested.Store(true)
+						cancelAttempt()
+						return
+					}
+				}
 				limit := e.preCommitTimeout
 				if track.downstreamCommitted.Load() {
 					limit = e.streamIdleTimeout
 				}
-				if limit > 0 && nowTick.Sub(last) >= limit {
+				if limit > 0 && idle >= limit {
 					stalledFlag.Store(true)
 					cancelAttempt()
 					return
@@ -1711,10 +1750,12 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 	}()
 
 	removeInFlight := func() {
-		close(watchdogDone)
-		e.inFlightMu.Lock()
-		delete(e.inFlightStreams, streamID)
-		e.inFlightMu.Unlock()
+		removeOnce.Do(func() {
+			close(watchdogDone)
+			e.inFlightMu.Lock()
+			delete(e.inFlightStreams, streamID)
+			e.inFlightMu.Unlock()
+		})
 	}
 
 	upResp, doErr := sess.Client.Do(upReq)
@@ -1934,6 +1975,9 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 					}
 					return executeEarlyCut(cutReason)
 				}
+				readySil, hasToolsSil := cutEngine.ReadyForForcedCommitSilenceCut()
+				track.hasSynthTools.Store(hasToolsSil)
+				track.readyForSilenceCut.Store(readySil)
 			}
 		}
 
@@ -1944,6 +1988,22 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 			_ = upResp.Body.Close()
 			removeInFlight()
 			cancelAttempt()
+
+			if silenceCutRequested.Load() {
+				if len(utf8Carry) > 0 {
+					feedRes := cutEngine.Feed(string(utf8Carry))
+					if feedRes.Downstream != "" {
+						pushDownstream(feedRes.Downstream)
+					}
+					if feedRes.ShouldCut {
+						return executeEarlyCut(feedRes.CutReason)
+					}
+				}
+				if tail := cutEngine.FlushForForcedCommitCut(); tail != "" {
+					pushDownstream(tail)
+				}
+				return executeEarlyCut(cutEngine.CutReason)
+			}
 
 			if rErr == io.EOF {
 				if len(utf8Carry) > 0 {

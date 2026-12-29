@@ -117,7 +117,10 @@ type EngineDeps struct {
 	ExtendWinCredLease       func(email string, newAccessToken string, newExpiry time.Time) error
 	SyncSameAccountSessionLS func(ctx context.Context) int
 	ProxyStatePath           string
-	AppStoragePath        string
+	AppStoragePath           string
+	EnableNativeClaudeCut    bool
+	NativeClaudeInsecure     bool
+	NativeClaudeLogsDir      string
 	LogDriftPath          string
 	DismissOnboarding     func(ctx context.Context) (int, error)
 	PrimeStepDelay        time.Duration
@@ -4706,11 +4709,49 @@ func (e *Engine) AttachNewCloudCodeProxyWithRelay(upstreamBaseURL string, claude
 		disableRelay = true
 		relayURLs = nil
 	}
+	var nativeClaudeEng *ccpaproxy.NativeClaudeEngine
+	if e.deps.EnableNativeClaudeCut {
+		logsDir := strings.TrimSpace(e.deps.NativeClaudeLogsDir)
+		if logsDir == "" && strings.TrimSpace(e.deps.ProxyStatePath) != "" {
+			logsDir = filepath.Dir(strings.TrimSpace(e.deps.ProxyStatePath))
+		}
+		var statePath, logPath, nonCutPath, safetyPath string
+		if logsDir != "" {
+			statePath = filepath.Join(logsDir, "claude_relay_state.json")
+			logPath = filepath.Join(logsDir, "claude_relay.log")
+			nonCutPath = filepath.Join(logsDir, "last_noncut_diag.json")
+			safetyPath = filepath.Join(logsDir, "last_safety_diag.json")
+		}
+		upTarget := strings.TrimSpace(upstreamBaseURL)
+		if upTarget == "" {
+			upTarget = ccpaproxy.DefaultUpstreamBaseURL
+		}
+		nativeClaudeEng = ccpaproxy.NewNativeClaudeEngine(ccpaproxy.NativeClaudeConfig{
+			Enabled:                 true,
+			UpstreamURL:             upTarget,
+			InsecureSkipVerify:      e.deps.NativeClaudeInsecure,
+			ToolMode:                ccpaproxy.DefaultToolMode,
+			MinPadChars:             ccpaproxy.DefaultMinPadChars,
+			AppendixWords:           ccpaproxy.DefaultAppendixWords,
+			WarmPoolSize:            4,
+			PrewarmOnStart:          strings.EqualFold(upTarget, ccpaproxy.DefaultUpstreamBaseURL),
+			SafetyLoopShieldEnabled: true,
+			SanitizeSystemForClaude: true,
+			RecencyAnchorEnabled:    true,
+			PrefixFreezeEnabled:     true,
+			RereadDedupEnabled:      true,
+			StateFilePath:           statePath,
+			LogFilePath:             logPath,
+			NonCutDiagPath:          nonCutPath,
+			SafetyDiagPath:          safetyPath,
+		})
+	}
 	p := ccpaproxy.New(ccpaproxy.Config{
 		UpstreamBaseURL:           upstreamBaseURL,
 		MountPrefix:               ccpaproxy.DefaultMountPrefix,
 		ClaudeRelayURLs:           relayURLs,
 		DisableDefaultClaudeRelay: disableRelay,
+		NativeClaude:              nativeClaudeEng,
 		RefreshAccount: func(ctx context.Context, email string, force bool) (ccpaproxy.TargetAccount, error) {
 			em := strings.ToLower(strings.TrimSpace(email))
 			if e.deps.Store == nil || em == "" {
@@ -6296,6 +6337,11 @@ func (e *Engine) DetachCloudCodeProxy(ctx context.Context) {
 		_, _ = bindFn(cCtx, targetCloudCodeURL)
 	}
 	e.proxyMu.Lock()
+	if e.cloudCodeProxy != nil {
+		if nc := e.cloudCodeProxy.NativeClaudeEngine(); nc != nil {
+			nc.PersistState()
+		}
+	}
 	e.proxyEndpointURL = ""
 	e.boundHubPIDs = make(map[uint32]string)
 	e.proxyMu.Unlock()

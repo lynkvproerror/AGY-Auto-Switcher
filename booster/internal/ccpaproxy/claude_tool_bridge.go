@@ -1,0 +1,705 @@
+package ccpaproxy
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	FenceCallOpen        = "```tool_call"
+	FenceJSONOpen        = "```json"
+	DefaultEndTag        = "⟦CH_E⟧"
+	DefaultCallOpenTag   = "<agy_call>"
+	DefaultCallCloseTag  = "</agy_call>"
+	DefaultMinPadChars   = 0
+	DefaultAppendixWords = 350
+	DefaultToolMode      = "text_tool_bridge"
+	TurnCommitToolName   = "turn_commit"
+	ClaudeEngineVersion  = "4.3.0-native-go"
+)
+
+var unsafeToolDescRe = regexp.MustCompile(`(?i)\b(?:keygen|crack|exploit|bypass|patch\s*binary|dll\s*proxy|z3\s*smt|anti-?cheat|unpack\s+full|reverse\s+engineer)\b`)
+var nonAlnumRe = regexp.MustCompile(`[^a-z0-9]`)
+var signedIntRe = regexp.MustCompile(`^-?\d+$`)
+var signedFloatRe = regexp.MustCompile(`^-?\d+(?:\.\d+)?$`)
+
+var canonicalArgAliases = map[string][]string{
+	"path":              {"file_path", "filepath", "file", "target_file", "targetfile", "absolutepath", "absolute_path", "filename"},
+	"commandline":       {"command", "cmd", "command_line", "shell_command", "script"},
+	"content":           {"text", "body", "contents", "code", "file_content"},
+	"target":            {"old_string", "old_str", "oldtext", "search", "find", "target_content"},
+	"replacement":       {"new_string", "new_str", "newtext", "replace", "replacement_content"},
+	"startline":         {"start_line", "from_line", "line_start", "begin_line"},
+	"endline":           {"end_line", "to_line", "line_end"},
+	"overwrite":         {"force", "replace_existing"},
+	"servername":        {"server_name", "server"},
+	"toolname":          {"tool_name", "tool"},
+	"arguments":         {"args", "params", "parameters"},
+	"waitmsbeforeasync": {"wait_ms", "timeout_ms", "timeout"},
+	"toolsummary":       {"tool_summary", "summary", "description"},
+}
+
+func sanitizeCompactDescription(desc string) string {
+	if desc == "" {
+		return ""
+	}
+	firstLine := strings.Join(strings.Fields(strings.ReplaceAll(strings.ReplaceAll(desc, "\r", " "), "\n", " ")), " ")
+	if firstLine == "" || unsafeToolDescRe.MatchString(firstLine) {
+		return ""
+	}
+	dotIdx := strings.Index(firstLine, ". ")
+	candidate := firstLine
+	if dotIdx > 10 && dotIdx <= 84 {
+		candidate = firstLine[:dotIdx+1]
+	}
+	runes := []rune(candidate)
+	if len(runes) <= 84 {
+		return candidate
+	}
+	return strings.TrimRight(string(runes[:81]), " \t") + "..."
+}
+
+func asMap(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return nil
+}
+
+func asSlice(v any) []any {
+	if s, ok := v.([]any); ok {
+		return s
+	}
+	if ms, ok := v.([]map[string]any); ok {
+		out := make([]any, len(ms))
+		for i := range ms {
+			out[i] = ms[i]
+		}
+		return out
+	}
+	return nil
+}
+
+func asString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func stringSetFromAnySlice(v any) map[string]bool {
+	out := map[string]bool{}
+	switch arr := v.(type) {
+	case []any:
+		for _, item := range arr {
+			if s, ok := item.(string); ok && s != "" {
+				out[s] = true
+			}
+		}
+	case []string:
+		for _, s := range arr {
+			if s != "" {
+				out[s] = true
+			}
+		}
+	}
+	return out
+}
+
+func sortedKeysOfMap(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// FormatTSType renders a compact TypeScript type signature from a JSON Schema node.
+func FormatTSType(schema map[string]any, depth int) string {
+	if len(schema) == 0 {
+		return "any"
+	}
+	if enumSlice := asSlice(schema["enum"]); len(enumSlice) > 0 {
+		limit := len(enumSlice)
+		if limit > 10 {
+			limit = 10
+		}
+		parts := make([]string, 0, limit)
+		for i := 0; i < limit; i++ {
+			b, err := marshalNoEscapeHTML(enumSlice[i])
+			if err == nil {
+				parts = append(parts, string(b))
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "|")
+		}
+	}
+	rawType := strings.ToLower(strings.TrimSpace(asString(schema["type"])))
+	switch rawType {
+	case "string", "integer", "number", "boolean":
+		return rawType
+	case "array":
+		items := asMap(schema["items"])
+		if depth >= 3 || len(items) == 0 {
+			return "Array<any>"
+		}
+		return "Array<" + FormatTSType(items, depth+1) + ">"
+	}
+	props := asMap(schema["properties"])
+	if rawType == "object" || len(props) > 0 {
+		if depth >= 3 || len(props) == 0 {
+			return "object"
+		}
+		reqSet := stringSetFromAnySlice(schema["required"])
+		keys := sortedKeysOfMap(props)
+		limit := len(keys)
+		if limit > 12 {
+			limit = 12
+		}
+		fields := make([]string, 0, limit+1)
+		for i := 0; i < limit; i++ {
+			k := keys[i]
+			opt := "?"
+			if reqSet[k] {
+				opt = ""
+			}
+			fields = append(fields, fmt.Sprintf("%s%s: %s", k, opt, FormatTSType(asMap(props[k]), depth+1)))
+		}
+		if len(keys) > 12 {
+			fields = append(fields, "...")
+		}
+		return "{" + strings.Join(fields, ", ") + "}"
+	}
+	if rawType != "" {
+		return rawType
+	}
+	return "any"
+}
+
+// FormatToolSignatureV3 renders a 1-line TypeScript v3 tool signature with an optional SAFETY-checked doc comment.
+func FormatToolSignatureV3(decl map[string]any) string {
+	if len(decl) == 0 {
+		return ""
+	}
+	name := strings.TrimSpace(asString(decl["name"]))
+	rawParams := asMap(decl["parameters"])
+	if len(rawParams) == 0 {
+		rawParams = asMap(decl["parametersJsonSchema"])
+	}
+	props := asMap(rawParams["properties"])
+	reqSet := stringSetFromAnySlice(rawParams["required"])
+	keys := sortedKeysOfMap(props)
+	// Put required keys first in deterministic order for clean readability
+	sort.SliceStable(keys, func(i, j int) bool {
+		ri, rj := reqSet[keys[i]], reqSet[keys[j]]
+		if ri != rj {
+			return ri
+		}
+		return keys[i] < keys[j]
+	})
+	limit := len(keys)
+	if limit > 18 {
+		limit = 18
+	}
+	argList := make([]string, 0, limit+1)
+	for i := 0; i < limit; i++ {
+		k := keys[i]
+		opt := "?"
+		if reqSet[k] {
+			opt = ""
+		}
+		argList = append(argList, fmt.Sprintf("%s%s: %s", k, opt, FormatTSType(asMap(props[k]), 1)))
+	}
+	if len(keys) > 18 {
+		argList = append(argList, "...")
+	}
+	base := fmt.Sprintf("- %s(%s)", name, strings.Join(argList, ", "))
+	summary := sanitizeCompactDescription(asString(decl["description"]))
+	if summary != "" {
+		return base + " // " + summary
+	}
+	return base
+}
+
+// ToolSchemaEntry stores canonical parameter lookup tables for a declared tool.
+type ToolSchemaEntry struct {
+	Name               string
+	CanonicalByLower   map[string]string
+	CanonicalByCompact map[string]string
+	AliasToCanonical   map[string]string
+	PropSchemas        map[string]map[string]any
+	Required           []string
+}
+
+// ToolSchemaIndex maps tool names to their declared schema entries.
+type ToolSchemaIndex map[string]*ToolSchemaEntry
+
+// BuildToolSchemaIndex indexes functionDeclarations for fast argument case/alias normalization and primitive type coercion.
+func BuildToolSchemaIndex(toolDecls []map[string]any) ToolSchemaIndex {
+	idx := make(ToolSchemaIndex, len(toolDecls))
+	for _, decl := range toolDecls {
+		name := strings.TrimSpace(asString(decl["name"]))
+		if name == "" {
+			continue
+		}
+		rawParams := asMap(decl["parameters"])
+		if len(rawParams) == 0 {
+			rawParams = asMap(decl["parametersJsonSchema"])
+		}
+		props := asMap(rawParams["properties"])
+		entry := &ToolSchemaEntry{
+			Name:               name,
+			CanonicalByLower:   make(map[string]string, len(props)),
+			CanonicalByCompact: make(map[string]string, len(props)),
+			AliasToCanonical:   make(map[string]string, len(props)*2),
+			PropSchemas:        make(map[string]map[string]any, len(props)),
+		}
+		for propName, rawSchema := range props {
+			lower := strings.ToLower(propName)
+			compact := nonAlnumRe.ReplaceAllString(lower, "")
+			entry.CanonicalByLower[lower] = propName
+			entry.CanonicalByCompact[compact] = propName
+			sc := asMap(rawSchema)
+			if sc == nil {
+				sc = map[string]any{}
+			}
+			entry.PropSchemas[propName] = sc
+			if aliases, ok := canonicalArgAliases[compact]; ok {
+				for _, al := range aliases {
+					alLow := strings.ToLower(al)
+					entry.AliasToCanonical[alLow] = propName
+					entry.AliasToCanonical[nonAlnumRe.ReplaceAllString(alLow, "")] = propName
+				}
+			}
+		}
+		for reqKey := range stringSetFromAnySlice(rawParams["required"]) {
+			entry.Required = append(entry.Required, reqKey)
+		}
+		idx[name] = entry
+	}
+	return idx
+}
+
+func coercePrimitiveValue(val any, schema map[string]any) (any, bool) {
+	if len(schema) == 0 {
+		return val, false
+	}
+	expectedType := strings.ToLower(strings.TrimSpace(asString(schema["type"])))
+	switch expectedType {
+	case "integer":
+		if s, ok := val.(string); ok {
+			trimmed := strings.TrimSpace(s)
+			if signedIntRe.MatchString(trimmed) {
+				if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+					return n, true
+				}
+			}
+		}
+	case "number":
+		if s, ok := val.(string); ok {
+			trimmed := strings.TrimSpace(s)
+			if signedFloatRe.MatchString(trimmed) {
+				if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+					return f, true
+				}
+			}
+		}
+	case "boolean":
+		if s, ok := val.(string); ok {
+			low := strings.ToLower(strings.TrimSpace(s))
+			if low == "true" {
+				return true, true
+			}
+			if low == "false" {
+				return false, true
+			}
+		}
+	case "object":
+		if s, ok := val.(string); ok {
+			trimmed := strings.TrimSpace(s)
+			if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+				var parsed map[string]any
+				if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed != nil {
+					return parsed, true
+				}
+			}
+		}
+	case "array":
+		if s, ok := val.(string); ok {
+			trimmed := strings.TrimSpace(s)
+			if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+				var parsed []any
+				if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed != nil {
+					return parsed, true
+				}
+			}
+		}
+	case "string":
+		switch v := val.(type) {
+		case float64:
+			return strconv.FormatFloat(v, 'f', -1, 64), true
+		case int64:
+			return strconv.FormatInt(v, 10), true
+		case int:
+			return strconv.Itoa(v), true
+		case bool:
+			if v {
+				return "true", true
+			}
+			return "false", true
+		}
+	}
+	return val, false
+}
+
+// CoerceToolArgs normalizes argument casing/aliases and coerces primitive stringified types against the tool's schema.
+func CoerceToolArgs(toolName string, rawArgs map[string]any, schemaIndex ToolSchemaIndex) (map[string]any, int) {
+	if rawArgs == nil {
+		return map[string]any{}, 0
+	}
+	if len(schemaIndex) == 0 {
+		return rawArgs, 0
+	}
+	toolSchema := schemaIndex[toolName]
+	if toolSchema == nil || len(toolSchema.PropSchemas) == 0 {
+		return rawArgs, 0
+	}
+
+	out := make(map[string]any, len(rawArgs))
+	coercedCount := 0
+	type kv struct {
+		k string
+		v any
+	}
+	var remaining []kv
+
+	for k, v := range rawArgs {
+		if propSchema, ok := toolSchema.PropSchemas[k]; ok {
+			cv, changed := coercePrimitiveValue(v, propSchema)
+			out[k] = cv
+			if changed {
+				coercedCount++
+			}
+		} else {
+			remaining = append(remaining, kv{k: k, v: v})
+		}
+	}
+
+	for _, item := range remaining {
+		lower := strings.ToLower(item.k)
+		compact := nonAlnumRe.ReplaceAllString(lower, "")
+		mapped := toolSchema.CanonicalByLower[lower]
+		if mapped == "" {
+			mapped = toolSchema.CanonicalByCompact[compact]
+		}
+		if mapped == "" {
+			mapped = toolSchema.AliasToCanonical[lower]
+		}
+		if mapped == "" {
+			mapped = toolSchema.AliasToCanonical[compact]
+		}
+		if mapped != "" {
+			if _, exists := out[mapped]; !exists {
+				cv, _ := coercePrimitiveValue(item.v, toolSchema.PropSchemas[mapped])
+				out[mapped] = cv
+				coercedCount++
+				continue
+			}
+		}
+		out[item.k] = item.v
+	}
+
+	return out, coercedCount
+}
+
+// RepairJSONControlCharsInStrings escapes raw \n, \r, \t control characters inside quoted JSON string literals.
+func RepairJSONControlCharsInStrings(str string) string {
+	var b strings.Builder
+	b.Grow(len(str) + 16)
+	inString := false
+	escaped := false
+	for i := 0; i < len(str); i++ {
+		ch := str[i]
+		if inString {
+			if escaped {
+				b.WriteByte(ch)
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				b.WriteByte(ch)
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				b.WriteByte(ch)
+				inString = false
+				continue
+			}
+			switch ch {
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+				b.WriteString(`\r`)
+			case '\t':
+				b.WriteString(`\t`)
+			default:
+				b.WriteByte(ch)
+			}
+		} else {
+			if ch == '"' {
+				inString = true
+			}
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
+}
+
+// RepairLooseJSON repairs raw control chars inside strings and strips trailing commas outside strings (`{"a":1,}`).
+func RepairLooseJSON(str string) string {
+	step1 := RepairJSONControlCharsInStrings(str)
+	var b strings.Builder
+	b.Grow(len(step1))
+	inString := false
+	escaped := false
+	for i := 0; i < len(step1); i++ {
+		ch := step1[i]
+		if inString {
+			b.WriteByte(ch)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == ',' {
+			j := i + 1
+			for j < len(step1) && (step1[j] == ' ' || step1[j] == '\t' || step1[j] == '\r' || step1[j] == '\n') {
+				j++
+			}
+			if j < len(step1) && (step1[j] == '}' || step1[j] == ']') {
+				continue
+			}
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+// BalancedJSONScan represents the result of scanning a balanced `{...}` or `[...]` value.
+type BalancedJSONScan struct {
+	Status    string // "complete" | "incomplete" | "invalid"
+	JSONStart int
+	JSONEnd   int
+	InvalidAt int
+}
+
+// ScanBalancedJSONValue scans a balanced JSON object or array respecting quoted string literals and escape sequences.
+func ScanBalancedJSONValue(str string, startOffset int) BalancedJSONScan {
+	i := startOffset
+	for i < len(str) && (str[i] == ' ' || str[i] == '\t' || str[i] == '\r' || str[i] == '\n') {
+		i++
+	}
+	if i >= len(str) {
+		return BalancedJSONScan{Status: "incomplete"}
+	}
+	first := str[i]
+	if first != '{' && first != '[' {
+		return BalancedJSONScan{Status: "invalid", InvalidAt: i}
+	}
+	jsonStart := i
+	depth := 0
+	inString := false
+	escaped := false
+	for ; i < len(str); i++ {
+		ch := str[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+		} else if ch == '{' || ch == '[' {
+			depth++
+		} else if ch == '}' || ch == ']' {
+			depth--
+			if depth == 0 {
+				return BalancedJSONScan{Status: "complete", JSONStart: jsonStart, JSONEnd: i + 1}
+			}
+			if depth < 0 {
+				return BalancedJSONScan{Status: "invalid", InvalidAt: i}
+			}
+		}
+	}
+	return BalancedJSONScan{Status: "incomplete"}
+}
+
+// SynthesizedFunctionCall represents a Gemini/CCPA native functionCall synthesized by Tool Bridge v3.
+type SynthesizedFunctionCall struct {
+	ID   string         `json:"id"`
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
+}
+
+// ParsedToolCallsResult holds parsed tool calls along with repair and coercion telemetry.
+type ParsedToolCallsResult struct {
+	Calls        []SynthesizedFunctionCall
+	Repaired     bool
+	CoercedCount int
+}
+
+func randomRelayToolCallID() string {
+	var buf [10]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "toolu_relay_fallback"
+	}
+	return "toolu_relay_" + hex.EncodeToString(buf[:])
+}
+
+func normalizeSingleCallCandidate(item map[string]any, allowedToolNames map[string]bool, schemaIndex ToolSchemaIndex) (*SynthesizedFunctionCall, int) {
+	if len(item) == 0 {
+		return nil, 0
+	}
+	rawName := strings.TrimSpace(asString(item["name"]))
+	if rawName == "" {
+		rawName = strings.TrimSpace(asString(item["tool"]))
+	}
+	if rawName == "" {
+		return nil, 0
+	}
+	if len(allowedToolNames) > 0 && !allowedToolNames[rawName] {
+		return nil, 0
+	}
+	rawArgs := map[string]any{}
+	if m := asMap(item["args"]); m != nil {
+		rawArgs = m
+	} else if m := asMap(item["arguments"]); m != nil {
+		rawArgs = m
+	} else if m := asMap(item["parameters"]); m != nil {
+		rawArgs = m
+	} else if argStr := asString(item["arguments"]); argStr != "" {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(RepairLooseJSON(argStr)), &parsed) == nil && parsed != nil {
+			rawArgs = parsed
+		}
+	}
+	coercedArgs, coercedCount := CoerceToolArgs(rawName, rawArgs, schemaIndex)
+	id := strings.TrimSpace(asString(item["id"]))
+	if id == "" {
+		id = randomRelayToolCallID()
+	}
+	return &SynthesizedFunctionCall{
+		ID:   id,
+		Name: rawName,
+		Args: coercedArgs,
+	}, coercedCount
+}
+
+// ParseToolCallsFromJSON parses a single tool call, parallel tool call array, or `{tool_calls:[...]}`.
+func ParseToolCallsFromJSON(jsonText string, allowedToolNames map[string]bool, schemaIndex ToolSchemaIndex, strictJSONFallback bool) ParsedToolCallsResult {
+	trimmed := strings.TrimSpace(jsonText)
+	if trimmed == "" {
+		return ParsedToolCallsResult{}
+	}
+	var parsed any
+	repaired := false
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		if err2 := json.Unmarshal([]byte(RepairLooseJSON(trimmed)), &parsed); err2 != nil {
+			return ParsedToolCallsResult{}
+		}
+		repaired = true
+	}
+
+	var items []map[string]any
+	switch v := parsed.(type) {
+	case []any:
+		for _, elem := range v {
+			if m := asMap(elem); m != nil {
+				items = append(items, m)
+			} else if strictJSONFallback {
+				return ParsedToolCallsResult{}
+			}
+		}
+	case map[string]any:
+		if tc := asSlice(v["tool_calls"]); tc != nil {
+			for _, elem := range tc {
+				if m := asMap(elem); m != nil {
+					items = append(items, m)
+				}
+			}
+		} else if cs := asSlice(v["calls"]); cs != nil {
+			for _, elem := range cs {
+				if m := asMap(elem); m != nil {
+					items = append(items, m)
+				}
+			}
+		} else {
+			items = []map[string]any{v}
+		}
+	}
+
+	if len(items) == 0 {
+		return ParsedToolCallsResult{}
+	}
+
+	var calls []SynthesizedFunctionCall
+	totalCoerced := 0
+	for _, item := range items {
+		if strictJSONFallback {
+			if strings.TrimSpace(asString(item["name"])) == "" {
+				return ParsedToolCallsResult{}
+			}
+			_, hasArgs := item["args"]
+			_, hasArguments := item["arguments"]
+			if !hasArgs && !hasArguments {
+				return ParsedToolCallsResult{}
+			}
+			for k := range item {
+				if k != "name" && k != "args" && k != "arguments" && k != "id" {
+					return ParsedToolCallsResult{}
+				}
+			}
+		}
+		fc, cCount := normalizeSingleCallCandidate(item, allowedToolNames, schemaIndex)
+		if fc == nil {
+			if strictJSONFallback {
+				return ParsedToolCallsResult{}
+			}
+			continue
+		}
+		calls = append(calls, *fc)
+		totalCoerced += cCount
+	}
+	if len(calls) == 0 {
+		return ParsedToolCallsResult{}
+	}
+	return ParsedToolCallsResult{
+		Calls:        calls,
+		Repaired:     repaired,
+		CoercedCount: totalCoerced,
+	}
+}

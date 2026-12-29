@@ -1,0 +1,941 @@
+package ccpaproxy
+
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+)
+
+var fuzzyEndTagVariants = []string{
+	"[[CH_E]]",
+	"[CH_E]",
+	"【CH_E】",
+	"⟨CH_E⟩",
+	"`⟦CH_E⟧`",
+	"`[CH_E]`",
+}
+
+type fuzzyTagMatch struct {
+	idx        int
+	consumeLen int
+	variant    string
+}
+
+func findStandaloneVariantTag(str string, atLineStart bool) *fuzzyTagMatch {
+	if str == "" {
+		return nil
+	}
+	pos := 0
+	isStart := atLineStart
+	for pos < len(str) {
+		rel := strings.IndexByte(str[pos:], '\n')
+		if rel == -1 {
+			break
+		}
+		nlIdx := pos + rel
+		rawLine := str[pos:nlIdx]
+		noCR := strings.TrimSuffix(rawLine, "\r")
+		if isStart {
+			trimmed := strings.TrimSpace(noCR)
+			for _, v := range fuzzyEndTagVariants {
+				if trimmed == v {
+					return &fuzzyTagMatch{
+						idx:        pos,
+						consumeLen: nlIdx - pos + 1,
+						variant:    trimmed,
+					}
+				}
+			}
+		}
+		pos = nlIdx + 1
+		isStart = true
+	}
+	return nil
+}
+
+func computeFuzzyVariantHoldLen(str string, atLineStart bool) int {
+	if str == "" {
+		return 0
+	}
+	lastNL := strings.LastIndexByte(str, '\n')
+	lineStart := 0
+	lineAtStart := atLineStart
+	if lastNL != -1 {
+		lineStart = lastNL + 1
+		lineAtStart = true
+	}
+	if !lineAtStart {
+		return 0
+	}
+	tailLine := str[lineStart:]
+	if len(tailLine) == 0 {
+		return 0
+	}
+	trimmedLead := strings.TrimLeft(tailLine, " \t")
+	if len(trimmedLead) == 0 {
+		if len(tailLine) <= 8 {
+			return len(tailLine)
+		}
+		return 0
+	}
+	noTrailing := strings.TrimRight(strings.TrimSuffix(trimmedLead, "\r"), " \t")
+	for _, variant := range fuzzyEndTagVariants {
+		if strings.HasPrefix(variant, trimmedLead) || noTrailing == variant {
+			return len(tailLine)
+		}
+	}
+	return 0
+}
+
+func longestPrefixSuffix(str string, marker string) int {
+	if str == "" || len(marker) <= 1 {
+		return 0
+	}
+	maxLen := len(marker) - 1
+	if len(str) < maxLen {
+		maxLen = len(str)
+	}
+	for l := maxLen; l > 0; l-- {
+		if strings.HasSuffix(str, marker[:l]) {
+			return l
+		}
+	}
+	return 0
+}
+
+// SSEUsageMetadata tracks token counts reported in SSE chunks.
+type SSEUsageMetadata struct {
+	PromptTokens     int  `json:"promptTokens"`
+	CachedTokens     int  `json:"cachedTokens"`
+	CandidatesTokens int  `json:"candidatesTokens"`
+	ThoughtsTokens   int  `json:"thoughtsTokens"`
+	Found            bool `json:"found"`
+}
+
+// SSECutOptions configures `CCPASSECutEngine`.
+type SSECutOptions struct {
+	EndTag           string
+	CallOpenTag      string
+	CallCloseTag     string
+	MinPadChars      int
+	BridgedTools     bool
+	NativeToolPad    bool
+	AllowedToolNames map[string]bool
+	ToolSchemaIndex  ToolSchemaIndex
+}
+
+// SSEFeedResult represents the downstream SSE chunk output and early-cut signal for one `Feed` step.
+type SSEFeedResult struct {
+	Downstream string
+	ShouldCut  bool
+	CutReason  string
+}
+
+// CCPASSECutEngine parses CCPA SSE frames in real time, synthesizes bridged tool calls, strips cut markers/padding, and signals immediate HTTP/2 `RST_STREAM(CANCEL)`.
+type CCPASSECutEngine struct {
+	EndTag           string
+	CallOpenTag      string
+	CallCloseTag     string
+	MinPadChars      int
+	BridgedTools     bool
+	NativeToolPad    bool
+	AllowedToolNames map[string]bool
+	ToolSchemaIndex  ToolSchemaIndex
+
+	lineBuf        string
+	textBuf        string
+	inCallBlock    bool
+	activeCallKind string // "fence" | "json_fence" | "xml"
+	atLineStart    bool
+
+	TagFound             bool
+	MatchedTagVariant    string
+	RecentTextTail       string
+	PadCharsSeen         int
+	CutTriggered         bool
+	CutReason            string
+	BytesStripped        int64
+	ChunksProcessed      int
+	SynthesizedToolCalls int
+	ArgsCoerced          int
+	JSONRepaired         int
+	NativeFunctionCalls  int
+	TextCharsEmitted     int
+	ThoughtCharsEmitted  int
+	LastFinishReason     string
+	Usage                SSEUsageMetadata
+
+	lastModelVersion string
+	lastResponseID   string
+	lastTraceID      string
+	wrappedResponse  bool
+}
+
+// NewCCPASSECutEngine constructs a new streaming SSE cutter instance.
+func NewCCPASSECutEngine(opts SSECutOptions) *CCPASSECutEngine {
+	endTag := opts.EndTag
+	if endTag == "" {
+		endTag = DefaultEndTag
+	}
+	callOpen := opts.CallOpenTag
+	if callOpen == "" {
+		callOpen = DefaultCallOpenTag
+	}
+	callClose := opts.CallCloseTag
+	if callClose == "" {
+		callClose = DefaultCallCloseTag
+	}
+	minPad := opts.MinPadChars
+	if minPad < 0 {
+		minPad = 0
+	}
+	return &CCPASSECutEngine{
+		EndTag:           endTag,
+		CallOpenTag:      callOpen,
+		CallCloseTag:     callClose,
+		MinPadChars:      minPad,
+		BridgedTools:     opts.BridgedTools,
+		NativeToolPad:    opts.NativeToolPad,
+		AllowedToolNames: opts.AllowedToolNames,
+		ToolSchemaIndex:  opts.ToolSchemaIndex,
+		atLineStart:      true,
+		wrappedResponse:  true,
+	}
+}
+
+// HasMeaningfulOutput reports whether any thought, visible text, or tool call has been emitted.
+func (e *CCPASSECutEngine) HasMeaningfulOutput() bool {
+	return e.TextCharsEmitted > 0 ||
+		e.ThoughtCharsEmitted > 0 ||
+		e.SynthesizedToolCalls > 0 ||
+		e.NativeFunctionCalls > 0
+}
+
+func (e *CCPASSECutEngine) buildSyntheticStopEvent() string {
+	inner := map[string]any{
+		"candidates": []any{
+			map[string]any{
+				"content": map[string]any{
+					"role":  "model",
+					"parts": []any{map[string]any{"text": ""}},
+				},
+				"finishReason": "STOP",
+				"index":        0,
+			},
+		},
+	}
+	if e.lastModelVersion != "" {
+		inner["modelVersion"] = e.lastModelVersion
+	}
+	if e.lastResponseID != "" {
+		inner["responseId"] = e.lastResponseID
+	}
+	var payload any = inner
+	if e.wrappedResponse {
+		w := map[string]any{"response": inner}
+		if e.lastTraceID != "" {
+			w["traceId"] = e.lastTraceID
+		}
+		payload = w
+	}
+	b, _ := marshalNoEscapeHTML(payload)
+	return "data: " + string(b) + "\n\n"
+}
+
+func (e *CCPASSECutEngine) activeOpenToken() string {
+	switch e.activeCallKind {
+	case "fence":
+		return FenceCallOpen
+	case "json_fence":
+		return FenceJSONOpen
+	default:
+		return e.CallOpenTag
+	}
+}
+
+func (e *CCPASSECutEngine) activeCloseToken() string {
+	if e.activeCallKind == "fence" || e.activeCallKind == "json_fence" {
+		return "```"
+	}
+	return e.CallCloseTag
+}
+
+func (e *CCPASSECutEngine) emitTextPart(emitted *[]any, text string) {
+	if text == "" {
+		return
+	}
+	if e.SynthesizedToolCalls > 0 && strings.TrimSpace(text) == "" {
+		if strings.Contains(text, "\n") {
+			e.atLineStart = strings.HasSuffix(text, "\n")
+		}
+		return
+	}
+	e.TextCharsEmitted += len(text)
+	e.atLineStart = strings.HasSuffix(text, "\n")
+	*emitted = append(*emitted, map[string]any{"text": text})
+}
+
+func (e *CCPASSECutEngine) tryTriggerCut(suppressCut bool) bool {
+	if !suppressCut && !e.CutTriggered && e.PadCharsSeen >= e.MinPadChars {
+		e.CutTriggered = true
+		suffix := "pad"
+		if e.MinPadChars <= 0 {
+			suffix = "immediate"
+		}
+		prefix := "text_end_tag"
+		if e.NativeFunctionCalls > 0 {
+			prefix = "native_tool_end_tag"
+		} else if e.SynthesizedToolCalls > 0 {
+			prefix = "bridged_tool_end_tag"
+		}
+		if e.MatchedTagVariant != "" {
+			e.CutReason = prefix + "_fuzzy_" + suffix
+		} else {
+			e.CutReason = prefix + "_" + suffix
+		}
+		return true
+	}
+	return false
+}
+
+type markerCandidate struct {
+	kind  string
+	idx   int
+	fuzzy *fuzzyTagMatch
+}
+
+func leadingWhitespaceLen(s string) int {
+	n := 0
+	for n < len(s) && (s[n] == ' ' || s[n] == '\t' || s[n] == '\r' || s[n] == '\n') {
+		n++
+	}
+	return n
+}
+
+func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) bool {
+	triggerCutNow := false
+
+	for len(e.textBuf) > 0 && !triggerCutNow {
+		if e.TagFound {
+			e.PadCharsSeen += len(e.textBuf)
+			e.BytesStripped += int64(len(e.textBuf))
+			e.textBuf = ""
+			if e.tryTriggerCut(suppressCut) {
+				triggerCutNow = true
+			}
+			break
+		}
+
+		if e.inCallBlock {
+			isJSONFallback := e.activeCallKind == "json_fence"
+			closeToken := e.activeCloseToken()
+			openToken := e.activeOpenToken()
+			scan := ScanBalancedJSONValue(e.textBuf, 0)
+
+			if scan.Status == "incomplete" {
+				break
+			}
+
+			if scan.Status == "complete" {
+				afterJSON := e.textBuf[scan.JSONEnd:]
+				wsLen := leadingWhitespaceLen(afterJSON)
+				tailAfterWS := afterJSON[wsLen:]
+
+				if len(tailAfterWS) < len(closeToken) && strings.HasPrefix(closeToken, tailAfterWS) {
+					break
+				}
+
+				consumeLen := scan.JSONEnd
+				if strings.HasPrefix(tailAfterWS, closeToken) {
+					consumeLen = scan.JSONEnd + wsLen + len(closeToken)
+				}
+
+				rawBeforeAndJSON := e.textBuf[:consumeLen]
+				jsonPayload := e.textBuf[scan.JSONStart:scan.JSONEnd]
+				e.textBuf = e.textBuf[consumeLen:]
+				e.inCallBlock = false
+				e.activeCallKind = ""
+
+				parsed := ParseToolCallsFromJSON(jsonPayload, e.AllowedToolNames, e.ToolSchemaIndex, isJSONFallback)
+				if len(parsed.Calls) > 0 {
+					e.SynthesizedToolCalls += len(parsed.Calls)
+					e.ArgsCoerced += parsed.CoercedCount
+					if parsed.Repaired {
+						e.JSONRepaired++
+					}
+					e.atLineStart = true
+					for _, fc := range parsed.Calls {
+						*emitted = append(*emitted, map[string]any{
+							"functionCall": map[string]any{
+								"id":   fc.ID,
+								"name": fc.Name,
+								"args": fc.Args,
+							},
+						})
+					}
+				} else {
+					e.emitTextPart(emitted, openToken+rawBeforeAndJSON)
+				}
+				continue
+			}
+
+			closeIdx := strings.Index(e.textBuf, closeToken)
+			if closeIdx == -1 {
+				break
+			}
+			rawPayload := e.textBuf[:closeIdx]
+			e.textBuf = e.textBuf[closeIdx+len(closeToken):]
+			e.inCallBlock = false
+			e.activeCallKind = ""
+			e.emitTextPart(emitted, openToken+rawPayload+closeToken)
+			continue
+		}
+
+		var candidates []markerCandidate
+		if endIdx := strings.Index(e.textBuf, e.EndTag); endIdx != -1 {
+			candidates = append(candidates, markerCandidate{kind: "end", idx: endIdx})
+		}
+		if e.EndTag == DefaultEndTag {
+			if fm := findStandaloneVariantTag(e.textBuf, e.atLineStart); fm != nil {
+				candidates = append(candidates, markerCandidate{kind: "fuzzy_end", idx: fm.idx, fuzzy: fm})
+			}
+		}
+		if e.BridgedTools {
+			if fIdx := strings.Index(e.textBuf, FenceCallOpen); fIdx != -1 {
+				candidates = append(candidates, markerCandidate{kind: "fence", idx: fIdx})
+			}
+			if jIdx := strings.Index(e.textBuf, FenceJSONOpen); jIdx != -1 {
+				candidates = append(candidates, markerCandidate{kind: "json_fence", idx: jIdx})
+			}
+			if e.CallOpenTag != "" {
+				if xIdx := strings.Index(e.textBuf, e.CallOpenTag); xIdx != -1 {
+					candidates = append(candidates, markerCandidate{kind: "xml", idx: xIdx})
+				}
+			}
+		}
+		if len(candidates) > 1 {
+			sort.SliceStable(candidates, func(i, j int) bool {
+				return candidates[i].idx < candidates[j].idx
+			})
+		}
+
+		if len(candidates) > 0 {
+			next := candidates[0]
+			if next.kind == "end" || next.kind == "fuzzy_end" {
+				before := strings.TrimRight(e.textBuf[:next.idx], " \t\r\n")
+				tagLen := len(e.EndTag)
+				if next.kind == "fuzzy_end" {
+					tagLen = next.fuzzy.consumeLen
+				}
+				consumedTag := e.textBuf[next.idx : next.idx+tagLen]
+				after := e.textBuf[next.idx+tagLen:]
+				e.emitTextPart(emitted, before)
+				e.TagFound = true
+				if next.kind == "fuzzy_end" {
+					e.MatchedTagVariant = next.fuzzy.variant
+				}
+				e.BytesStripped += int64(len(consumedTag))
+				e.textBuf = after
+				if e.tryTriggerCut(suppressCut) {
+					triggerCutNow = true
+					break
+				}
+				continue
+			}
+
+			openToken := e.CallOpenTag
+			if next.kind == "fence" {
+				openToken = FenceCallOpen
+			} else if next.kind == "json_fence" {
+				openToken = FenceJSONOpen
+			}
+			before := e.textBuf[:next.idx]
+			e.emitTextPart(emitted, before)
+			e.textBuf = e.textBuf[next.idx+len(openToken):]
+			e.inCallBlock = true
+			e.activeCallKind = next.kind
+			continue
+		}
+
+		holdLen := longestPrefixSuffix(e.textBuf, e.EndTag)
+		if e.EndTag == DefaultEndTag {
+			if fHold := computeFuzzyVariantHoldLen(e.textBuf, e.atLineStart); fHold > holdLen {
+				holdLen = fHold
+			}
+		}
+		if e.BridgedTools {
+			for _, tok := range []string{FenceCallOpen, FenceJSONOpen, e.CallOpenTag} {
+				if tok != "" {
+					if h := longestPrefixSuffix(e.textBuf, tok); h > holdLen {
+						holdLen = h
+					}
+				}
+			}
+		}
+		safeLen := len(e.textBuf) - holdLen
+		if safeLen > 0 {
+			emitChunk := e.textBuf[:safeLen]
+			e.emitTextPart(emitted, emitChunk)
+			e.textBuf = e.textBuf[safeLen:]
+		}
+		break
+	}
+
+	return triggerCutNow
+}
+
+func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string]any, bool) {
+	e.ChunksProcessed++
+	resp := asMap(obj["response"])
+	isWrapped := resp != nil
+	e.wrappedResponse = isWrapped
+	if tr := asString(obj["traceId"]); tr != "" {
+		e.lastTraceID = tr
+	}
+	if !isWrapped {
+		resp = obj
+	}
+	if mv := asString(resp["modelVersion"]); mv != "" {
+		e.lastModelVersion = mv
+	}
+	if rid := asString(resp["responseId"]); rid != "" {
+		e.lastResponseID = rid
+	}
+
+	um := asMap(resp["usageMetadata"])
+	if um == nil {
+		um = asMap(resp["usage_metadata"])
+	}
+	if um != nil {
+		pTok := asPositiveInt(um["promptTokenCount"])
+		if pTok == 0 {
+			pTok = asPositiveInt(um["prompt_token_count"])
+		}
+		cTok := asPositiveInt(um["cachedContentTokenCount"])
+		if cTok == 0 {
+			cTok = asPositiveInt(um["cached_content_token_count"])
+		}
+		oTok := asPositiveInt(um["candidatesTokenCount"])
+		if oTok == 0 {
+			oTok = asPositiveInt(um["candidates_token_count"])
+		}
+		tTok := asPositiveInt(um["thoughtsTokenCount"])
+		if tTok == 0 {
+			tTok = asPositiveInt(um["thoughts_token_count"])
+		}
+		if pTok > e.Usage.PromptTokens {
+			e.Usage.PromptTokens = pTok
+		}
+		if cTok > e.Usage.CachedTokens {
+			e.Usage.CachedTokens = cTok
+		}
+		if oTok > e.Usage.CandidatesTokens {
+			e.Usage.CandidatesTokens = oTok
+		}
+		if tTok > e.Usage.ThoughtsTokens {
+			e.Usage.ThoughtsTokens = tTok
+		}
+		if pTok > 0 || cTok > 0 || oTok > 0 || tTok > 0 {
+			e.Usage.Found = true
+		}
+	}
+
+	cands := asSlice(resp["candidates"])
+	if len(cands) == 0 {
+		return obj, false
+	}
+	cand := asMap(cands[0])
+	if cand == nil {
+		return obj, false
+	}
+	finishReason := asString(cand["finishReason"])
+	if finishReason != "" {
+		e.LastFinishReason = finishReason
+	}
+	contentMap := asMap(cand["content"])
+	parts := asSlice(contentMap["parts"])
+	if parts == nil {
+		return obj, false
+	}
+
+	outParts := make([]any, 0, len(parts))
+	triggerCutNow := false
+
+	for pIdx, rawPart := range parts {
+		part := asMap(rawPart)
+		if part == nil {
+			continue
+		}
+		hasLaterRealNativeFC := false
+		for _, laterRaw := range parts[pIdx+1:] {
+			if lfc := asMap(asMap(laterRaw)["functionCall"]); lfc != nil && asString(lfc["name"]) != TurnCommitToolName {
+				hasLaterRealNativeFC = true
+				break
+			}
+		}
+
+		if isThought, _ := part["thought"].(bool); isThought {
+			if !e.TagFound {
+				if txt, ok := part["text"].(string); ok {
+					e.ThoughtCharsEmitted += len(txt)
+				}
+				outParts = append(outParts, part)
+			}
+			continue
+		}
+
+		if fc := asMap(part["functionCall"]); fc != nil {
+			if asString(fc["name"]) == TurnCommitToolName {
+				padStr := asString(asMap(fc["args"])["pad"])
+				e.PadCharsSeen += len(padStr)
+				if b, err := marshalNoEscapeHTML(part); err == nil {
+					e.BytesStripped += int64(len(b))
+				}
+				e.TagFound = true
+				if !e.CutTriggered && (e.NativeFunctionCalls > 0 || e.TextCharsEmitted > 0 || e.ThoughtCharsEmitted > 0) {
+					e.CutTriggered = true
+					e.CutReason = "native_turn_commit_cut"
+					triggerCutNow = true
+					break
+				}
+				continue
+			}
+			e.NativeFunctionCalls++
+			outParts = append(outParts, part)
+			continue
+		}
+
+		if txt, hasTxt := part["text"].(string); hasTxt {
+			e.RecentTextTail += txt
+			if len(e.RecentTextTail) > 160 {
+				e.RecentTextTail = e.RecentTextTail[len(e.RecentTextTail)-160:]
+			}
+			e.textBuf += txt
+			if e.drainTextBuffer(&outParts, hasLaterRealNativeFC) {
+				triggerCutNow = true
+				break
+			}
+			continue
+		}
+
+		if !e.TagFound {
+			outParts = append(outParts, part)
+		}
+	}
+
+	if !triggerCutNow && e.TagFound && e.tryTriggerCut(false) {
+		triggerCutNow = true
+	}
+
+	if finishReason != "" && !e.TagFound && !triggerCutNow && len(e.textBuf) > 0 {
+		if e.inCallBlock {
+			isJSONFallback := e.activeCallKind == "json_fence"
+			scan := ScanBalancedJSONValue(e.textBuf, 0)
+			var parsed ParsedToolCallsResult
+			if scan.Status == "complete" {
+				parsed = ParseToolCallsFromJSON(e.textBuf[scan.JSONStart:scan.JSONEnd], e.AllowedToolNames, e.ToolSchemaIndex, isJSONFallback)
+			}
+			if len(parsed.Calls) > 0 {
+				e.SynthesizedToolCalls += len(parsed.Calls)
+				e.ArgsCoerced += parsed.CoercedCount
+				if parsed.Repaired {
+					e.JSONRepaired++
+				}
+				for _, fc := range parsed.Calls {
+					outParts = append(outParts, map[string]any{
+						"functionCall": map[string]any{"id": fc.ID, "name": fc.Name, "args": fc.Args},
+					})
+				}
+			} else {
+				rem := e.activeOpenToken() + e.textBuf
+				e.TextCharsEmitted += len(rem)
+				outParts = append(outParts, map[string]any{"text": rem})
+			}
+			e.textBuf = ""
+			e.inCallBlock = false
+			e.activeCallKind = ""
+		} else {
+			rem := e.textBuf
+			e.textBuf = ""
+			e.TextCharsEmitted += len(rem)
+			outParts = append(outParts, map[string]any{"text": rem})
+		}
+	}
+
+	if len(outParts) == 0 && finishReason == "" && !triggerCutNow {
+		return nil, false
+	}
+	if len(outParts) == 0 && triggerCutNow {
+		return nil, true
+	}
+
+	outCand := make(map[string]any, len(cand))
+	for k, v := range cand {
+		outCand[k] = v
+	}
+	outContent := map[string]any{"role": "model"}
+	for k, v := range contentMap {
+		outContent[k] = v
+	}
+	if len(outParts) > 0 {
+		outContent["parts"] = outParts
+	} else {
+		outContent["parts"] = []any{map[string]any{"text": ""}}
+	}
+	outCand["content"] = outContent
+
+	outResp := make(map[string]any, len(resp))
+	for k, v := range resp {
+		outResp[k] = v
+	}
+	outResp["candidates"] = []any{outCand}
+
+	if isWrapped {
+		outEvt := make(map[string]any, len(obj))
+		for k, v := range obj {
+			outEvt[k] = v
+		}
+		outEvt["response"] = outResp
+		return outEvt, triggerCutNow
+	}
+	return outResp, triggerCutNow
+}
+
+// Feed ingests a decoded UTF-8 SSE chunk and returns downstream SSE text plus any immediate cut signal.
+func (e *CCPASSECutEngine) Feed(chunkStr string) SSEFeedResult {
+	if e.CutTriggered {
+		e.BytesStripped += int64(len(chunkStr))
+		return SSEFeedResult{CutReason: e.CutReason}
+	}
+
+	e.lineBuf += chunkStr
+	rawLines := strings.Split(strings.ReplaceAll(e.lineBuf, "\r\n", "\n"), "\n")
+	e.lineBuf = rawLines[len(rawLines)-1]
+	lines := rawLines[:len(rawLines)-1]
+
+	var downstream strings.Builder
+	shouldCutNow := false
+
+	for _, line := range lines {
+		if e.CutTriggered {
+			e.BytesStripped += int64(len(line))
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		raw := strings.TrimSpace(line[5:])
+		if raw == "" {
+			continue
+		}
+		if raw == "[DONE]" {
+			downstream.WriteString("data: [DONE]\n\n")
+			continue
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil || parsed == nil {
+			downstream.WriteString(line + "\n\n")
+			continue
+		}
+		outEvent, triggerCutNow := e.processSSEEventObject(parsed)
+		if outEvent != nil {
+			if b, err := marshalNoEscapeHTML(outEvent); err == nil {
+				downstream.WriteString("data: " + string(b) + "\n\n")
+			}
+		}
+		if triggerCutNow {
+			downstream.WriteString(e.buildSyntheticStopEvent())
+			shouldCutNow = true
+			break
+		}
+	}
+
+	reason := ""
+	if shouldCutNow {
+		reason = e.CutReason
+	}
+	return SSEFeedResult{
+		Downstream: downstream.String(),
+		ShouldCut:  shouldCutNow,
+		CutReason:  reason,
+	}
+}
+
+// Flush drains any trailing buffered line or held-back text prefix on natural EOF.
+func (e *CCPASSECutEngine) Flush() string {
+	if e.CutTriggered {
+		return ""
+	}
+	var out strings.Builder
+	if strings.HasPrefix(strings.TrimSpace(e.lineBuf), "data:") {
+		res := e.Feed("\n")
+		out.WriteString(res.Downstream)
+		if res.ShouldCut {
+			return out.String()
+		}
+	}
+	if len(e.textBuf) > 0 && !e.TagFound {
+		remaining := e.textBuf
+		if e.inCallBlock {
+			remaining = e.activeOpenToken() + e.textBuf
+		}
+		e.textBuf = ""
+		e.inCallBlock = false
+		e.activeCallKind = ""
+		e.TextCharsEmitted += len(remaining)
+		inner := map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"role":  "model",
+						"parts": []any{map[string]any{"text": remaining}},
+					},
+					"index": 0,
+				},
+			},
+		}
+		var payload any = inner
+		if e.wrappedResponse {
+			payload = map[string]any{"response": inner}
+		}
+		if b, err := marshalNoEscapeHTML(payload); err == nil {
+			out.WriteString("data: " + string(b) + "\n\n")
+		}
+	}
+	return out.String()
+}
+
+// AggregateSSETranscriptToJSONResponse merges an early-cut SSE transcript into a single synchronous GenerateContentResponse JSON object.
+func AggregateSSETranscriptToJSONResponse(sseBodyText string, fallbackModel string) map[string]any {
+	lines := strings.Split(strings.ReplaceAll(sseBodyText, "\r\n", "\n"), "\n")
+	var mergedParts []map[string]any
+	wrappedResponse := true
+	modelVersion := fallbackModel
+	responseID := ""
+	traceID := ""
+	finishReason := "STOP"
+	var usageMetadata map[string]any
+
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		raw := strings.TrimSpace(line[5:])
+		if raw == "" || raw == "[DONE]" {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(raw), &obj) != nil || obj == nil {
+			continue
+		}
+		resp := asMap(obj["response"])
+		isWrapped := resp != nil
+		wrappedResponse = isWrapped
+		if tr := asString(obj["traceId"]); tr != "" {
+			traceID = tr
+		}
+		if !isWrapped {
+			resp = obj
+		}
+		if mv := asString(resp["modelVersion"]); mv != "" {
+			modelVersion = mv
+		}
+		if rid := asString(resp["responseId"]); rid != "" {
+			responseID = rid
+		}
+		if um := asMap(resp["usageMetadata"]); um != nil {
+			usageMetadata = um
+		}
+		cands := asSlice(resp["candidates"])
+		if len(cands) == 0 {
+			continue
+		}
+		cand := asMap(cands[0])
+		if fr := asString(cand["finishReason"]); fr != "" {
+			finishReason = fr
+		}
+		parts := asSlice(asMap(cand["content"])["parts"])
+		for _, rp := range parts {
+			part := asMap(rp)
+			if part == nil {
+				continue
+			}
+			isThought, _ := part["thought"].(bool)
+			txt, hasTxt := part["text"].(string)
+			if !isThought && part["functionCall"] == nil && hasTxt && len(txt) == 0 && len(part) == 1 {
+				continue
+			}
+			if len(mergedParts) > 0 {
+				prev := mergedParts[len(mergedParts)-1]
+				prevThought, _ := prev["thought"].(bool)
+				if isThought && prevThought {
+					if hasTxt && len(txt) > 0 {
+						prev["text"] = asString(prev["text"]) + txt
+					}
+					if sig := asString(part["thoughtSignature"]); sig != "" {
+						prev["thoughtSignature"] = sig
+					}
+					continue
+				}
+				if !isThought && !prevThought && part["functionCall"] == nil && prev["functionCall"] == nil &&
+					hasTxt && asString(part["thoughtSignature"]) == "" {
+					if prevTxt, okP := prev["text"].(string); okP {
+						prev["text"] = prevTxt + txt
+						continue
+					}
+				}
+			}
+			cloned := deepCloneEnvelopeMap(part)
+			if isThought {
+				if _, okT := cloned["text"].(string); !okT {
+					cloned["text"] = ""
+				}
+			}
+			mergedParts = append(mergedParts, cloned)
+		}
+	}
+
+	partsAny := make([]any, 0, max(1, len(mergedParts)))
+	for _, mp := range mergedParts {
+		isTh, _ := mp["thought"].(bool)
+		if !isTh && mp["functionCall"] == nil {
+			if txt, okT := mp["text"].(string); okT {
+				mp["text"] = strings.TrimRight(txt, " \t\r\n")
+			}
+		}
+		partsAny = append(partsAny, mp)
+	}
+	if len(partsAny) == 0 {
+		partsAny = append(partsAny, map[string]any{"text": ""})
+	}
+
+	inner := map[string]any{
+		"candidates": []any{
+			map[string]any{
+				"content": map[string]any{
+					"role":  "model",
+					"parts": partsAny,
+				},
+				"finishReason": finishReason,
+				"index":        0,
+			},
+		},
+	}
+	if modelVersion != "" {
+		inner["modelVersion"] = modelVersion
+	}
+	if responseID != "" {
+		inner["responseId"] = responseID
+	}
+	if usageMetadata != nil {
+		inner["usageMetadata"] = usageMetadata
+	}
+	if wrappedResponse {
+		out := map[string]any{"response": inner}
+		if traceID != "" {
+			out["traceId"] = traceID
+		}
+		return out
+	}
+	return inner
+}

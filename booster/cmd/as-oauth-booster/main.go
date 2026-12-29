@@ -512,7 +512,9 @@ func main() {
 		IdleGate:       idleGate,
 		Health:         healthMon,
 		TimelineDirs:   timelineDirs,
-		ProxyStatePath: filepath.Join(*repoRoot, "logs", "proxy_active_target.json"),
+		ProxyStatePath:        filepath.Join(*repoRoot, "logs", "proxy_active_target.json"),
+		EnableNativeClaudeCut: true,
+		NativeClaudeLogsDir:   logsDir,
 		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 			return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
 		},
@@ -586,6 +588,7 @@ func main() {
 	appSrv.SetBrowserScanner(browserScanner)
 	appSrv.SetUISync(uiSyncHub, uiBridgeMgr)
 	appSrv.SetCloudCodeProxy(ccpaProxy)
+	appSrv.SetLogsDir(logsDir)
 	appSrv.SetAutostartManager(autostartMgr)
 	appSrv.SetCreditsQuerier(idlegate.QueryDefaultUserStatusSummary)
 

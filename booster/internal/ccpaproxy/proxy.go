@@ -76,6 +76,8 @@ type Config struct {
 	ClaudeRelayURLs []string
 	// DisableDefaultClaudeRelay disables automatic loopback discovery on 127.0.0.1:18995 / 127.0.0.1:18991.
 	DisableDefaultClaudeRelay bool
+	// NativeClaude optionally attaches the built-in Pure-Go Claude Zero-Quota Engine v4.3.
+	NativeClaude *NativeClaudeEngine
 }
 
 // Stats exposes live per-step proxy telemetry for /api/status observability and BypassQuota Co-op v4.2 negotiation.
@@ -132,6 +134,7 @@ type Proxy struct {
 	relayCachedBase   string
 	relayCachedMount  string
 	relayCheckedAt    time.Time
+	nativeClaude      *NativeClaudeEngine
 }
 
 // New constructs a loopback CCPA reverse proxy ready to mount on the daemon HTTP mux.
@@ -185,6 +188,7 @@ func New(cfg Config) *Proxy {
 			Transport: healthTr,
 			Timeout:   claudeRelayHealthTimeout,
 		},
+		nativeClaude: cfg.NativeClaude,
 	}
 	if cfg.OnStepIdle != nil {
 		p.SetOnStepIdle(cfg.OnStepIdle)
@@ -541,27 +545,46 @@ func (p *Proxy) invalidateClaudeRelayCache(failedBase string) {
 	p.relayMu.Unlock()
 }
 
-// IsClaudeRelayActive reports whether a verified BypassQuota Relay instance is reachable for Co-op chaining.
-func (p *Proxy) IsClaudeRelayActive() bool {
-	base, _ := p.resolveClaudeRelay(false)
-	return base != ""
+// NativeClaudeEngine returns the attached built-in Claude Zero-Quota Engine, or nil when not configured.
+func (p *Proxy) NativeClaudeEngine() *NativeClaudeEngine {
+	if p == nil {
+		return nil
+	}
+	return p.nativeClaude
 }
 
-// ActiveClaudeRelayEndpoint returns the full SetCloudCodeURL-compatible mount endpoint (e.g. "http://127.0.0.1:18995/cloudcode-pa")
-// of the live BypassQuota Relay if active, or "" when offline.
+// IsClaudeRelayActive reports whether either an external BypassQuota Relay instance is reachable OR the built-in Native Claude Zero-Quota Engine is active.
+func (p *Proxy) IsClaudeRelayActive() bool {
+	if p == nil {
+		return false
+	}
+	if base, _ := p.resolveClaudeRelay(false); base != "" {
+		return true
+	}
+	return p.nativeClaude != nil && p.nativeClaude.IsActive()
+}
+
+// ActiveClaudeRelayEndpoint returns the active external Co-op Relay mount endpoint (e.g. "http://127.0.0.1:18995/cloudcode-pa"),
+// or "builtin://native-zero-quota-v4.3" when the built-in native engine is active, or "" when inactive.
 func (p *Proxy) ActiveClaudeRelayEndpoint() string {
-	base, mount := p.resolveClaudeRelay(false)
-	if base == "" {
+	if p == nil {
 		return ""
 	}
-	if mount == "" {
-		mount = DefaultMountPrefix
+	base, mount := p.resolveClaudeRelay(false)
+	if base != "" {
+		if mount == "" {
+			mount = DefaultMountPrefix
+		}
+		return base + mount
 	}
-	return base + mount
+	if p.nativeClaude != nil && p.nativeClaude.IsActive() {
+		return "builtin://native-zero-quota-v4.3"
+	}
+	return ""
 }
 
 // ProbeActiveClaudeRelayEndpoint performs an uncached live /healthz loopback verification and returns
-// the full SetCloudCodeURL-compatible mount endpoint of BypassQuota Relay if live right now, or "" when offline.
+// ONLY an external HTTP(S) SetCloudCodeURL-compatible mount endpoint of BypassQuota Relay if live right now, or "" when offline.
 func (p *Proxy) ProbeActiveClaudeRelayEndpoint() string {
 	base, mount := p.resolveClaudeRelay(true)
 	if base == "" {
@@ -1196,7 +1219,177 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		relayBase := ""
 		if eligibleForClaudeRelay {
-			relayBase = p.ActiveClaudeRelayEndpoint()
+			if base, mount := p.resolveClaudeRelay(false); base != "" {
+				if mount == "" {
+					mount = DefaultMountPrefix
+				}
+				relayBase = base + mount
+			}
+		}
+
+		// Built-in Native Go Claude Zero-Quota Engine path (active when no external HTTP relay overrides it):
+		if eligibleForClaudeRelay && relayBase == "" && p.nativeClaude != nil && p.nativeClaude.IsEnabled() {
+			plainStepBody := bodyToSend
+			plainOk := true
+			if sendGzip {
+				zr, zErr := gzip.NewReader(bytes.NewReader(bodyToSend))
+				if zErr != nil {
+					plainOk = false
+				} else {
+					dec, rErr := io.ReadAll(io.LimitReader(zr, maxBufferedRequestBytes))
+					_ = zr.Close()
+					if rErr != nil {
+						plainOk = false
+					} else {
+						plainStepBody = dec
+					}
+				}
+			}
+			if plainOk {
+				isSyncClaudePath := !strings.Contains(subPath, ":streamGenerateContent") && strings.Contains(subPath, ":generateContent")
+				nativeOut := p.nativeClaude.HandleClaudeGeneration(w, ClaudeStepRequest{
+					IncomingReq:  r,
+					SubPath:      subPath,
+					RawQuery:     r.URL.RawQuery,
+					IsSyncPath:   isSyncClaudePath,
+					PlainBody:    plainStepBody,
+					AuthHeader:   authHeader,
+					AccountEmail: curTarget.Email,
+					PrimaryEmail: primaryEmail,
+					Offloaded:    isOffloaded,
+				})
+				if nativeOut.Handled {
+					finalStatusCode = nativeOut.StatusCode
+					if finalStatusCode == 0 {
+						finalStatusCode = http.StatusOK
+					}
+					p.forwardedSteps.Add(1)
+					if p.nativeClaude.IsActive() {
+						p.relayChainedSteps.Add(1)
+					}
+					if isGeneration && isOffloaded {
+						p.claudeOffloadedSteps.Add(1)
+					}
+					return
+				}
+				if nativeOut.PreStreamErrorResp != nil {
+					// Pre-stream HTTP error (401/403/404/429/Error 2008/400 context overflow): feed directly into Proxy's failover & rescue pipeline below!
+					upResp := nativeOut.PreStreamErrorResp
+					if isGeneration && contextOverflowRetries < 2 && attempt+1 < MaxFailoverAttempts && r.Context().Err() == nil && isContextOverflowResponse(upResp) {
+						contextOverflowRetries++
+						ratio := 0.42
+						if contextOverflowRetries >= 2 {
+							ratio = 0.18
+						}
+						if compBody, compGzip, okComp := CompactEnvelopeForContextOverflow(workingOrigBody, workingOrigIsGzip, ratio, contextOverflowRetries >= 2); okComp {
+							_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+							_ = upResp.Body.Close()
+							workingOrigBody = compBody
+							workingOrigIsGzip = compGzip
+							p.failoverRescues.Add(1)
+							continue
+						}
+					}
+					if hasTarget && attempt+1 < MaxFailoverAttempts {
+						if upResp.StatusCode == http.StatusUnauthorized {
+							if !refreshedCurrentOnce && p.refreshAccount != nil && curTarget.Email != "" {
+								refreshedCurrentOnce = true
+								if refreshed, rErr := p.refreshAccount(r.Context(), curTarget.Email, true); rErr == nil && strings.TrimSpace(refreshed.AccessToken) != "" {
+									_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+									_ = upResp.Body.Close()
+									if strings.TrimSpace(refreshed.ProjectID) == "" {
+										refreshed.ProjectID = curTarget.ProjectID
+									}
+									curTarget = refreshed
+									setTarget(curTarget)
+									continue
+								}
+							}
+							if failoverFn != nil && curTarget.Email != "" {
+								if nextAcc, ok := failoverFn(r.Context(), curTarget.Email, http.StatusUnauthorized, withModelReason("auth_unauthorized")); ok && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
+									_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+									_ = upResp.Body.Close()
+									triedFailoverEmails[strings.ToLower(nextAcc.Email)] = true
+									curTarget = prepare(r.Context(), nextAcc)
+									setTarget(curTarget)
+									refreshedCurrentOnce = false
+									retriedSuppressCreditsSameAcc = false
+									retriedFallbackProject403 = false
+									p.failoverRescues.Add(1)
+									continue
+								}
+							}
+						} else {
+							isCredits2008 := false
+							var errSample []byte
+							if upResp.StatusCode == http.StatusBadRequest || upResp.StatusCode == http.StatusPaymentRequired || upResp.StatusCode == http.StatusForbidden || upResp.StatusCode == http.StatusTooManyRequests {
+								errSample, _ = peekResponseBody(upResp, 16*1024)
+								isCredits2008 = isInsufficientAICreditsErrorPayload(upResp.StatusCode, errSample)
+							}
+							if upResp.StatusCode == http.StatusForbidden &&
+								!retriedFallbackProject403 &&
+								p.resolveProject != nil &&
+								strings.TrimSpace(curTarget.AccessToken) != "" &&
+								(strings.TrimSpace(curTarget.ProjectID) == "" || strings.EqualFold(strings.TrimSpace(curTarget.ProjectID), "aicode-consumers")) &&
+								bytes.Contains(bytes.ToLower(errSample), []byte("do not have a valid license")) {
+								retriedFallbackProject403 = true
+								if freshProj, pErr := p.resolveProject(r.Context(), curTarget.Email, curTarget.AccessToken); pErr == nil {
+									freshProj = strings.TrimSpace(freshProj)
+									if freshProj != "" && !strings.EqualFold(freshProj, "aicode-consumers") {
+										_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+										_ = upResp.Body.Close()
+										curTarget.ProjectID = freshProj
+										setTarget(curTarget)
+										p.failoverRescues.Add(1)
+										continue
+									}
+								}
+							}
+							if isCredits2008 && !curTarget.SuppressAICredits && !retriedSuppressCreditsSameAcc {
+								retriedSuppressCreditsSameAcc = true
+								_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+								_ = upResp.Body.Close()
+								curTarget.SuppressAICredits = true
+								setTarget(curTarget)
+								p.failoverRescues.Add(1)
+								continue
+							}
+							shouldFailover := upResp.StatusCode == http.StatusTooManyRequests ||
+								upResp.StatusCode == http.StatusForbidden ||
+								(upResp.StatusCode == http.StatusNotFound && isGeneration && reqModelID != "") ||
+								isCredits2008
+							if shouldFailover && failoverFn != nil && curTarget.Email != "" {
+								failStatus := upResp.StatusCode
+								failReason := withModelReason("quota_429")
+								if isCredits2008 {
+									failStatus = http.StatusTooManyRequests
+									failReason = withModelReason("credits_2008")
+								} else if upResp.StatusCode == http.StatusForbidden {
+									failReason = withModelReason("forbidden_403")
+								} else if upResp.StatusCode == http.StatusNotFound {
+									failReason = withModelReason("model_404")
+								}
+								if nextAcc, ok := failoverFn(r.Context(), curTarget.Email, failStatus, failReason); ok && !triedFailoverEmails[strings.ToLower(nextAcc.Email)] {
+									_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+									_ = upResp.Body.Close()
+									triedFailoverEmails[strings.ToLower(nextAcc.Email)] = true
+									curTarget = prepare(r.Context(), nextAcc)
+									setTarget(curTarget)
+									refreshedCurrentOnce = false
+									retriedSuppressCreditsSameAcc = false
+									retriedFallbackProject403 = false
+									p.failoverRescues.Add(1)
+									continue
+								}
+							}
+						}
+					}
+					resp = upResp
+					usedRelayFinal = p.nativeClaude.IsActive()
+					usedOffloadedFinal = isGeneration && isOffloaded
+					break
+				}
+			}
 		}
 
 		buildUpReqForBase := func(baseURL string, viaRelay bool) (*http.Request, error) {

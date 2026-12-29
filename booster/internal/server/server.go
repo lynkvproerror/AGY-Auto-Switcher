@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -50,6 +51,7 @@ type Server struct {
 	uiBridgeMgr       *uisync.BridgeManager
 	uiActivatePending atomic.Bool
 	cloudCodeProxy    *ccpaproxy.Proxy
+	logsDir           string
 	autostartMgr      *autostart.Manager
 	systrayCtrl       systray.Controller
 	creditsQuerier    func() *idlegate.UserQuotaCreditsSummary
@@ -111,6 +113,11 @@ func (s *Server) SetUISync(hub *uisync.Hub, mgr *uisync.BridgeManager) {
 // SetCloudCodeProxy mounts the local loopback CCPA per-step account proxy at /cloudcode-pa/.
 func (s *Server) SetCloudCodeProxy(p *ccpaproxy.Proxy) {
 	s.cloudCodeProxy = p
+}
+
+// SetLogsDir configures the daemon logs directory so `/api/claude-relay/diagnostics` can inspect daemon lifecycle logs alongside Claude engine logs.
+func (s *Server) SetLogsDir(dir string) {
+	s.logsDir = strings.TrimSpace(dir)
 }
 
 // SetAutostartManager attaches the Windows Startup manager for live Control Center toggling.
@@ -376,6 +383,23 @@ func (s *Server) Handler() http.Handler {
 			aSt := s.autostartMgr.Status()
 			autostartInfo = &aSt
 		}
+		var claudeRelaySummary any
+		if s.cloudCodeProxy != nil {
+			if nc := s.cloudCodeProxy.NativeClaudeEngine(); nc != nil {
+				snap := nc.SnapshotState()
+				claudeRelaySummary = map[string]any{
+					"enabled":              snap.Enabled,
+					"active":               snap.Active,
+					"version":              snap.Version,
+					"tool_mode":            snap.Config.ToolMode,
+					"cuts_total":           snap.Stats.ClaudeCutsTotal,
+					"streams_total":        snap.Stats.ClaudeStreamsTotal,
+					"lifetime_cuts_total":  snap.Lifetime.ClaudeCutsTotal,
+					"in_flight_count":      len(snap.InFlightStreams),
+					"safety_circuit_count": snap.SafetyCircuitCount,
+				}
+			}
+		}
 		systrayInfo := querySystrayStatusBounded(s.systrayCtrl, 350*time.Millisecond)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"store_dirs":      overview.StoreDirs,
@@ -394,6 +418,7 @@ func (s *Server) Handler() http.Handler {
 			"ui_sync":         uiSyncInfo,
 			"autostart":       autostartInfo,
 			"systray":         systrayInfo,
+			"claude_relay":    claudeRelaySummary,
 		})
 	})
 
@@ -465,6 +490,148 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, st)
+	})
+
+	getNativeClaude := func() *ccpaproxy.NativeClaudeEngine {
+		if s.cloudCodeProxy == nil {
+			return nil
+		}
+		return s.cloudCodeProxy.NativeClaudeEngine()
+	}
+
+	mux.HandleFunc("/api/claude-relay/state", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		nc := getNativeClaude()
+		if nc == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":           false,
+				"enabled":      false,
+				"active":       false,
+				"endpointMode": "unavailable",
+			})
+			return
+		}
+		snap := nc.SnapshotState()
+		extEndpoint := ""
+		if s.cloudCodeProxy != nil {
+			extEndpoint = s.cloudCodeProxy.ProbeActiveClaudeRelayEndpoint()
+		}
+		var switchEvents []switcher.SwitchEvent
+		activeEmail := ""
+		claudeSlotEmail := ""
+		if s.switcherEngine != nil {
+			swSt := s.switcherEngine.Status()
+			switchEvents = swSt.Events
+			activeEmail = swSt.ActiveEmail
+			claudeSlotEmail = swSt.ProxyStats.Claude3PTargetEmail
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                  snap.OK,
+			"version":             snap.Version,
+			"enabled":             snap.Enabled,
+			"active":              snap.Active,
+			"endpointMode":        snap.EndpointMode,
+			"externalCoopUrl":     extEndpoint,
+			"activeEmail":         activeEmail,
+			"claudeSlotEmail":     claudeSlotEmail,
+			"config":              snap.Config,
+			"stats":               snap.Stats,
+			"lifetime":            snap.Lifetime,
+			"h2Pool":              snap.H2Pool,
+			"optimizer":           snap.Optimizer,
+			"inFlightStreams":     snap.InFlightStreams,
+			"safetyCircuitCount":  snap.SafetyCircuitCount,
+			"safetyCircuits":      snap.SafetyCircuits,
+			"switcherEvents":      switchEvents,
+		})
+	})
+
+	mux.HandleFunc("/api/claude-relay/config", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		nc := getNativeClaude()
+		if nc == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "Native Claude Engine chưa được gắn vào Proxy"})
+			return
+		}
+		var patch ccpaproxy.ClaudeConfigPatch
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "JSON không hợp lệ"})
+			return
+		}
+		updated := nc.UpdateConfig(patch)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"enabled": updated.Enabled,
+			"config":  updated,
+		})
+	})
+
+	mux.HandleFunc("/api/claude-relay/diagnostics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var daemonLogs []string
+		if s.logsDir != "" {
+			daemonLogs = ccpaproxy.ReadRecentLogLines(filepath.Join(s.logsDir, "daemon_lifecycle.log"), 100)
+			if len(daemonLogs) == 0 {
+				daemonLogs = ccpaproxy.ReadRecentLogLines(filepath.Join(s.logsDir, "daemon.log"), 100)
+			}
+		}
+		if daemonLogs == nil {
+			daemonLogs = []string{}
+		}
+		nc := getNativeClaude()
+		if nc == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":               false,
+				"recentClaudeLogs": []string{},
+				"recentDaemonLogs": daemonLogs,
+			})
+			return
+		}
+		diag := nc.SnapshotDiagnostics()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"version":          diag.Version,
+			"recentClaudeLogs": diag.RecentClaudeLogs,
+			"recentDaemonLogs": daemonLogs,
+			"lastNonCutDiag":   diag.LastNonCutDiag,
+			"lastSafetyDiag":   diag.LastSafetyDiag,
+			"h2Pool":           diag.H2Pool,
+			"optimizer":        diag.Optimizer,
+		})
+	})
+
+	mux.HandleFunc("/api/claude-relay/clear-safety", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if nc := getNativeClaude(); nc != nil {
+			nc.ClearSafetyCircuits()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "safetyCircuitCount": 0})
+	})
+
+	mux.HandleFunc("/api/claude-relay/reset-stats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if nc := getNativeClaude(); nc != nil {
+			nc.ResetSessionStats()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
 	mux.HandleFunc("/api/switcher/config", func(w http.ResponseWriter, r *http.Request) {

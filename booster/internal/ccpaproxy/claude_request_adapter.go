@@ -49,6 +49,31 @@ func NormalizeClaudeToolMode(raw string) string {
 	return DefaultToolMode
 }
 
+// IsGeminiZeroQuotaEligibleModel reports whether modelID is a conversational/agentic Google Gemini or Orchestrator model
+// eligible for HTTP/2 `RST_STREAM(CANCEL=0x8)` Zero-Quota cutting, excluding image generation and tab autocomplete models.
+func IsGeminiZeroQuotaEligibleModel(modelID string) bool {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	if low == "" || IsAnthropicClaudeModel(low) {
+		return false
+	}
+	if strings.HasPrefix(low, "tab_") ||
+		strings.Contains(low, "tab_jump") ||
+		strings.Contains(low, "image") ||
+		strings.Contains(low, "banana") ||
+		strings.Contains(low, "embedding") ||
+		strings.Contains(low, "tts") ||
+		strings.Contains(low, "veo") ||
+		strings.Contains(low, "imagen") {
+		return false
+	}
+	return strings.Contains(low, "gemini") ||
+		strings.Contains(low, "orchestrator") ||
+		strings.Contains(low, "carbon") ||
+		strings.Contains(low, "neon") ||
+		strings.Contains(low, "helium") ||
+		strings.Contains(low, "hydrogen")
+}
+
 func deepCloneEnvelopeMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
@@ -192,7 +217,15 @@ func EnsureClaudeGenerationHeadroom(reqObj map[string]any, modelID string) bool 
 		strings.Contains(lowModel, "4_6")
 
 	minFloor := 4096
-	if modelImpliesThinking {
+	if IsGeminiZeroQuotaEligibleModel(lowModel) {
+		minFloor = thinkingBudget + 16384
+		if minFloor < 32768 {
+			minFloor = 32768
+		}
+		if minFloor > 65536 {
+			minFloor = 65536
+		}
+	} else if modelImpliesThinking {
 		minFloor = thinkingBudget + 4096
 		if minFloor < 8192 {
 			minFloor = 8192
@@ -447,6 +480,22 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 		newMsg["role"] = role
 		newMsg["parts"] = cleanParts
 		normalized = append(normalized, newMsg)
+	}
+
+	// Guard against CCPA HTTP 400 "Requests ending with a model turn are not supported."
+	// when a trailing user message consisted solely of a scrubbed Stop-hook <SYSTEM_MESSAGE> or empty retry part.
+	if len(normalized) == 0 && len(contents) > 0 {
+		normalized = append(normalized, map[string]any{
+			"role":  "user",
+			"parts": []any{map[string]any{"text": "Continue with the current task."}},
+		})
+	} else if len(normalized) > 0 {
+		if lastMap := asMap(normalized[len(normalized)-1]); lastMap != nil && asString(lastMap["role"]) == "model" {
+			normalized = append(normalized, map[string]any{
+				"role":  "user",
+				"parts": []any{map[string]any{"text": "Continue with the current task."}},
+			})
+		}
 	}
 
 	return normalized
@@ -824,6 +873,8 @@ type AdaptOptions struct {
 	CallOpenTag             string
 	CallCloseTag            string
 	AppendixWords           int
+	GeminiAppendixWords     int
+	AllowGemini             bool
 	ToolMode                string
 	SanitizeSystemForClaude bool
 	RecencyAnchorEnabled    bool
@@ -853,20 +904,27 @@ type AdaptResult struct {
 	HeadroomAdjusted       bool
 }
 
-// AdaptCCPARequest adapts a Claude CCPA request envelope according to the selected Zero-Quota Engine mode.
+// AdaptCCPARequest adapts a Claude or Gemini CCPA request envelope according to the selected Zero-Quota Engine mode.
 func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 	endTag := opts.EndTag
 	if endTag == "" {
 		endTag = DefaultEndTag
 	}
-	appendixWords := opts.AppendixWords
-	if appendixWords < 100 {
-		appendixWords = DefaultAppendixWords
-	}
 	toolMode := NormalizeClaudeToolMode(opts.ToolMode)
 	modelID := asString(envelope["model"])
-	if len(envelope) == 0 || !IsAnthropicClaudeModel(modelID) {
+	isClaude := IsAnthropicClaudeModel(modelID)
+	isGemini := !isClaude && opts.AllowGemini && IsGeminiZeroQuotaEligibleModel(modelID)
+	if len(envelope) == 0 || (!isClaude && !isGemini) {
 		return AdaptResult{Body: envelope}
+	}
+	appendixWords := opts.AppendixWords
+	if isGemini {
+		appendixWords = opts.GeminiAppendixWords
+		if appendixWords < 600 {
+			appendixWords = DefaultGeminiAppendixWords
+		}
+	} else if appendixWords < 100 {
+		appendixWords = DefaultAppendixWords
 	}
 
 	cloned := deepCloneEnvelopeMap(envelope)
@@ -892,7 +950,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 	nativeToolPad := hasTools && toolMode == "native_tool_pad"
 
 	if toolMode == "raw_passthrough" {
-		if opts.SanitizeSystemForClaude {
+		if isClaude && opts.SanitizeSystemForClaude {
 			san, reasons := SanitizeClaudeSystemInstruction(targetReq)
 			sysPinned := false
 			if opts.ContextOptimizer != nil && opts.PrefixFreezeEnabled && opts.SessionKey != "" {
@@ -938,20 +996,24 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 
 	var san bool
 	var reasons []string
-	if opts.SanitizeSystemForClaude {
+	if isClaude && opts.SanitizeSystemForClaude {
 		san, reasons = SanitizeClaudeSystemInstruction(targetReq)
 	}
 
 	sysPinned := false
 	if opts.ContextOptimizer != nil && opts.PrefixFreezeEnabled && opts.SessionKey != "" {
 		sanBit := 0
-		if opts.SanitizeSystemForClaude {
+		if isClaude && opts.SanitizeSystemForClaude {
 			sanBit = 1
+		}
+		fam := "claude"
+		if isGemini {
+			fam = "gemini"
 		}
 		sysPinned = opts.ContextOptimizer.StabilizeSystemInstruction(
 			targetReq,
 			opts.SessionKey,
-			fmt.Sprintf("%s|san:%d", toolMode, sanBit),
+			fmt.Sprintf("%s|%s|san:%d", fam, toolMode, sanBit),
 		)
 	}
 
@@ -966,11 +1028,13 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 		targetReq["contents"] = SanitizeClaudeContents(cSlice, SanitizeContentsOptions{
 			EndTag:             endTag,
 			ConvertToolsToText: bridgedTools,
-			ScrubSafetyPoison:  opts.SanitizeSystemForClaude,
+			ScrubSafetyPoison:  isClaude && opts.SanitizeSystemForClaude,
 		})
 	}
 
-	EnsureClaudePromptCacheHints(targetReq)
+	if isClaude {
+		EnsureClaudePromptCacheHints(targetReq)
+	}
 	headroomAdjusted := EnsureClaudeGenerationHeadroom(targetReq, modelID)
 
 	var schemaIdx ToolSchemaIndex

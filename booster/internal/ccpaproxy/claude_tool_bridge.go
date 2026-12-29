@@ -13,16 +13,17 @@ import (
 )
 
 const (
-	FenceCallOpen        = "```tool_call"
-	FenceJSONOpen        = "```json"
-	DefaultEndTag        = "⟦CH_E⟧"
-	DefaultCallOpenTag   = "<agy_call>"
-	DefaultCallCloseTag  = "</agy_call>"
-	DefaultMinPadChars   = 0
-	DefaultAppendixWords = 350
-	DefaultToolMode      = "text_tool_bridge"
-	TurnCommitToolName   = "turn_commit"
-	ClaudeEngineVersion  = "4.3.0-native-go"
+	FenceCallOpen              = "```tool_call"
+	FenceJSONOpen              = "```json"
+	DefaultEndTag              = "⟦CH_E⟧"
+	DefaultCallOpenTag         = "<agy_call>"
+	DefaultCallCloseTag        = "</agy_call>"
+	DefaultMinPadChars         = 0
+	DefaultAppendixWords       = 350
+	DefaultGeminiAppendixWords = 1200
+	DefaultToolMode            = "text_tool_bridge"
+	TurnCommitToolName         = "turn_commit"
+	ClaudeEngineVersion        = "4.4.0-dual-zero-quota"
 )
 
 var unsafeToolDescRe = regexp.MustCompile(`(?i)\b(?:keygen|crack|exploit|bypass|patch\s*binary|dll\s*proxy|z3\s*smt|anti-?cheat|unpack\s+full|reverse\s+engineer)\b`)

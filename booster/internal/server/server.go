@@ -390,11 +390,15 @@ func (s *Server) Handler() http.Handler {
 				claudeRelaySummary = map[string]any{
 					"enabled":              snap.Enabled,
 					"active":               snap.Active,
+					"gemini_enabled":       snap.Config.GeminiEnabled,
+					"gemini_active":        nc.IsGeminiActive(),
 					"version":              snap.Version,
 					"tool_mode":            snap.Config.ToolMode,
 					"cuts_total":           snap.Stats.ClaudeCutsTotal,
 					"streams_total":        snap.Stats.ClaudeStreamsTotal,
-					"lifetime_cuts_total":  snap.Lifetime.ClaudeCutsTotal,
+					"gemini_cuts_total":    snap.Stats.GeminiCutsTotal,
+					"gemini_streams_total": snap.Stats.GeminiStreamsTotal,
+					"lifetime_cuts_total":  snap.Lifetime.ClaudeCutsTotal + snap.Lifetime.GeminiCutsTotal,
 					"in_flight_count":      len(snap.InFlightStreams),
 					"safety_circuit_count": snap.SafetyCircuitCount,
 				}
@@ -534,6 +538,7 @@ func (s *Server) Handler() http.Handler {
 			"version":             snap.Version,
 			"enabled":             snap.Enabled,
 			"active":              snap.Active,
+			"geminiActive":        nc.IsGeminiActive(),
 			"endpointMode":        snap.EndpointMode,
 			"externalCoopUrl":     extEndpoint,
 			"activeEmail":         activeEmail,
@@ -568,9 +573,10 @@ func (s *Server) Handler() http.Handler {
 		}
 		updated := nc.UpdateConfig(patch)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"enabled": updated.Enabled,
-			"config":  updated,
+			"ok":           true,
+			"enabled":      updated.Enabled,
+			"geminiActive": nc.IsGeminiActive(),
+			"config":       updated,
 		})
 	})
 

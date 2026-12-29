@@ -4653,7 +4653,7 @@ func (e *Engine) CloudCodeProxy() *ccpaproxy.Proxy {
 }
 
 // IsClaudeRelayActive reports whether the attached CCPA proxy currently chains Anthropic Claude streams
-// through a live local BypassQuota Co-op Relay (:18995 / :18991).
+// through a live local BypassQuota Co-op Relay (:18995 / :18991) or the built-in Zero-Quota Engine.
 func (e *Engine) IsClaudeRelayActive() bool {
 	if e == nil {
 		return false
@@ -4662,6 +4662,17 @@ func (e *Engine) IsClaudeRelayActive() bool {
 	p := e.cloudCodeProxy
 	e.proxyMu.Unlock()
 	return p != nil && p.IsClaudeRelayActive()
+}
+
+// IsGeminiZeroQuotaActive reports whether the built-in Zero-Quota Engine is actively cutting agentic Gemini streams.
+func (e *Engine) IsGeminiZeroQuotaActive() bool {
+	if e == nil {
+		return false
+	}
+	e.proxyMu.Lock()
+	p := e.cloudCodeProxy
+	e.proxyMu.Unlock()
+	return p != nil && p.IsGeminiZeroQuotaActive()
 }
 
 // ActiveClaudeRelayEndpoint returns the active BypassQuota Co-op Relay mount endpoint when live, or "".
@@ -4728,6 +4739,8 @@ func (e *Engine) AttachNewCloudCodeProxyWithRelay(upstreamBaseURL string, claude
 		}
 		nativeClaudeEng = ccpaproxy.NewNativeClaudeEngine(ccpaproxy.NativeClaudeConfig{
 			Enabled:                 true,
+			GeminiEnabled:           true,
+			GeminiAppendixWords:     ccpaproxy.DefaultGeminiAppendixWords,
 			UpstreamURL:             upTarget,
 			InsecureSkipVerify:      e.deps.NativeClaudeInsecure,
 			ToolMode:                ccpaproxy.DefaultToolMode,
@@ -4919,7 +4932,8 @@ func (e *Engine) validateProxyTargetBeforeGeneration(target ccpaproxy.TargetAcco
 	if hydrated && (q.WeeklyFraction <= 0 || q.FiveHourFraction <= 0) {
 		return withModel("pre_gen_gemini_zero"), false
 	}
-	if hydrated && cfg.AutoSwitchEnabled && totalLoad >= 2 && isPoolAtOrBelowBurstThreshold(q, cfg, PoolModeGemini, nowUTC) &&
+	geminiProtects := e.IsGeminiZeroQuotaActive() && (strings.TrimSpace(modelID) == "" || ccpaproxy.IsGeminiZeroQuotaEligibleModel(modelID))
+	if !geminiProtects && hydrated && cfg.AutoSwitchEnabled && totalLoad >= 2 && isPoolAtOrBelowBurstThreshold(q, cfg, PoolModeGemini, nowUTC) &&
 		e.hasHealthyBackupAbovePoolThreshold(em, cfg, PoolModeGemini, modelID) {
 		return withModel("pre_gen_gemini_burst_threshold"), false
 	}

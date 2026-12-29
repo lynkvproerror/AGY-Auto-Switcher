@@ -564,6 +564,14 @@ func (p *Proxy) IsClaudeRelayActive() bool {
 	return p.nativeClaude != nil && p.nativeClaude.IsActive()
 }
 
+// IsGeminiZeroQuotaActive reports whether the built-in Zero-Quota Engine is actively cutting agentic Gemini streams.
+func (p *Proxy) IsGeminiZeroQuotaActive() bool {
+	if p == nil || p.nativeClaude == nil {
+		return false
+	}
+	return p.nativeClaude.IsGeminiActive()
+}
+
 // ActiveClaudeRelayEndpoint returns the active external Co-op Relay mount endpoint (e.g. "http://127.0.0.1:18995/cloudcode-pa"),
 // or "builtin://native-zero-quota-v4.3" when the built-in native engine is active, or "" when inactive.
 func (p *Proxy) ActiveClaudeRelayEndpoint() string {
@@ -1227,8 +1235,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Built-in Native Go Claude Zero-Quota Engine path (active when no external HTTP relay overrides it):
-		if eligibleForClaudeRelay && relayBase == "" && p.nativeClaude != nil && p.nativeClaude.IsEnabled() {
+		// Built-in Native Go Claude + Gemini Zero-Quota Engine path (active when no external HTTP relay overrides Claude):
+		eligibleForNativeZeroQuota := isGeneration && len(origBody) > 0 && p.nativeClaude != nil &&
+			p.nativeClaude.ShouldInterceptModel(reqModelID) &&
+			(!IsAnthropicClaudeModel(reqModelID) || relayBase == "")
+		if eligibleForNativeZeroQuota {
 			plainStepBody := bodyToSend
 			plainOk := true
 			if sendGzip {
@@ -1246,17 +1257,31 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if plainOk {
-				isSyncClaudePath := !strings.Contains(subPath, ":streamGenerateContent") && strings.Contains(subPath, ":generateContent")
+				var origPlainBody []byte
+				if contextOverflowRetries > 0 {
+					origPlainBody = origBody
+					if origIsGzip {
+						if ozr, ozErr := gzip.NewReader(bytes.NewReader(origBody)); ozErr == nil {
+							if odec, orErr := io.ReadAll(io.LimitReader(ozr, maxBufferedRequestBytes)); orErr == nil {
+								origPlainBody = odec
+							}
+							_ = ozr.Close()
+						}
+					}
+				}
+				isSyncGenPath := !strings.Contains(subPath, ":streamGenerateContent") && strings.Contains(subPath, ":generateContent")
 				nativeOut := p.nativeClaude.HandleClaudeGeneration(w, ClaudeStepRequest{
-					IncomingReq:  r,
-					SubPath:      subPath,
-					RawQuery:     r.URL.RawQuery,
-					IsSyncPath:   isSyncClaudePath,
-					PlainBody:    plainStepBody,
-					AuthHeader:   authHeader,
-					AccountEmail: curTarget.Email,
-					PrimaryEmail: primaryEmail,
-					Offloaded:    isOffloaded,
+					IncomingReq:         r,
+					SubPath:             subPath,
+					RawQuery:            r.URL.RawQuery,
+					IsSyncPath:          isSyncGenPath,
+					PlainBody:           plainStepBody,
+					OrigUncompactedBody: origPlainBody,
+					OverflowCompacted:   contextOverflowRetries > 0,
+					AuthHeader:          authHeader,
+					AccountEmail:        curTarget.Email,
+					PrimaryEmail:        primaryEmail,
+					Offloaded:           isOffloaded,
 				})
 				if nativeOut.Handled {
 					finalStatusCode = nativeOut.StatusCode
@@ -1289,6 +1314,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							p.failoverRescues.Add(1)
 							continue
 						}
+					}
+					// Transient Gemini 404 "Requested entity was not found." replay + stale Cloud Companion project re-resolve BEFORE rotating account!
+					entity404 := r.Method == http.MethodPost &&
+						(subPath == "/v1internal:streamGenerateContent" || subPath == "/v1internal:generateContent") &&
+						reqModelID != "" && !IsAnthropicClaudeModel(reqModelID) && isEntityNotFound(upResp)
+					if entity404 && !retriedEntity404 && attempt+1 < MaxFailoverAttempts && r.Context().Err() == nil {
+						retriedEntity404 = true
+						_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 64*1024))
+						_ = upResp.Body.Close()
+						if hasTarget && p.resolveProject != nil && strings.TrimSpace(curTarget.AccessToken) != "" {
+							if freshProj, pErr := p.resolveProject(r.Context(), curTarget.Email, curTarget.AccessToken); pErr == nil {
+								freshProj = strings.TrimSpace(freshProj)
+								if freshProj != "" && freshProj != strings.TrimSpace(curTarget.ProjectID) {
+									curTarget.ProjectID = freshProj
+									setTarget(curTarget)
+								}
+							}
+						}
+						continue
 					}
 					if hasTarget && attempt+1 < MaxFailoverAttempts {
 						if upResp.StatusCode == http.StatusUnauthorized {
@@ -1356,7 +1400,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							}
 							shouldFailover := upResp.StatusCode == http.StatusTooManyRequests ||
 								upResp.StatusCode == http.StatusForbidden ||
-								(upResp.StatusCode == http.StatusNotFound && isGeneration && reqModelID != "") ||
+								(upResp.StatusCode == http.StatusNotFound && !entity404 && isGeneration && reqModelID != "") ||
 								isCredits2008
 							if shouldFailover && failoverFn != nil && curTarget.Email != "" {
 								failStatus := upResp.StatusCode

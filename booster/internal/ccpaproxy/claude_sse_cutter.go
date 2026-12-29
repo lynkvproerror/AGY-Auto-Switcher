@@ -114,14 +114,17 @@ type SSEUsageMetadata struct {
 
 // SSECutOptions configures `CCPASSECutEngine`.
 type SSECutOptions struct {
-	EndTag           string
-	CallOpenTag      string
-	CallCloseTag     string
-	MinPadChars      int
-	BridgedTools     bool
-	NativeToolPad    bool
-	AllowedToolNames map[string]bool
-	ToolSchemaIndex  ToolSchemaIndex
+	EndTag                    string
+	CallOpenTag               string
+	CallCloseTag              string
+	MinPadChars               int
+	BridgedTools              bool
+	NativeToolPad             bool
+	AllowedToolNames          map[string]bool
+	ToolSchemaIndex           ToolSchemaIndex
+	EstimatedOrigPromptTokens int
+	ProxySavedTokens          int
+	AutoCompactTokenFloor     int
 }
 
 // SSEFeedResult represents the downstream SSE chunk output and early-cut signal for one `Feed` step.
@@ -133,14 +136,17 @@ type SSEFeedResult struct {
 
 // CCPASSECutEngine parses CCPA SSE frames in real time, synthesizes bridged tool calls, strips cut markers/padding, and signals immediate HTTP/2 `RST_STREAM(CANCEL)`.
 type CCPASSECutEngine struct {
-	EndTag           string
-	CallOpenTag      string
-	CallCloseTag     string
-	MinPadChars      int
-	BridgedTools     bool
-	NativeToolPad    bool
-	AllowedToolNames map[string]bool
-	ToolSchemaIndex  ToolSchemaIndex
+	EndTag                    string
+	CallOpenTag               string
+	CallCloseTag              string
+	MinPadChars               int
+	BridgedTools              bool
+	NativeToolPad             bool
+	AllowedToolNames          map[string]bool
+	ToolSchemaIndex           ToolSchemaIndex
+	EstimatedOrigPromptTokens int
+	ProxySavedTokens          int
+	AutoCompactTokenFloor     int
 
 	lineBuf        string
 	textBuf        string
@@ -196,10 +202,13 @@ func NewCCPASSECutEngine(opts SSECutOptions) *CCPASSECutEngine {
 		MinPadChars:      minPad,
 		BridgedTools:     opts.BridgedTools,
 		NativeToolPad:    opts.NativeToolPad,
-		AllowedToolNames: opts.AllowedToolNames,
-		ToolSchemaIndex:  opts.ToolSchemaIndex,
-		atLineStart:      true,
-		wrappedResponse:  true,
+		AllowedToolNames:          opts.AllowedToolNames,
+		ToolSchemaIndex:           opts.ToolSchemaIndex,
+		EstimatedOrigPromptTokens: opts.EstimatedOrigPromptTokens,
+		ProxySavedTokens:          opts.ProxySavedTokens,
+		AutoCompactTokenFloor:     opts.AutoCompactTokenFloor,
+		atLineStart:               true,
+		wrappedResponse:           true,
 	}
 }
 
@@ -209,6 +218,63 @@ func (e *CCPASSECutEngine) HasMeaningfulOutput() bool {
 		e.ThoughtCharsEmitted > 0 ||
 		e.SynthesizedToolCalls > 0 ||
 		e.NativeFunctionCalls > 0
+}
+
+// BuildFinalUsageMetadata synthesizes the authoritative CCPA `usageMetadata` object for the final SSE frame,
+// restoring prompt tokens stripped by lossless reread deduplication or overflow compaction so Antigravity
+// `language_server.exe` accurately evaluates `shouldCheckpoint` / `MaybeCreateCheckpoint`.
+func (e *CCPASSECutEngine) BuildFinalUsageMetadata() map[string]any {
+	promptTok := e.Usage.PromptTokens
+	if promptTok > 0 {
+		if e.ProxySavedTokens > 0 {
+			promptTok += e.ProxySavedTokens
+			if e.EstimatedOrigPromptTokens > promptTok {
+				promptTok = e.EstimatedOrigPromptTokens
+			}
+		}
+	} else if e.EstimatedOrigPromptTokens > 0 {
+		promptTok = e.EstimatedOrigPromptTokens
+	}
+	if e.AutoCompactTokenFloor > promptTok {
+		promptTok = e.AutoCompactTokenFloor
+	}
+
+	cachedTok := e.Usage.CachedTokens
+	if cachedTok > promptTok {
+		cachedTok = promptTok
+	}
+
+	estOutTok := (e.TextCharsEmitted+3)/4 + e.SynthesizedToolCalls*48
+	if estOutTok == 0 && e.HasMeaningfulOutput() {
+		estOutTok = 1
+	}
+	outTok := e.Usage.CandidatesTokens
+	if estOutTok > outTok {
+		outTok = estOutTok
+	}
+
+	estThoughtTok := (e.ThoughtCharsEmitted + 3) / 4
+	thoughtTok := e.Usage.ThoughtsTokens
+	if estThoughtTok > thoughtTok {
+		thoughtTok = estThoughtTok
+	}
+
+	totalTok := promptTok + outTok + thoughtTok
+	if promptTok <= 0 && outTok <= 0 && thoughtTok <= 0 {
+		return nil
+	}
+	um := map[string]any{
+		"promptTokenCount":     promptTok,
+		"candidatesTokenCount": outTok,
+		"totalTokenCount":      totalTok,
+	}
+	if cachedTok > 0 {
+		um["cachedContentTokenCount"] = cachedTok
+	}
+	if thoughtTok > 0 {
+		um["thoughtsTokenCount"] = thoughtTok
+	}
+	return um
 }
 
 func (e *CCPASSECutEngine) buildSyntheticStopEvent() string {
@@ -229,6 +295,9 @@ func (e *CCPASSECutEngine) buildSyntheticStopEvent() string {
 	}
 	if e.lastResponseID != "" {
 		inner["responseId"] = e.lastResponseID
+	}
+	if um := e.BuildFinalUsageMetadata(); um != nil {
+		inner["usageMetadata"] = um
 	}
 	var payload any = inner
 	if e.wrappedResponse {
@@ -801,6 +870,9 @@ func (e *CCPASSECutEngine) Flush() string {
 		if b, err := marshalNoEscapeHTML(payload); err == nil {
 			out.WriteString("data: " + string(b) + "\n\n")
 		}
+	}
+	if (!e.Usage.Found || e.ProxySavedTokens > 0 || e.AutoCompactTokenFloor > 0) && (e.EstimatedOrigPromptTokens > 0 || e.AutoCompactTokenFloor > 0) {
+		out.WriteString(e.buildSyntheticStopEvent())
 	}
 	return out.String()
 }

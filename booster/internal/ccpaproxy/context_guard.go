@@ -163,6 +163,27 @@ func slimMiddleTurnRaw(tm turnMeta, maxPartChars int) turnMeta {
 		if _, isFC := pt["functionCall"]; isFC {
 			continue
 		}
+		for _, inlineKey := range []string{"inlineData", "inline_data"} {
+			if inlineRaw, hasInline := pt[inlineKey]; hasInline && len(inlineRaw) > maxPartChars {
+				mimeType := "application/octet-stream"
+				var inlineMeta struct {
+					MimeType  string `json:"mimeType"`
+					MimeType2 string `json:"mime_type"`
+				}
+				if json.Unmarshal(inlineRaw, &inlineMeta) == nil {
+					if strings.TrimSpace(inlineMeta.MimeType) != "" {
+						mimeType = strings.TrimSpace(inlineMeta.MimeType)
+					} else if strings.TrimSpace(inlineMeta.MimeType2) != "" {
+						mimeType = strings.TrimSpace(inlineMeta.MimeType2)
+					}
+				}
+				placeholder := fmt.Sprintf("[Booster Context Guard omitted historical inline media (%s, %d bytes) to fit model context window.]", mimeType, len(inlineRaw))
+				if enc, err := json.Marshal(placeholder); err == nil {
+					parts[idx] = map[string]json.RawMessage{"text": enc}
+					changed = true
+				}
+			}
+		}
 		if frRaw, hasFR := pt["functionResponse"]; hasFR && len(frRaw) > maxPartChars {
 			var frMap map[string]json.RawMessage
 			if json.Unmarshal(frRaw, &frMap) == nil && frMap != nil {
@@ -361,6 +382,22 @@ func CompactEnvelopeForContextOverflow(rawBody []byte, isGzip bool, ratio float6
 		}
 	}
 
+	// Emergency inline-media fallback: if historical tail turns (e.g. reading an MP3 or huge PNG right before /compact)
+	// still exceed targetMaxBytes, slim oversized parts in all historical groups except the final user request group.
+	if (overheadBytes+curContentsBytes+512) > targetMaxBytes && len(groups) >= 2 {
+		tailLimit := len(groups) - 1
+		for gIdx := dropUntil; gIdx < tailLimit && (overheadBytes+curContentsBytes+512) > targetMaxBytes; gIdx++ {
+			before := groups[gIdx].byteSize
+			newSize := 0
+			for tIdx := range groups[gIdx].turns {
+				groups[gIdx].turns[tIdx] = slimMiddleTurnRaw(groups[gIdx].turns[tIdx], 1200)
+				newSize += groups[gIdx].turns[tIdx].byteSize
+			}
+			groups[gIdx].byteSize = newSize
+			curContentsBytes -= (before - newSize)
+		}
+	}
+
 	var rebuilt []json.RawMessage
 	for _, tm := range groups[0].turns {
 		rebuilt = append(rebuilt, tm.raw)
@@ -394,6 +431,9 @@ func CompactEnvelopeForContextOverflow(rawBody []byte, isGzip bool, ratio float6
 			rebuilt = append(rebuilt, tm.raw)
 		}
 	}
+	if len(rebuilt) > 0 && inspectTurnMeta(rebuilt[len(rebuilt)-1]).role == "model" {
+		rebuilt = append(rebuilt, makeRoleTextRawMessage("user", "Continue with the current task."))
+	}
 
 	encContents, err := marshalNoEscapeHTML(rebuilt)
 	if err != nil {
@@ -425,4 +465,81 @@ func CompactEnvelopeForContextOverflow(rawBody []byte, isGzip bool, ratio float6
 		return rewritten, false, true
 	}
 	return gzBuf.Bytes(), true, true
+}
+
+// AutoCompactTriggerFloorTokens exceeds Antigravity language_server.exe's native ~512,000-token CheckpointConfig.ContextWindow
+// so that whenever proxy-side context-overflow compaction rescues a turn, language_server.exe automatically triggers
+// native <CONTEXT_SUMMARY> compaction before the next turn.
+const AutoCompactTriggerFloorTokens = 550_000
+
+// EstimateSavedBytesTokens converts UTF-8 code/text bytes stripped by lossless reread deduplication or overflow compaction
+// into an estimated prompt token delta (~3.5 bytes/token across mixed Go/JSON/English/Vietnamese codebases).
+func EstimateSavedBytesTokens(savedBytes int) int {
+	if savedBytes <= 0 {
+		return 0
+	}
+	return (savedBytes*2 + 6) / 7
+}
+
+func isBase64DataByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '+' || b == '/' || b == '=' || b == '-' || b == '_'
+}
+
+// EstimateEnvelopePromptTokens estimates the true uncompacted prompt token count of a CCPA JSON request envelope
+// in O(N) without JSON unmarshaling allocations, charging long base64 inlineData blobs at realistic multimodal
+// vision/audio token cost rather than inflating them as raw ASCII text.
+func EstimateEnvelopePromptTokens(plainBody []byte) int {
+	n := len(plainBody)
+	if n == 0 {
+		return 0
+	}
+	hasInline := bytes.Contains(plainBody, []byte(`"inlineData"`)) || bytes.Contains(plainBody, []byte(`"inline_data"`))
+	asciiBytes := 0
+	utf8MultiLead := 0
+	mediaTokens := 0
+
+	for i := 0; i < n; {
+		if hasInline && plainBody[i] == '"' && i+2048 < n && isBase64DataByte(plainBody[i+1]) {
+			j := i + 1
+			for j < n && isBase64DataByte(plainBody[j]) {
+				j++
+			}
+			runLen := j - (i + 1)
+			if j < n && plainBody[j] == '"' && runLen >= 2048 {
+				estMedia := 258 + runLen/16384
+				if estMedia > 4096 {
+					estMedia = 4096
+				}
+				mediaTokens += estMedia
+				i = j + 1
+				continue
+			}
+		}
+		b := plainBody[i]
+		if b < 0x80 {
+			asciiBytes++
+			i++
+		} else if b >= 0xC0 {
+			utf8MultiLead++
+			if b < 0xE0 {
+				i += 2
+			} else if b < 0xF0 {
+				i += 3
+			} else {
+				i += 4
+			}
+		} else {
+			i++
+		}
+	}
+
+	textTokens := (asciiBytes*2 + 6) / 7 + (utf8MultiLead*4 + 4) / 5
+	tot := textTokens + mediaTokens
+	if tot <= 0 && n > 0 {
+		return 1
+	}
+	return tot
 }

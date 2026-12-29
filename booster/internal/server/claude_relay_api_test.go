@@ -102,6 +102,8 @@ func TestClaudeRelayAPIAndLogTab_StateConfigDiagnosticsAndUIRendering(t *testing
 		"clEventsTbody",
 		"clDiagClaudeLogs",
 		"clSwitchLogsTbody",
+		"clCfgGeminiEnabled",
+		"clCfgGeminiAppendixWords",
 	} {
 		if !strings.Contains(uiHTML, marker) {
 			t.Fatalf("expected Web UI index.html to contain %q", marker)
@@ -123,7 +125,26 @@ func TestClaudeRelayAPIAndLogTab_StateConfigDiagnosticsAndUIRendering(t *testing
 		t.Fatalf("unexpected cut stream body via Server mux: %s", string(genBody))
 	}
 
-	// 3. GET /api/claude-relay/state reflects the live cut event
+	if !eng.IsGeminiZeroQuotaActive() {
+		t.Fatalf("expected eng.IsGeminiZeroQuotaActive() == true by default when EnableNativeClaudeCut is true")
+	}
+
+	// 2b. Drive a real Gemini Carbon stream through /cloudcode-pa and verify GeminiCutsTotal increments!
+	gemResp, err := http.Post(
+		ts.URL+"/cloudcode-pa/v1internal:streamGenerateContent?alt=sse",
+		"application/json",
+		strings.NewReader(`{"project":"old","model":"gemini-4-carbon-high","request":{"contents":[{"role":"user","parts":[{"text":"Hello Gemini"}]}]}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gemBody, _ := io.ReadAll(gemResp.Body)
+	_ = gemResp.Body.Close()
+	if !strings.Contains(string(gemBody), "Native Go cut ok!") || strings.Contains(string(gemBody), "⟦CH_E⟧") {
+		t.Fatalf("unexpected Gemini cut stream body via Server mux: %s", string(gemBody))
+	}
+
+	// 3. GET /api/claude-relay/state reflects BOTH Claude and Gemini live cut events
 	stResp, err := http.Get(ts.URL + "/api/claude-relay/state")
 	if err != nil {
 		t.Fatal(err)
@@ -133,12 +154,12 @@ func TestClaudeRelayAPIAndLogTab_StateConfigDiagnosticsAndUIRendering(t *testing
 		t.Fatal(err)
 	}
 	_ = stResp.Body.Close()
-	if stPayload["ok"] != true || stPayload["enabled"] != true {
-		t.Fatalf("expected /api/claude-relay/state ok=true enabled=true, got %+v", stPayload)
+	if stPayload["ok"] != true || stPayload["enabled"] != true || stPayload["geminiActive"] != true {
+		t.Fatalf("expected /api/claude-relay/state ok=true enabled=true geminiActive=true, got %+v", stPayload)
 	}
 	statsMap := stPayload["stats"].(map[string]any)
-	if int(statsMap["claudeCutsTotal"].(float64)) != 1 {
-		t.Fatalf("expected claudeCutsTotal == 1 in /api/claude-relay/state, got %+v", statsMap)
+	if int(statsMap["claudeCutsTotal"].(float64)) != 1 || int(statsMap["geminiCutsTotal"].(float64)) != 1 {
+		t.Fatalf("expected claudeCutsTotal == 1 and geminiCutsTotal == 1, got %+v", statsMap)
 	}
 
 	// 4. POST /api/claude-relay/config updates toolMode, minPadChars, warmPoolSize and persists to disk

@@ -44,9 +44,11 @@ var (
 	userRequestTagRe  = regexp.MustCompile(`(?is)<USER_REQUEST>([\s\S]*?)</USER_REQUEST>`)
 )
 
-// NativeClaudeConfig configures the built-in Go Claude Zero-Quota Engine.
+// NativeClaudeConfig configures the built-in Go Claude + Gemini Zero-Quota Engine.
 type NativeClaudeConfig struct {
 	Enabled                 bool
+	GeminiEnabled           bool
+	GeminiAppendixWords     int
 	UpstreamURL             string
 	InsecureSkipVerify      bool
 	ToolMode                string
@@ -73,6 +75,8 @@ type NativeClaudeConfig struct {
 // ClaudeRuntimeConfigView is the JSON-serializable runtime configuration exposed to `/api/claude-relay/state` & `POST /api/claude-relay/config`.
 type ClaudeRuntimeConfigView struct {
 	Enabled                 bool   `json:"enabled"`
+	GeminiEnabled           bool   `json:"geminiEnabled"`
+	GeminiAppendixWords     int    `json:"geminiAppendixWords"`
 	ToolMode                string `json:"toolMode"`
 	MinPadChars             int    `json:"minPadChars"`
 	AppendixWords           int    `json:"appendixWords"`
@@ -87,6 +91,8 @@ type ClaudeRuntimeConfigView struct {
 // ClaudeConfigPatch allows partial runtime configuration updates from the Web UI.
 type ClaudeConfigPatch struct {
 	Enabled                 *bool   `json:"enabled"`
+	GeminiEnabled           *bool   `json:"geminiEnabled"`
+	GeminiAppendixWords     *int    `json:"geminiAppendixWords"`
 	ToolMode                *string `json:"toolMode"`
 	MinPadChars             *int    `json:"minPadChars"`
 	AppendixWords           *int    `json:"appendixWords"`
@@ -115,11 +121,13 @@ type ClaudeStreamEvent struct {
 	FromPool      bool     `json:"fromPool,omitempty"`
 }
 
-// ClaudeEngineStats holds session telemetry counters matching BypassQuota v4.3.
+// ClaudeEngineStats holds session telemetry counters matching BypassQuota v4.3 + Dual Gemini v4.4.
 type ClaudeEngineStats struct {
 	StartedAt                     string              `json:"startedAt"`
 	ClaudeStreamsTotal            uint64              `json:"claudeStreamsTotal"`
 	ClaudeCutsTotal               uint64              `json:"claudeCutsTotal"`
+	GeminiStreamsTotal            uint64              `json:"geminiStreamsTotal"`
+	GeminiCutsTotal               uint64              `json:"geminiCutsTotal"`
 	ClaudeSyncUpgradedTotal       uint64              `json:"claudeSyncUpgradedTotal"`
 	ClaudeToolTurnsTotal          uint64              `json:"claudeToolTurnsTotal"`
 	ClaudeBridgedToolCallsTotal   uint64              `json:"claudeBridgedToolCallsTotal"`
@@ -151,6 +159,8 @@ type ClaudeEngineStats struct {
 type ClaudeLifetimeSummary struct {
 	ClaudeStreamsTotal            uint64 `json:"claudeStreamsTotal"`
 	ClaudeCutsTotal               uint64 `json:"claudeCutsTotal"`
+	GeminiStreamsTotal            uint64 `json:"geminiStreamsTotal"`
+	GeminiCutsTotal               uint64 `json:"geminiCutsTotal"`
 	ClaudeBridgedToolCallsTotal   uint64 `json:"claudeBridgedToolCallsTotal"`
 	ClaudeSafetyLoopShieldedTotal uint64 `json:"claudeSafetyLoopShieldedTotal"`
 	ClaudeSystemSanitizedTotal    uint64 `json:"claudeSystemSanitizedTotal"`
@@ -312,6 +322,10 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 	if appendix < 100 {
 		appendix = DefaultAppendixWords
 	}
+	gemAppendix := initCfg.GeminiAppendixWords
+	if gemAppendix < 600 {
+		gemAppendix = DefaultGeminiAppendixWords
+	}
 	minPad := initCfg.MinPadChars
 	if minPad < 0 {
 		minPad = 0
@@ -327,6 +341,8 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 
 	view := ClaudeRuntimeConfigView{
 		Enabled:                 initCfg.Enabled,
+		GeminiEnabled:           initCfg.GeminiEnabled,
+		GeminiAppendixWords:     gemAppendix,
 		ToolMode:                NormalizeClaudeToolMode(initCfg.ToolMode),
 		MinPadChars:             minPad,
 		AppendixWords:           appendix,
@@ -343,10 +359,19 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 		if raw, err := os.ReadFile(initCfg.StateFilePath); err == nil {
 			var persisted persistedClaudeStateFile
 			if json.Unmarshal(raw, &persisted) == nil && persisted.Version >= 1 {
+				prevVer := persisted.Version
 				view = persisted.Config
+				// Smooth upgrade from v4 (Claude-only) -> v5 (Claude + Gemini enabled by default)
+				if prevVer < 5 {
+					view.GeminiEnabled = initCfg.GeminiEnabled
+					view.GeminiAppendixWords = gemAppendix
+				}
 				view.ToolMode = NormalizeClaudeToolMode(view.ToolMode)
 				if view.AppendixWords < 100 {
 					view.AppendixWords = DefaultAppendixWords
+				}
+				if view.GeminiAppendixWords < 600 {
+					view.GeminiAppendixWords = DefaultGeminiAppendixWords
 				}
 				if view.MinPadChars < 0 {
 					view.MinPadChars = 0
@@ -418,6 +443,39 @@ func (e *NativeClaudeEngine) IsActive() bool {
 	return active
 }
 
+// IsGeminiActive reports whether the built-in Zero-Quota Engine is enabled and actively cutting agentic Gemini streams.
+func (e *NativeClaudeEngine) IsGeminiActive() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	active := e.cfg.Enabled && e.cfg.GeminiEnabled && e.cfg.ToolMode != "raw_passthrough"
+	e.mu.Unlock()
+	return active
+}
+
+// ShouldInterceptModel reports whether `modelID` should be routed through `HandleClaudeGeneration`.
+func (e *NativeClaudeEngine) ShouldInterceptModel(modelID string) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	en := e.cfg.Enabled
+	gemEn := e.cfg.GeminiEnabled
+	mode := e.cfg.ToolMode
+	e.mu.Unlock()
+	if !en {
+		return false
+	}
+	if IsAnthropicClaudeModel(modelID) {
+		return true
+	}
+	if gemEn && mode != "raw_passthrough" && IsGeminiZeroQuotaEligibleModel(modelID) {
+		return true
+	}
+	return false
+}
+
 // IsEnabled reports whether the native engine handles Claude requests (even in raw_passthrough sanitizer mode).
 func (e *NativeClaudeEngine) IsEnabled() bool {
 	if e == nil {
@@ -434,6 +492,19 @@ func (e *NativeClaudeEngine) UpdateConfig(patch ClaudeConfigPatch) ClaudeRuntime
 	e.mu.Lock()
 	if patch.Enabled != nil {
 		e.cfg.Enabled = *patch.Enabled
+	}
+	if patch.GeminiEnabled != nil {
+		e.cfg.GeminiEnabled = *patch.GeminiEnabled
+	}
+	if patch.GeminiAppendixWords != nil {
+		v := *patch.GeminiAppendixWords
+		if v < 600 {
+			v = 600
+		}
+		if v > 2400 {
+			v = 2400
+		}
+		e.cfg.GeminiAppendixWords = v
 	}
 	if patch.ToolMode != nil && ValidToolModes[strings.TrimSpace(*patch.ToolMode)] {
 		e.cfg.ToolMode = strings.TrimSpace(*patch.ToolMode)
@@ -548,6 +619,8 @@ func (e *NativeClaudeEngine) computeLifetimeLocked(opt ContextOptimizerSummary, 
 	return ClaudeLifetimeSummary{
 		ClaudeStreamsTotal:            e.lifetimeBase.ClaudeStreamsTotal + e.stats.ClaudeStreamsTotal,
 		ClaudeCutsTotal:               e.lifetimeBase.ClaudeCutsTotal + e.stats.ClaudeCutsTotal,
+		GeminiStreamsTotal:            e.lifetimeBase.GeminiStreamsTotal + e.stats.GeminiStreamsTotal,
+		GeminiCutsTotal:               e.lifetimeBase.GeminiCutsTotal + e.stats.GeminiCutsTotal,
 		ClaudeBridgedToolCallsTotal:   e.lifetimeBase.ClaudeBridgedToolCallsTotal + e.stats.ClaudeBridgedToolCallsTotal,
 		ClaudeSafetyLoopShieldedTotal: e.lifetimeBase.ClaudeSafetyLoopShieldedTotal + e.stats.ClaudeSafetyLoopShieldedTotal,
 		ClaudeSystemSanitizedTotal:    e.lifetimeBase.ClaudeSystemSanitizedTotal + e.stats.ClaudeSystemSanitizedTotal,
@@ -566,7 +639,7 @@ func (e *NativeClaudeEngine) PersistState() {
 	poolSum := e.h2Pool.Summary()
 	e.mu.Lock()
 	payload := persistedClaudeStateFile{
-		Version:  4,
+		Version:  5,
 		SavedAt:  time.Now().UTC().Format(time.RFC3339),
 		Config:   e.cfg,
 		Lifetime: e.computeLifetimeLocked(optSum, poolSum),
@@ -1024,13 +1097,15 @@ func upgradeSyncPathToSSE(subPath string, rawQuery string) (string, string) {
 type ClaudeStepRequest struct {
 	IncomingReq  *http.Request
 	SubPath      string
-	RawQuery     string
-	IsSyncPath   bool
-	PlainBody    []byte
-	AuthHeader   string
-	AccountEmail string
-	PrimaryEmail string
-	Offloaded    bool
+	RawQuery            string
+	IsSyncPath          bool
+	PlainBody           []byte
+	OrigUncompactedBody []byte
+	OverflowCompacted   bool
+	AuthHeader          string
+	AccountEmail        string
+	PrimaryEmail        string
+	Offloaded           bool
 }
 
 // ClaudeStepOutcome reports whether `NativeClaudeEngine` handled the response or returned an uncommitted pre-stream HTTP error
@@ -1218,12 +1293,38 @@ func (e *NativeClaudeEngine) HandleClaudeGeneration(w http.ResponseWriter, step 
 	}
 
 	workingEnvelope := origEnvelope
-	if len(step.PlainBody) > DefaultClaudeProactiveMaxBytes {
+	isGeminiReq := !IsAnthropicClaudeModel(modelID) && IsGeminiZeroQuotaEligibleModel(modelID)
+	proactiveCap := DefaultClaudeProactiveMaxBytes
+	if isGeminiReq {
+		proactiveCap = DefaultGeminiProactiveMaxBytes
+	}
+	origBasisBody := step.PlainBody
+	if len(step.OrigUncompactedBody) > len(origBasisBody) {
+		origBasisBody = step.OrigUncompactedBody
+	}
+	estOrigPromptTokens := EstimateEnvelopePromptTokens(origBasisBody)
+	wasProactiveCompacted := false
+	compactedSavedBytes := 0
+	if len(step.OrigUncompactedBody) > len(step.PlainBody) {
+		compactedSavedBytes += len(step.OrigUncompactedBody) - len(step.PlainBody)
+	}
+	if len(step.PlainBody) > proactiveCap {
 		if compBytes, _, okComp := CompactEnvelopeForContextOverflow(step.PlainBody, false, 0.72, false); okComp {
 			var compMap map[string]any
 			if json.Unmarshal(compBytes, &compMap) == nil && compMap != nil {
 				workingEnvelope = compMap
+				wasProactiveCompacted = true
+				if len(step.PlainBody) > len(compBytes) {
+					compactedSavedBytes += len(step.PlainBody) - len(compBytes)
+				}
 			}
+		}
+	}
+	autoCompactFloor := 0
+	if wasProactiveCompacted || step.OverflowCompacted {
+		autoCompactFloor = AutoCompactTriggerFloorTokens
+		if estOrigPromptTokens > autoCompactFloor {
+			autoCompactFloor = estOrigPromptTokens
 		}
 	}
 
@@ -1239,7 +1340,11 @@ func (e *NativeClaudeEngine) HandleClaudeGeneration(w http.ResponseWriter, step 
 		}
 		countedStream = true
 		e.mu.Lock()
-		e.stats.ClaudeStreamsTotal++
+		if isGeminiReq {
+			e.stats.GeminiStreamsTotal++
+		} else {
+			e.stats.ClaudeStreamsTotal++
+		}
 		if step.IsSyncPath {
 			e.stats.ClaudeSyncUpgradedTotal++
 		}
@@ -1253,6 +1358,8 @@ func (e *NativeClaudeEngine) HandleClaudeGeneration(w http.ResponseWriter, step 
 			CallOpenTag:             e.callOpenTag,
 			CallCloseTag:            e.callCloseTag,
 			AppendixWords:           cfgSnap.AppendixWords,
+			GeminiAppendixWords:     cfgSnap.GeminiAppendixWords,
+			AllowGemini:             cfgSnap.GeminiEnabled,
 			ToolMode:                mode,
 			SanitizeSystemForClaude: cfgSnap.SanitizeSystemForClaude,
 			RecencyAnchorEnabled:    cfgSnap.RecencyAnchorEnabled,
@@ -1271,6 +1378,9 @@ func (e *NativeClaudeEngine) HandleClaudeGeneration(w http.ResponseWriter, step 
 			mode,
 			!isLast,
 			cfgSnap.MinPadChars,
+			estOrigPromptTokens,
+			EstimateSavedBytesTokens(adaptRes.RereadSavedBytes+compactedSavedBytes),
+			autoCompactFloor,
 		)
 
 		if attempt.outcome == "prestream_http_error" {
@@ -1485,6 +1595,9 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 	modeLabel string,
 	allowSafetyDefer bool,
 	minPadChars int,
+	estOrigPromptTokens int,
+	proxySavedTokens int,
+	autoCompactFloor int,
 ) singleAttemptResult {
 	startedAt := time.Now()
 	modelID := asString(adaptRes.Body["model"])
@@ -1538,14 +1651,17 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 
 	// Watchdog goroutine enforcing TTFT pre-commit timeout and inter-chunk SSE idle timeout
 	cutEngine := NewCCPASSECutEngine(SSECutOptions{
-		EndTag:           e.endTag,
-		CallOpenTag:      e.callOpenTag,
-		CallCloseTag:     e.callCloseTag,
-		MinPadChars:      minPadChars,
-		BridgedTools:     adaptRes.BridgedTools,
-		NativeToolPad:    adaptRes.NativeToolPad,
-		AllowedToolNames: adaptRes.AllowedToolNames,
-		ToolSchemaIndex:  adaptRes.ToolSchemaIndex,
+		EndTag:                    e.endTag,
+		CallOpenTag:               e.callOpenTag,
+		CallCloseTag:              e.callCloseTag,
+		MinPadChars:               minPadChars,
+		BridgedTools:              adaptRes.BridgedTools,
+		NativeToolPad:             adaptRes.NativeToolPad,
+		AllowedToolNames:          adaptRes.AllowedToolNames,
+		ToolSchemaIndex:           adaptRes.ToolSchemaIndex,
+		EstimatedOrigPromptTokens: estOrigPromptTokens,
+		ProxySavedTokens:          proxySavedTokens,
+		AutoCompactTokenFloor:     autoCompactFloor,
 	})
 
 	e.inFlightMu.Lock()
@@ -1729,20 +1845,32 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 			coerceTag = fmt.Sprintf(" coerced=%d", cutEngine.ArgsCoerced)
 		}
 
+		isGemCut := !IsAnthropicClaudeModel(modelID) && IsGeminiZeroQuotaEligibleModel(modelID)
+		evtType := "claude_cut"
+		if isGemCut {
+			evtType = "gemini_cut"
+		}
 		e.mu.Lock()
 		turnCachePct := e.recordUsageLocked(cutEngine.Usage)
-		e.stats.ClaudeCutsTotal++
+		if isGemCut {
+			e.stats.GeminiCutsTotal++
+		} else {
+			e.stats.ClaudeCutsTotal++
+		}
 		e.stats.ClaudeBridgedToolCallsTotal += uint64(cutEngine.SynthesizedToolCalls)
 		e.stats.ClaudeArgsCoercedTotal += uint64(cutEngine.ArgsCoerced)
 		e.stats.ClaudeToolJSONRepairedTotal += uint64(cutEngine.JSONRepaired)
 		if cutEngine.NativeFunctionCalls > 0 {
 			e.stats.ClaudeToolTurnsTotal++
 		}
+		totalAllCuts := e.stats.ClaudeCutsTotal + e.stats.GeminiCutsTotal
 		e.stats.TotalCutLatencyMs += elapsedMs
-		e.stats.AvgCutLatencyMs = e.stats.TotalCutLatencyMs / int64(e.stats.ClaudeCutsTotal)
+		if totalAllCuts > 0 {
+			e.stats.AvgCutLatencyMs = e.stats.TotalCutLatencyMs / int64(totalAllCuts)
+		}
 		e.stats.BytesStripped += cutEngine.BytesStripped
 		e.recordEventLocked(ClaudeStreamEvent{
-			Type:          "claude_cut",
+			Type:          evtType,
 			Model:         modelID,
 			Account:       step.AccountEmail,
 			Offloaded:     step.Offloaded,
@@ -1757,13 +1885,18 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 		})
 		e.mu.Unlock()
 
-		e.appendLog(fmt.Sprintf("[ClaudeZeroQuota] CUT model=%s account=%s mode=%s reason=%s toolCalls=%d coerced=%d h2Warm=%v elapsed=%dms chunks=%d",
-			modelID, step.AccountEmail, modeLabel, reason, totalToolCalls, cutEngine.ArgsCoerced, sess.FromPool, elapsedMs, cutEngine.ChunksProcessed))
+		e.appendLog(fmt.Sprintf("[ZeroQuota] CUT family=%s model=%s account=%s mode=%s reason=%s toolCalls=%d coerced=%d h2Warm=%v elapsed=%dms chunks=%d",
+			evtType, modelID, step.AccountEmail, modeLabel, reason, totalToolCalls, cutEngine.ArgsCoerced, sess.FromPool, elapsedMs, cutEngine.ChunksProcessed))
 
-		// Tear down dedicated socket 15ms after RST_STREAM frame flushes to wire
-		time.AfterFunc(15*time.Millisecond, func() {
+		// For fast TPU Gemini streams, close the dedicated socket immediately so zero queued TCP window bytes settle;
+		// for Claude, 15ms lets the HTTP/2 RST_STREAM(0x8) frame flush cleanly first.
+		if isGemCut {
 			e.h2Pool.Release(sess, true)
-		})
+		} else {
+			time.AfterFunc(15*time.Millisecond, func() {
+				e.h2Pool.Release(sess, true)
+			})
+		}
 		go e.PersistState()
 
 		return singleAttemptResult{

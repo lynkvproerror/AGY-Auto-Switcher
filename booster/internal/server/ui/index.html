@@ -512,9 +512,9 @@
       <div class="row" style="gap:6px;">
         <div class="main-view-tabs" role="tablist" aria-label="Chuyển màn hình điều khiển">
           <button type="button" class="main-view-btn active" id="mainViewBtnAccounts" onclick="switchMainView('accounts')" title="Quản lý kho tài khoản, tự động luân chuyển &amp; phân luồng Gemini / Claude">🎛️ Tài khoản &amp; Quota</button>
-          <button type="button" class="main-view-btn" id="mainViewBtnClaudeLogs" onclick="switchMainView('claude_logs')" title="Động cơ cắt 0% Quota Claude tích hợp sẵn (Bypass-Quota v4.3 Pure-Go) &amp; Nhật ký luồng / Daemon">
+          <button type="button" class="main-view-btn" id="mainViewBtnClaudeLogs" onclick="switchMainView('claude_logs')" title="Động cơ cắt 0% Quota cho CẢ Claude &amp; Gemini tích hợp sẵn (Pure-Go v4.4) &amp; Nhật ký luồng / Daemon">
             <span>📡 Nhật ký &amp; Claude 0% Quota</span>
-            <span id="hdrClaudeCutBadge" class="tab-pill" style="background:rgba(34,197,94,0.18);color:#4ade80;border:1px solid rgba(34,197,94,0.42);">0% ON</span>
+            <span id="hdrClaudeCutBadge" class="tab-pill" style="background:rgba(34,197,94,0.18);color:#4ade80;border:1px solid rgba(34,197,94,0.42);">Claude+Gem 0%</span>
           </button>
         </div>
         <button type="button" class="badge badge-muted hdr-chip" id="btnToggleAutostart" onclick="toggleAutostart()" title="Tự động khởi chạy ngầm AGY Auto Switcher (cổng 18990) ngay khi mở máy tính">⚪ Cùng Win</button>
@@ -851,8 +851,8 @@
       <div class="card">
         <div class="card-head-between">
           <div>
-            <h2>⚙️ Động Cơ Cắt 0% Quota Claude Nội Tại (Bypass-Quota v4.3 Pure-Go)</h2>
-            <p class="desc" style="margin:2px 0 0;">Tích hợp 100% trong <code>AGY-OAuth-Booster.exe</code> (:18990) — không cần chạy tiến trình Node.js riêng. Hỗ trợ <code>/swarm</code>, <code>/boost</code>, <code>/teamwork</code>, nâng cấp đồng bộ <code>:generateContent</code> → SSE cắt <code>RST_STREAM(0x8)</code> và bảo toàn chữ ký <code>thoughtSignature</code> đa lượt.</p>
+            <h2>⚙️ Động Cơ Cắt 0% Quota Kép — Claude &amp; Gemini Nội Tại (v4.4 Pure-Go)</h2>
+            <p class="desc" style="margin:2px 0 0;">Tích hợp 100% trong <code>AGY-OAuth-Booster.exe</code> (:18990) cho <b>CẢ Claude (Opus/Sonnet 5.5) LẪN Gemini (Carbon/Neon/Helium/Hydrogen/Flash)</b>. Tự động loại trừ model tạo ảnh &amp; tab autocomplete để giữ nguyên trải nghiệm IDE.</p>
           </div>
           <div class="row" style="gap:6px;">
             <span class="badge badge-ok" id="clEngineModeBadge">builtin://native-zero-quota-v4.3</span>
@@ -861,14 +861,14 @@
           </div>
         </div>
 
-        <div class="cl-form-grid">
+        <div class="cl-form-grid" style="grid-template-columns: repeat(5, minmax(0, 1fr));">
           <div>
             <label style="display:block;font-size:11.3px;color:var(--muted);margin-bottom:4px;font-weight:700;">Chế Độ Công Cụ (Tool Mode)</label>
             <select id="clCfgToolMode" style="width:100%;">
-              <option value="text_tool_bridge">text_tool_bridge v3 (Khuyên dùng — 0.000000% Quota cả Tool + Text)</option>
+              <option value="text_tool_bridge">text_tool_bridge v3 (Khuyên dùng — 0% Quota cả Tool + Text)</option>
               <option value="native_tool_pad">native_tool_pad v4.3 (Native Tools + turn_commit + Cắt 0% Text)</option>
               <option value="safe_text_only">safe_text_only (Native Tools + Cắt 0% Text)</option>
-              <option value="raw_passthrough">raw_passthrough (Nguyên bản không cắt, vẫn lọc SAFETY)</option>
+              <option value="raw_passthrough">raw_passthrough (Nguyên bản không cắt)</option>
             </select>
           </div>
           <div>
@@ -876,8 +876,12 @@
             <input id="clCfgMinPad" type="number" min="0" max="200" value="0" style="width:100%;">
           </div>
           <div>
-            <label style="display:block;font-size:11.3px;color:var(--muted);margin-bottom:4px;font-weight:700;">Độ Dài Phụ Lục Đệm (Từ)</label>
+            <label style="display:block;font-size:11.3px;color:var(--muted);margin-bottom:4px;font-weight:700;">Đệm Claude (350 từ)</label>
             <input id="clCfgAppendixWords" type="number" min="100" max="800" value="350" style="width:100%;">
+          </div>
+          <div>
+            <label style="display:block;font-size:11.3px;color:#7dd3fc;margin-bottom:4px;font-weight:700;">Đệm Gemini TPU (1200 từ)</label>
+            <input id="clCfgGeminiAppendixWords" type="number" min="600" max="2400" value="1200" style="width:100%;">
           </div>
           <div>
             <label style="display:block;font-size:11.3px;color:var(--muted);margin-bottom:4px;font-weight:700;">H2 Warm Pool (0–16 kết nối)</label>
@@ -888,7 +892,11 @@
         <div class="cl-toggle-grid">
           <label class="cl-toggle-card">
             <input type="checkbox" id="clCfgEnabled" checked>
-            <span><span class="t-title">⚡ Bật Cắt 0% Quota Nội Tại</span><span class="t-desc">Chạy trực tiếp trên cổng :18990 của AGY Auto Switcher</span></span>
+            <span><span class="t-title">⚡ Bật Cắt 0% Quota cho Claude</span><span class="t-desc">Cắt 0.000000% toàn bộ Claude Opus / Sonnet trên :18990</span></span>
+          </label>
+          <label class="cl-toggle-card" style="border-color:rgba(56,189,248,0.45);">
+            <input type="checkbox" id="clCfgGeminiEnabled" checked>
+            <span><span class="t-title" style="color:#7dd3fc;">✦ Bật Cắt 0% Quota cho Gemini</span><span class="t-desc">Cắt sớm Carbon, Neon, Helium, Hydrogen &amp; Flash (trừ tạo ảnh/tab)</span></span>
           </label>
           <label class="cl-toggle-card">
             <input type="checkbox" id="clCfgSanitizeSys" checked>
@@ -3316,7 +3324,8 @@
     }
 
     function claudeEventBadge(typeStr) {
-      if (typeStr === 'claude_cut') return '<span class="badge badge-ok">CUT 0%</span>';
+      if (typeStr === 'claude_cut') return '<span class="badge badge-ok">CLAUDE CUT 0%</span>';
+      if (typeStr === 'gemini_cut') return '<span class="badge" style="background:rgba(14,165,233,0.22);color:#7dd3fc;border-color:rgba(56,189,248,0.55);">GEMINI CUT 0%</span>';
       if (typeStr === 'claude_safety_loop_shield') return '<span class="badge" style="background:rgba(168,85,247,0.18);color:#e9d5ff;border-color:rgba(192,132,252,0.5);">SHIELD 0t</span>';
       if (typeStr === 'claude_safety_fallback') return '<span class="badge badge-warn">SAFETY RECOVER</span>';
       if (typeStr === 'claude_upstream_safety') return '<span class="badge badge-danger">UPSTREAM SAFETY</span>';
@@ -3347,10 +3356,11 @@
         const d = await res.json();
         const hdrBadge = document.getElementById('hdrClaudeCutBadge');
         if (hdrBadge) {
-          const cuts = Number((d.stats || {}).claudeCutsTotal || 0);
-          const ltCuts = Number((d.lifetime || {}).claudeCutsTotal || 0);
+          const cuts = Number((d.stats || {}).claudeCutsTotal || 0) + Number((d.stats || {}).geminiCutsTotal || 0);
+          const ltCuts = Number((d.lifetime || {}).claudeCutsTotal || 0) + Number((d.lifetime || {}).geminiCutsTotal || 0);
           if (d.active) {
-            hdrBadge.textContent = (cuts > 0 || ltCuts > 0) ? ('0% · ' + (cuts || ltCuts) + ' cut') : '0% ON';
+            const labelPrefix = d.geminiActive ? 'Cl+Gem 0%' : 'Claude 0%';
+            hdrBadge.textContent = (cuts > 0 || ltCuts > 0) ? (labelPrefix + ' · ' + (cuts || ltCuts)) : labelPrefix;
             hdrBadge.style.background = 'rgba(34,197,94,0.18)';
             hdrBadge.style.color = '#4ade80';
           } else {
@@ -3382,11 +3392,15 @@
           }
         }
 
-        const cutDenom = Number(st.claudeStreamsTotal || 0);
-        const cutPct = cutDenom > 0 ? ((Number(st.claudeCutsTotal || 0) * 100) / cutDenom).toFixed(1) + '%' : 'Sẵn sàng';
+        const clCuts = Number(st.claudeCutsTotal || 0);
+        const gemCuts = Number(st.geminiCutsTotal || 0);
+        const totCuts = clCuts + gemCuts;
+        const cutDenom = Number(st.claudeStreamsTotal || 0) + Number(st.geminiStreamsTotal || 0);
+        const ltTotCuts = Number(lt.claudeCutsTotal || 0) + Number(lt.geminiCutsTotal || 0);
+        const cutPct = cutDenom > 0 ? ((totCuts * 100) / cutDenom).toFixed(1) + '%' : 'Sẵn sàng';
         document.getElementById('clKpiCutPct').textContent = cutPct;
         document.getElementById('clKpiCutSub').textContent =
-          (st.claudeCutsTotal || 0) + '/' + cutDenom + ' phiên (Sync→SSE: ' + (st.claudeSyncUpgradedTotal || 0) + ') · Tích lũy: ' + (lt.claudeCutsTotal || 0);
+          'Claude: ' + clCuts + ' · Gemini: ' + gemCuts + ' · Tích lũy: ' + ltTotCuts;
 
         const poolTot = Number(pool.hitsTotal || 0) + Number(pool.missesTotal || 0);
         document.getElementById('clKpiPoolHit').textContent = poolTot > 0 ? ((pool.hitPct || 0) + '%') : ((pool.readyCount || 0) + '/' + (pool.maxIdle || 0));
@@ -3437,9 +3451,11 @@
         if (!claudeConfigLoadedOnce && d.config) {
           claudeConfigLoadedOnce = true;
           document.getElementById('clCfgEnabled').checked = d.config.enabled !== false;
+          document.getElementById('clCfgGeminiEnabled').checked = d.config.geminiEnabled !== false;
           document.getElementById('clCfgToolMode').value = d.config.toolMode || 'text_tool_bridge';
           document.getElementById('clCfgMinPad').value = d.config.minPadChars ?? 0;
           document.getElementById('clCfgAppendixWords').value = d.config.appendixWords ?? 350;
+          document.getElementById('clCfgGeminiAppendixWords').value = d.config.geminiAppendixWords ?? 1200;
           document.getElementById('clCfgWarmPool').value = d.config.warmPoolSize ?? 4;
           document.getElementById('clCfgSanitizeSys').checked = d.config.sanitizeSystemForClaude !== false;
           document.getElementById('clCfgSafetyShield').checked = d.config.safetyLoopShieldEnabled !== false;
@@ -3506,9 +3522,11 @@
     async function saveClaudeRelayConfig() {
       const payload = {
         enabled: document.getElementById('clCfgEnabled').checked,
+        geminiEnabled: document.getElementById('clCfgGeminiEnabled').checked,
         toolMode: document.getElementById('clCfgToolMode').value,
         minPadChars: Number(document.getElementById('clCfgMinPad').value || 0),
         appendixWords: Number(document.getElementById('clCfgAppendixWords').value || 350),
+        geminiAppendixWords: Number(document.getElementById('clCfgGeminiAppendixWords').value || 1200),
         warmPoolSize: Number(document.getElementById('clCfgWarmPool').value || 4),
         sanitizeSystemForClaude: document.getElementById('clCfgSanitizeSys').checked,
         safetyLoopShieldEnabled: document.getElementById('clCfgSafetyShield').checked,

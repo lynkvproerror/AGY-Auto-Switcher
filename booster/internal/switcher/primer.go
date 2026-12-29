@@ -499,7 +499,8 @@ func (e *Engine) PrimeTimersWithOptions(ctx context.Context, opts PrimeOptions) 
 
 		freeWkOnly := IsFreeWeeklyOnlyGemini(q.Tier, q.WeeklyFraction, q.FiveHourFraction, q.FiveHourReset)
 		suppressAutoClaudePrime := !manual && e.IsClaudeRelayActive()
-		needGemWk := q.WeeklyReset == "" && q.WeeklyFraction >= 0.999 && (freeWkOnly || q.FiveHourFraction >= 0.999)
+		suppressAutoGeminiPrime := !manual && e.IsGeminiZeroQuotaActive()
+		needGemWk := !suppressAutoGeminiPrime && q.WeeklyReset == "" && q.WeeklyFraction >= 0.999 && (freeWkOnly || q.FiveHourFraction >= 0.999)
 		needClWk := !suppressAutoClaudePrime && q.HasClaudeQuota && q.ClaudeWeeklyReset == "" && q.ClaudeWeeklyFraction >= 0.999 && q.ClaudeFiveHourFraction >= 0.999
 
 		if needGemWk || needClWk {
@@ -554,9 +555,13 @@ func (e *Engine) PrimeTimersWithOptions(ctx context.Context, opts PrimeOptions) 
 		}
 	}
 	if !manual && e.IsClaudeRelayActive() {
-		// When BypassQuota Co-op Relay is active, Anthropic Claude streams burn 0.00% quota via early SSE cut;
+		// When BypassQuota Co-op Relay / built-in Zero-Quota Engine is active, Anthropic Claude streams burn 0.00% quota via early SSE cut;
 		// never send direct un-cut background Claude priming requests that would dent an untouched 100.0% bucket.
 		warmClaude = false
+	}
+	if !manual && e.IsGeminiZeroQuotaActive() {
+		// When Gemini Zero-Quota Engine is active, never send direct un-cut background Gemini priming requests that chip untouched 100.0% Gemini buckets.
+		warmGemini = false
 	}
 
 	minPreWarmWk := math.Min(0.95, cfg.EffectiveWeeklyThreshold()+0.05)

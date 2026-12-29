@@ -16,7 +16,7 @@ const (
 	maxOptimizerSessions             = 256
 	rereadDedupMinBytes              = 1024
 	rereadDedupMarker                = "[Relay lossless dedup: identical unmodified file already verbatim in turn #"
-	DefaultClaudeProactiveMaxBytes   = 680_000
+	DefaultClaudeProactiveMaxBytes   = 3_400_000
 	DefaultGeminiProactiveMaxBytes   = 3_400_000
 )
 

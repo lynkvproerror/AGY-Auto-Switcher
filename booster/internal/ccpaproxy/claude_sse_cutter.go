@@ -120,6 +120,7 @@ type SSECutOptions struct {
 	MinPadChars               int
 	BridgedTools              bool
 	NativeToolPad             bool
+	NativeToolBarrier         bool
 	AllowedToolNames          map[string]bool
 	ToolSchemaIndex           ToolSchemaIndex
 	EstimatedOrigPromptTokens int
@@ -142,6 +143,7 @@ type CCPASSECutEngine struct {
 	MinPadChars               int
 	BridgedTools              bool
 	NativeToolPad             bool
+	NativeToolBarrier         bool
 	AllowedToolNames          map[string]bool
 	ToolSchemaIndex           ToolSchemaIndex
 	EstimatedOrigPromptTokens int
@@ -151,6 +153,8 @@ type CCPASSECutEngine struct {
 	lineBuf        string
 	textBuf        string
 	inCallBlock    bool
+	inLeakBlock    bool
+	barrierSeen    bool
 	activeCallKind string // "fence" | "json_fence" | "xml"
 	atLineStart    bool
 
@@ -200,8 +204,9 @@ func NewCCPASSECutEngine(opts SSECutOptions) *CCPASSECutEngine {
 		CallOpenTag:      callOpen,
 		CallCloseTag:     callClose,
 		MinPadChars:      minPad,
-		BridgedTools:     opts.BridgedTools,
-		NativeToolPad:    opts.NativeToolPad,
+		BridgedTools:              opts.BridgedTools,
+		NativeToolPad:             opts.NativeToolPad,
+		NativeToolBarrier:         opts.NativeToolBarrier,
 		AllowedToolNames:          opts.AllowedToolNames,
 		ToolSchemaIndex:           opts.ToolSchemaIndex,
 		EstimatedOrigPromptTokens: opts.EstimatedOrigPromptTokens,
@@ -395,6 +400,88 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			break
 		}
 
+		if e.inLeakBlock {
+			const maxLeakHoldBytes = 128 * 1024
+			cutBreak := -1
+			for _, marker := range []string{"\n" + FenceCallOpen, "\n" + e.EndTag} {
+				if mIdx := strings.Index(e.textBuf, marker); mIdx != -1 && (cutBreak == -1 || mIdx < cutBreak) {
+					cutBreak = mIdx + 1
+				}
+			}
+			if closeIdx := strings.Index(e.textBuf, ToolResultLeakClose); closeIdx != -1 && (cutBreak == -1 || closeIdx < cutBreak) {
+				consume := closeIdx + len(ToolResultLeakClose)
+				if strings.HasPrefix(e.textBuf[consume:], "\r\n") {
+					consume += 2
+				} else if strings.HasPrefix(e.textBuf[consume:], "\n") {
+					consume += 1
+				}
+				e.BytesStripped += int64(consume)
+				e.textBuf = e.textBuf[consume:]
+				e.inLeakBlock = false
+				e.atLineStart = true
+				continue
+			}
+			hdrNL := strings.IndexByte(e.textBuf, '\n')
+			if hdrNL == -1 {
+				if len(e.textBuf) > maxLeakHoldBytes {
+					e.BytesStripped += int64(len(e.textBuf))
+					e.textBuf = ""
+					e.inLeakBlock = false
+				}
+				break
+			}
+			hdrLine := e.textBuf[:hdrNL]
+			rest := e.textBuf[hdrNL+1:]
+			// Single-line unclosed `[tool_result: name id=...] {"output":...}\n` without `[/tool_result]`
+			if brIdx := strings.IndexByte(hdrLine, ']'); brIdx != -1 && strings.HasPrefix(strings.TrimLeft(hdrLine[brIdx+1:], " \t"), "{") {
+				if len(rest) < len(ToolResultLeakClose) && strings.HasPrefix(ToolResultLeakClose, rest) {
+					break
+				}
+				consume := hdrNL + 1
+				e.BytesStripped += int64(consume)
+				e.textBuf = e.textBuf[consume:]
+				e.inLeakBlock = false
+				e.atLineStart = true
+				continue
+			}
+			trimmedRest := strings.TrimLeft(rest, " \t")
+			if strings.HasPrefix(trimmedRest, "{") {
+				bodyNL := strings.IndexByte(rest, '\n')
+				if bodyNL == -1 {
+					if len(e.textBuf) > maxLeakHoldBytes {
+						e.BytesStripped += int64(len(e.textBuf))
+						e.textBuf = ""
+						e.inLeakBlock = false
+					}
+					break
+				}
+				afterBodyLine := rest[bodyNL+1:]
+				if len(afterBodyLine) < len(ToolResultLeakClose) && strings.HasPrefix(ToolResultLeakClose, afterBodyLine) {
+					break
+				}
+				// Truncated 1-line JSON tool_result echo without closing [/tool_result]: drop header + JSON line!
+				consume := hdrNL + 1 + bodyNL + 1
+				e.BytesStripped += int64(consume)
+				e.textBuf = e.textBuf[consume:]
+				e.inLeakBlock = false
+				e.atLineStart = true
+				continue
+			}
+			if cutBreak != -1 {
+				e.BytesStripped += int64(cutBreak)
+				e.textBuf = e.textBuf[cutBreak:]
+				e.inLeakBlock = false
+				e.atLineStart = true
+				continue
+			}
+			if len(e.textBuf) > maxLeakHoldBytes {
+				e.BytesStripped += int64(len(e.textBuf))
+				e.textBuf = ""
+				e.inLeakBlock = false
+			}
+			break
+		}
+
 		if e.inCallBlock {
 			isJSONFallback := e.activeCallKind == "json_fence"
 			closeToken := e.activeCloseToken()
@@ -461,6 +548,9 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 		}
 
 		var candidates []markerCandidate
+		if leakIdx := strings.Index(e.textBuf, ToolResultLeakOpen); leakIdx != -1 {
+			candidates = append(candidates, markerCandidate{kind: "leak_open", idx: leakIdx})
+		}
 		if endIdx := strings.Index(e.textBuf, e.EndTag); endIdx != -1 {
 			candidates = append(candidates, markerCandidate{kind: "end", idx: endIdx})
 		}
@@ -490,6 +580,14 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 
 		if len(candidates) > 0 {
 			next := candidates[0]
+			if next.kind == "leak_open" {
+				before := e.textBuf[:next.idx]
+				e.emitTextPart(emitted, before)
+				e.BytesStripped += int64(len(ToolResultLeakOpen))
+				e.textBuf = e.textBuf[next.idx+len(ToolResultLeakOpen):]
+				e.inLeakBlock = true
+				continue
+			}
 			if next.kind == "end" || next.kind == "fuzzy_end" {
 				before := strings.TrimRight(e.textBuf[:next.idx], " \t\r\n")
 				tagLen := len(e.EndTag)
@@ -527,6 +625,9 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 		}
 
 		holdLen := longestPrefixSuffix(e.textBuf, e.EndTag)
+		if lHold := longestPrefixSuffix(e.textBuf, ToolResultLeakOpen); lHold > holdLen {
+			holdLen = lHold
+		}
 		if e.EndTag == DefaultEndTag {
 			if fHold := computeFuzzyVariantHoldLen(e.textBuf, e.atLineStart); fHold > holdLen {
 				holdLen = fHold
@@ -637,9 +738,12 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 		}
 		hasLaterRealNativeFC := false
 		for _, laterRaw := range parts[pIdx+1:] {
-			if lfc := asMap(asMap(laterRaw)["functionCall"]); lfc != nil && asString(lfc["name"]) != TurnCommitToolName {
-				hasLaterRealNativeFC = true
-				break
+			if lfc := asMap(asMap(laterRaw)["functionCall"]); lfc != nil {
+				lname := asString(lfc["name"])
+				if lname != TurnCommitToolName && lname != TurnBarrierToolName {
+					hasLaterRealNativeFC = true
+					break
+				}
 			}
 		}
 
@@ -654,16 +758,32 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 		}
 
 		if fc := asMap(part["functionCall"]); fc != nil {
-			if asString(fc["name"]) == TurnCommitToolName {
-				padStr := asString(asMap(fc["args"])["pad"])
-				e.PadCharsSeen += len(padStr)
+			fcName := asString(fc["name"])
+			if fcName == TurnBarrierToolName || fcName == TurnCommitToolName {
+				if sig := asString(part["thoughtSignature"]); sig != "" && !e.TagFound {
+					outParts = append(outParts, map[string]any{
+						"thought":          true,
+						"text":             "",
+						"thoughtSignature": sig,
+					})
+				}
+				if fcName == TurnBarrierToolName {
+					e.barrierSeen = true
+				} else {
+					padStr := asString(asMap(fc["args"])["pad"])
+					e.PadCharsSeen += len(padStr)
+				}
 				if b, err := marshalNoEscapeHTML(part); err == nil {
 					e.BytesStripped += int64(len(b))
 				}
 				e.TagFound = true
-				if !e.CutTriggered && (e.NativeFunctionCalls > 0 || e.TextCharsEmitted > 0 || e.ThoughtCharsEmitted > 0) {
+				if !hasLaterRealNativeFC && !e.CutTriggered && (e.NativeFunctionCalls > 0 || e.TextCharsEmitted > 0 || e.ThoughtCharsEmitted > 0) {
 					e.CutTriggered = true
-					e.CutReason = "native_turn_commit_cut"
+					if fcName == TurnBarrierToolName {
+						e.CutReason = "native_turn_barrier_cut"
+					} else {
+						e.CutReason = "native_turn_commit_cut"
+					}
 					triggerCutNow = true
 					break
 				}
@@ -692,12 +812,21 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 		}
 	}
 
+	if !triggerCutNow && e.barrierSeen && !e.CutTriggered && e.HasMeaningfulOutput() {
+		e.CutTriggered = true
+		e.CutReason = "native_turn_barrier_cut"
+		triggerCutNow = true
+	}
 	if !triggerCutNow && e.TagFound && e.tryTriggerCut(false) {
 		triggerCutNow = true
 	}
 
 	if finishReason != "" && !e.TagFound && !triggerCutNow && len(e.textBuf) > 0 {
-		if e.inCallBlock {
+		if e.inLeakBlock {
+			e.BytesStripped += int64(len(e.textBuf))
+			e.textBuf = ""
+			e.inLeakBlock = false
+		} else if e.inCallBlock {
 			isJSONFallback := e.activeCallKind == "json_fence"
 			scan := ScanBalancedJSONValue(e.textBuf, 0)
 			var parsed ParsedToolCallsResult
@@ -844,31 +973,37 @@ func (e *CCPASSECutEngine) Flush() string {
 		}
 	}
 	if len(e.textBuf) > 0 && !e.TagFound {
-		remaining := e.textBuf
-		if e.inCallBlock {
-			remaining = e.activeOpenToken() + e.textBuf
-		}
-		e.textBuf = ""
-		e.inCallBlock = false
-		e.activeCallKind = ""
-		e.TextCharsEmitted += len(remaining)
-		inner := map[string]any{
-			"candidates": []any{
-				map[string]any{
-					"content": map[string]any{
-						"role":  "model",
-						"parts": []any{map[string]any{"text": remaining}},
+		if e.inLeakBlock {
+			e.BytesStripped += int64(len(e.textBuf))
+			e.textBuf = ""
+			e.inLeakBlock = false
+		} else {
+			remaining := e.textBuf
+			if e.inCallBlock {
+				remaining = e.activeOpenToken() + e.textBuf
+			}
+			e.textBuf = ""
+			e.inCallBlock = false
+			e.activeCallKind = ""
+			e.TextCharsEmitted += len(remaining)
+			inner := map[string]any{
+				"candidates": []any{
+					map[string]any{
+						"content": map[string]any{
+							"role":  "model",
+							"parts": []any{map[string]any{"text": remaining}},
+						},
+						"index": 0,
 					},
-					"index": 0,
 				},
-			},
-		}
-		var payload any = inner
-		if e.wrappedResponse {
-			payload = map[string]any{"response": inner}
-		}
-		if b, err := marshalNoEscapeHTML(payload); err == nil {
-			out.WriteString("data: " + string(b) + "\n\n")
+			}
+			var payload any = inner
+			if e.wrappedResponse {
+				payload = map[string]any{"response": inner}
+			}
+			if b, err := marshalNoEscapeHTML(payload); err == nil {
+				out.WriteString("data: " + string(b) + "\n\n")
+			}
 		}
 	}
 	if (!e.Usage.Found || e.ProxySavedTokens > 0 || e.AutoCompactTokenFloor > 0) && (e.EstimatedOrigPromptTokens > 0 || e.AutoCompactTokenFloor > 0) {

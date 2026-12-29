@@ -361,10 +361,12 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 			if json.Unmarshal(raw, &persisted) == nil && persisted.Version >= 1 {
 				prevVer := persisted.Version
 				view = persisted.Config
-				// Smooth upgrade from v4 (Claude-only) -> v5 (Claude + Gemini enabled by default)
+				// Smooth upgrade from v4 (Claude-only) -> v5/v6 (Claude + Gemini 1800-word TPU buffer for 0.00% barrier cut)
 				if prevVer < 5 {
 					view.GeminiEnabled = initCfg.GeminiEnabled
 					view.GeminiAppendixWords = gemAppendix
+				} else if prevVer < 6 && view.GeminiAppendixWords <= 1200 {
+					view.GeminiAppendixWords = DefaultGeminiAppendixWords
 				}
 				view.ToolMode = NormalizeClaudeToolMode(view.ToolMode)
 				if view.AppendixWords < 100 {
@@ -639,7 +641,7 @@ func (e *NativeClaudeEngine) PersistState() {
 	poolSum := e.h2Pool.Summary()
 	e.mu.Lock()
 	payload := persistedClaudeStateFile{
-		Version:  5,
+		Version:  6,
 		SavedAt:  time.Now().UTC().Format(time.RFC3339),
 		Config:   e.cfg,
 		Lifetime: e.computeLifetimeLocked(optSum, poolSum),
@@ -1601,6 +1603,9 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 ) singleAttemptResult {
 	startedAt := time.Now()
 	modelID := asString(adaptRes.Body["model"])
+	if adaptRes.NativeToolBarrier {
+		modeLabel = "native_tool_barrier"
+	}
 	payloadBuf, err := marshalNoEscapeHTML(adaptRes.Body)
 	if err != nil {
 		return singleAttemptResult{outcome: "net_error", netErr: err}
@@ -1657,6 +1662,7 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 		MinPadChars:               minPadChars,
 		BridgedTools:              adaptRes.BridgedTools,
 		NativeToolPad:             adaptRes.NativeToolPad,
+		NativeToolBarrier:         adaptRes.NativeToolBarrier,
 		AllowedToolNames:          adaptRes.AllowedToolNames,
 		ToolSchemaIndex:           adaptRes.ToolSchemaIndex,
 		EstimatedOrigPromptTokens: estOrigPromptTokens,
@@ -2047,6 +2053,7 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 					"tailSnippet":       cutEngine.RecentTextTail,
 					"toolCount":         adaptRes.ToolCount,
 					"bridgedTools":      adaptRes.BridgedTools,
+					"nativeToolBarrier": adaptRes.NativeToolBarrier,
 					"payloadBytes":      len(payloadBuf),
 					"usage":             cutEngine.Usage,
 				})

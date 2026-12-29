@@ -20,10 +20,13 @@ const (
 	DefaultCallCloseTag        = "</agy_call>"
 	DefaultMinPadChars         = 0
 	DefaultAppendixWords       = 350
-	DefaultGeminiAppendixWords = 1200
+	DefaultGeminiAppendixWords = 1800
 	DefaultToolMode            = "text_tool_bridge"
+	TurnBarrierToolName        = "turn_barrier"
 	TurnCommitToolName         = "turn_commit"
-	ClaudeEngineVersion        = "4.4.0-dual-zero-quota"
+	ToolResultLeakOpen         = "[tool_result:"
+	ToolResultLeakClose        = "[/tool_result]"
+	ClaudeEngineVersion        = "4.4.1-dual-zero-quota"
 )
 
 var unsafeToolDescRe = regexp.MustCompile(`(?i)\b(?:keygen|crack|exploit|bypass|patch\s*binary|dll\s*proxy|z3\s*smt|anti-?cheat|unpack\s+full|reverse\s+engineer)\b`)
@@ -589,7 +592,7 @@ func normalizeSingleCallCandidate(item map[string]any, allowedToolNames map[stri
 	if rawName == "" {
 		rawName = strings.TrimSpace(asString(item["tool"]))
 	}
-	if rawName == "" {
+	if rawName == "" || rawName == TurnCommitToolName || rawName == TurnBarrierToolName {
 		return nil, 0
 	}
 	if len(allowedToolNames) > 0 && !allowedToolNames[rawName] {

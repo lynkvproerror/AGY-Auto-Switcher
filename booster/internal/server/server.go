@@ -969,7 +969,8 @@ func (s *Server) Handler() http.Handler {
 				_, _ = s.switcherEngine.RefreshQuotas(ctx, "")
 				pCtx, cancelP := context.WithTimeout(context.Background(), timeout)
 				defer cancelP()
-				_, _ = s.switcherEngine.PrimeUntouchedTimers(pCtx, true)
+				manualPrime := !s.switcherEngine.IsGeminiZeroQuotaActive() && !s.switcherEngine.IsClaudeRelayActive()
+				_, _ = s.switcherEngine.PrimeUntouchedTimers(pCtx, manualPrime)
 			}()
 			if famTriggered {
 				go func() {

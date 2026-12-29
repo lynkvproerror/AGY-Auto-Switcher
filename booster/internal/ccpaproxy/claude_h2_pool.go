@@ -26,6 +26,7 @@ type H2PoolSummary struct {
 	WarmedTotal           uint64  `json:"warmedTotal"`
 	EvictedTotal          uint64  `json:"evictedTotal"`
 	WarmErrorsTotal       uint64  `json:"warmErrorsTotal"`
+	ZeroLingerResetsTotal uint64  `json:"zeroLingerResetsTotal"`
 	HandshakeMsSavedTotal int64   `json:"handshakeMsSavedTotal"`
 	LastHandshakeMs       int64   `json:"lastHandshakeMs"`
 }
@@ -42,31 +43,59 @@ type DedicatedH2Session struct {
 	createdAt        time.Time
 
 	connMu   sync.Mutex
+	tcpConns []*net.TCPConn
 	rawConns []net.Conn
 	closed   bool
 }
 
 // Destroy closes the dedicated HTTP/2 transport and any underlying TCP/TLS connections immediately.
 func (s *DedicatedH2Session) Destroy() {
+	_ = s.DestroyWithReset(false)
+}
+
+// DestroyWithReset tears down the dedicated HTTP/2 session; when zeroLinger is true, it sets SO_LINGER=0
+// on tracked TCP sockets before closing so the OS kernel emits an immediate TCP RST with zero TLS/TCP flush delay.
+func (s *DedicatedH2Session) DestroyWithReset(zeroLinger bool) int {
 	if s == nil {
-		return
+		return 0
 	}
 	s.connMu.Lock()
 	if s.closed {
 		s.connMu.Unlock()
-		return
+		return 0
 	}
 	s.closed = true
+	tcps := s.tcpConns
+	s.tcpConns = nil
 	conns := s.rawConns
 	s.rawConns = nil
 	s.connMu.Unlock()
 
+	resets := 0
+	if zeroLinger {
+		for _, tc := range tcps {
+			_ = tc.SetLinger(0)
+			_ = tc.Close()
+			resets++
+		}
+	}
 	if s.Transport != nil {
 		s.Transport.CloseIdleConnections()
 	}
 	for _, c := range conns {
+		if zeroLinger {
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+		}
 		_ = c.Close()
 	}
+	if !zeroLinger {
+		for _, tc := range tcps {
+			_ = tc.Close()
+		}
+	}
+	return resets
 }
 
 func (s *DedicatedH2Session) isAlive(maxAge time.Duration) bool {
@@ -114,10 +143,11 @@ type H2WarmPool struct {
 	consecFailures   int
 	hitsTotal        uint64
 	missesTotal      uint64
-	warmedTotal      uint64
-	evictedTotal     uint64
-	warmErrorsTotal  uint64
-	handshakeSavedMs int64
+	warmedTotal           uint64
+	evictedTotal          uint64
+	warmErrorsTotal       uint64
+	zeroLingerResetsTotal uint64
+	handshakeSavedMs      int64
 	lastHandshakeMs  int64
 
 	stopCh chan struct{}
@@ -248,6 +278,9 @@ func (p *H2WarmPool) buildDedicatedSession(prewarmHandshake bool) (*DedicatedH2S
 			_ = tc.SetNoDelay(true)
 			_ = tc.SetKeepAlive(true)
 			_ = tc.SetKeepAlivePeriod(15 * time.Second)
+			sess.connMu.Lock()
+			sess.tcpConns = append(sess.tcpConns, tc)
+			sess.connMu.Unlock()
 		}
 		tlsCfg := &tls.Config{
 			ServerName:         p.serverName,
@@ -290,6 +323,9 @@ func (p *H2WarmPool) buildDedicatedSession(prewarmHandshake bool) (*DedicatedH2S
 				_ = tc.SetKeepAlivePeriod(15 * time.Second)
 			}
 			sess.connMu.Lock()
+			if tc, ok := c.(*net.TCPConn); ok {
+				sess.tcpConns = append(sess.tcpConns, tc)
+			}
 			sess.rawConns = append(sess.rawConns, c)
 			sess.connMu.Unlock()
 			return c, nil
@@ -319,6 +355,9 @@ func (p *H2WarmPool) buildDedicatedSession(prewarmHandshake bool) (*DedicatedH2S
 				_ = tc.SetNoDelay(true)
 				_ = tc.SetKeepAlive(true)
 				_ = tc.SetKeepAlivePeriod(15 * time.Second)
+				sess.connMu.Lock()
+				sess.tcpConns = append(sess.tcpConns, tc)
+				sess.connMu.Unlock()
 			}
 			tlsC := tls.Client(rawC, &tls.Config{
 				ServerName:         p.serverName,
@@ -466,7 +505,16 @@ func (p *H2WarmPool) Release(sess *DedicatedH2Session, hardDestroy bool) {
 	if sess == nil {
 		return
 	}
-	if hardDestroy || p == nil || !sess.isAlive(p.maxAge) {
+	if hardDestroy {
+		resets := sess.DestroyWithReset(true)
+		if p != nil && resets > 0 {
+			p.mu.Lock()
+			p.zeroLingerResetsTotal += uint64(resets)
+			p.mu.Unlock()
+		}
+		return
+	}
+	if p == nil || !sess.isAlive(p.maxAge) {
 		sess.Destroy()
 		return
 	}
@@ -508,6 +556,7 @@ func (p *H2WarmPool) Summary() H2PoolSummary {
 		WarmedTotal:           p.warmedTotal,
 		EvictedTotal:          p.evictedTotal,
 		WarmErrorsTotal:       p.warmErrorsTotal,
+		ZeroLingerResetsTotal: p.zeroLingerResetsTotal,
 		HandshakeMsSavedTotal: p.handshakeSavedMs,
 		LastHandshakeMs:       p.lastHandshakeMs,
 	}

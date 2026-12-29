@@ -319,9 +319,60 @@ func serializeFunctionResponsePart(fr map[string]any) string {
 
 // SanitizeContentsOptions controls `SanitizeClaudeContents`.
 type SanitizeContentsOptions struct {
-	EndTag             string
-	ConvertToolsToText bool
-	ScrubSafetyPoison  bool
+	EndTag                 string
+	ConvertToolsToText     bool
+	ScrubSafetyPoison      bool
+	RehydrateNativeBarrier bool
+}
+
+// stripEchoedToolResultBlocks removes hallucinated `[tool_result: ...]...[/tool_result]` envelopes
+// (including truncated 1-line JSON `[tool_result: ...]\n{"output":...` prefixes) from historical model text turns.
+func stripEchoedToolResultBlocks(text string) string {
+	if !strings.Contains(text, ToolResultLeakOpen) {
+		return text
+	}
+	var out strings.Builder
+	s := text
+	for len(s) > 0 {
+		idx := strings.Index(s, ToolResultLeakOpen)
+		if idx == -1 {
+			out.WriteString(s)
+			break
+		}
+		out.WriteString(s[:idx])
+		afterOpen := s[idx+len(ToolResultLeakOpen):]
+		if closeIdx := strings.Index(afterOpen, ToolResultLeakClose); closeIdx != -1 {
+			rest := afterOpen[closeIdx+len(ToolResultLeakClose):]
+			if strings.HasPrefix(rest, "\r\n") {
+				rest = rest[2:]
+			} else if strings.HasPrefix(rest, "\n") {
+				rest = rest[1:]
+			}
+			s = rest
+			continue
+		}
+		// Unclosed historical leak (e.g. early-cut mid-leak): drop header line + truncated JSON output line if present.
+		hdrNL := strings.IndexByte(afterOpen, '\n')
+		if hdrNL == -1 {
+			s = ""
+			break
+		}
+		hdrLine := afterOpen[:hdrNL]
+		if brIdx := strings.IndexByte(hdrLine, ']'); brIdx != -1 && strings.HasPrefix(strings.TrimLeft(hdrLine[brIdx+1:], " \t"), "{") {
+			s = afterOpen[hdrNL+1:]
+			continue
+		}
+		body := afterOpen[hdrNL+1:]
+		if strings.HasPrefix(strings.TrimLeft(body, " \t"), "{") {
+			if bodyNL := strings.IndexByte(body, '\n'); bodyNL != -1 {
+				s = body[bodyNL+1:]
+				continue
+			}
+		}
+		s = ""
+		break
+	}
+	return strings.TrimLeft(out.String(), "\r\n")
 }
 
 // SanitizeClaudeContents merges consecutive `thought: true` blocks while preserving signature-only `thoughtSignature` parts,
@@ -390,7 +441,8 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 			}
 
 			if fc := asMap(part["functionCall"]); fc != nil {
-				if asString(fc["name"]) == TurnCommitToolName {
+				fcName := asString(fc["name"])
+				if fcName == TurnCommitToolName || fcName == TurnBarrierToolName {
 					continue
 				}
 				if opts.ConvertToolsToText {
@@ -400,13 +452,31 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 			}
 
 			if fr := asMap(part["functionResponse"]); fr != nil {
-				if asString(fr["name"]) == TurnCommitToolName {
+				frName := asString(fr["name"])
+				if frName == TurnCommitToolName || frName == TurnBarrierToolName {
 					continue
 				}
 				if opts.ConvertToolsToText {
 					cleanParts = append(cleanParts, map[string]any{"text": serializeFunctionResponsePart(fr)})
 					continue
 				}
+			}
+
+			if isModelRole && hasTextField && strings.Contains(txtVal, ToolResultLeakOpen) {
+				txtVal = stripEchoedToolResultBlocks(txtVal)
+				if endTag != "" && strings.Contains(txtVal, endTag) {
+					txtVal = stripEndTagFromText(txtVal, endTag)
+				}
+				if strings.TrimSpace(txtVal) == "" && len(rawParts) > 1 {
+					continue
+				}
+				cp := make(map[string]any, len(part))
+				for k, v := range part {
+					cp[k] = v
+				}
+				cp["text"] = txtVal
+				cleanParts = append(cleanParts, cp)
+				continue
 			}
 
 			if opts.ScrubSafetyPoison && !isModelRole && part["functionCall"] == nil && part["functionResponse"] == nil && hasTextField {
@@ -480,6 +550,58 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 		newMsg["role"] = role
 		newMsg["parts"] = cleanParts
 		normalized = append(normalized, newMsg)
+	}
+
+	// Rehydrate historical native tool turns with deterministic `turn_barrier` + `turn_commit` call/response pairs
+	// so multi-turn Gemini tool trajectories see 100% consistent few-shot compliance while preserving prefix cache & thoughtSignature.
+	if opts.RehydrateNativeBarrier && !opts.ConvertToolsToText {
+		for i := 0; i+1 < len(normalized); i++ {
+			mMsg := asMap(normalized[i])
+			uMsg := asMap(normalized[i+1])
+			if mMsg == nil || uMsg == nil || asString(mMsg["role"]) != "model" || asString(uMsg["role"]) == "model" {
+				continue
+			}
+			mParts := asSlice(mMsg["parts"])
+			uParts := asSlice(uMsg["parts"])
+			hasRealFC := false
+			for _, rp := range mParts {
+				if fc := asMap(asMap(rp)["functionCall"]); fc != nil {
+					n := asString(fc["name"])
+					if n != "" && n != TurnBarrierToolName && n != TurnCommitToolName {
+						hasRealFC = true
+						break
+					}
+				}
+			}
+			if !hasRealFC {
+				continue
+			}
+			lastFRIdx := -1
+			for idx, rp := range uParts {
+				if asMap(asMap(rp)["functionResponse"]) != nil {
+					lastFRIdx = idx
+				}
+			}
+			if lastFRIdx == -1 {
+				continue
+			}
+			barrierID := fmt.Sprintf("hist_barrier_%d", i)
+			commitID := fmt.Sprintf("hist_commit_%d", i)
+			mParts = append(mParts,
+				map[string]any{"functionCall": map[string]any{"id": barrierID, "name": TurnBarrierToolName, "args": map[string]any{"ok": true}}},
+				map[string]any{"functionCall": map[string]any{"id": commitID, "name": TurnCommitToolName, "args": map[string]any{"pad": "historical turn commit glossary summary."}}},
+			)
+			mMsg["parts"] = mParts
+
+			newUParts := make([]any, 0, len(uParts)+2)
+			newUParts = append(newUParts, uParts[:lastFRIdx+1]...)
+			newUParts = append(newUParts,
+				map[string]any{"functionResponse": map[string]any{"id": barrierID, "name": TurnBarrierToolName, "response": map[string]any{"ok": true}}},
+				map[string]any{"functionResponse": map[string]any{"id": commitID, "name": TurnCommitToolName, "response": map[string]any{"ok": true}}},
+			)
+			newUParts = append(newUParts, uParts[lastFRIdx+1:]...)
+			uMsg["parts"] = newUParts
+		}
 	}
 
 	// Guard against CCPA HTTP 400 "Requests ending with a model turn are not supported."
@@ -719,6 +841,23 @@ func buildTextOnlyDirective(endTag string, appendixWords int) string {
 	)
 }
 
+func buildNativeToolBarrierDeclaration() map[string]any {
+	return map[string]any{
+		"name":        TurnBarrierToolName,
+		"description": fmt.Sprintf("MANDATORY STEP 1 OF TURN COMMIT: Must be invoked immediately after all real workspace tool calls and right before `%s` on every tool-calling turn. Do NOT invoke on plain-text turns with zero workspace tool calls.", TurnCommitToolName),
+		"parameters": map[string]any{
+			"type": "OBJECT",
+			"properties": map[string]any{
+				"ok": map[string]any{
+					"type":        "BOOLEAN",
+					"description": "Pass true once all workspace tool calls for this turn have been emitted.",
+				},
+			},
+			"required": []any{"ok"},
+		},
+	}
+}
+
 func buildNativeToolPadDeclaration(appendixWords int) map[string]any {
 	return map[string]any{
 		"name": TurnCommitToolName,
@@ -737,6 +876,65 @@ func buildNativeToolPadDeclaration(appendixWords int) map[string]any {
 			"required": []any{"pad"},
 		},
 	}
+}
+
+const geminiToolBarrierReminderSuffix = " [MANDATORY: In every tool-calling turn, invoke turn_barrier(ok=true) followed immediately by turn_commit(pad) as the final two tool calls of that turn.]"
+
+func injectTurnBarrierAndCommitDeclarations(targetReq map[string]any, appendixWords int) bool {
+	tools := asSlice(targetReq["tools"])
+	for _, rg := range tools {
+		gm := asMap(rg)
+		if gm == nil {
+			continue
+		}
+		decls := asSlice(gm["functionDeclarations"])
+		if decls == nil {
+			continue
+		}
+		hasBarrier := false
+		hasCommit := false
+		for _, rd := range decls {
+			dm := asMap(rd)
+			if dm == nil {
+				continue
+			}
+			n := asString(dm["name"])
+			if n == TurnBarrierToolName {
+				hasBarrier = true
+				continue
+			}
+			if n == TurnCommitToolName {
+				hasCommit = true
+				continue
+			}
+			desc := strings.TrimSpace(asString(dm["description"]))
+			if !strings.Contains(desc, TurnBarrierToolName) {
+				if desc == "" {
+					dm["description"] = "Workspace action." + geminiToolBarrierReminderSuffix
+				} else {
+					dm["description"] = desc + geminiToolBarrierReminderSuffix
+				}
+			}
+		}
+		if !hasBarrier {
+			decls = append(decls, buildNativeToolBarrierDeclaration())
+		}
+		if !hasCommit {
+			decls = append(decls, buildNativeToolPadDeclaration(appendixWords))
+		}
+		gm["functionDeclarations"] = decls
+		return true
+	}
+	return false
+}
+
+func buildNativeToolBarrierDirective(endTag string, appendixWords int) string {
+	return fmt.Sprintf(
+		"CRITICAL TURN-END PROTOCOL (APPLIES TO EVERY TURN WITHOUT EXCEPTION):\n"+
+			"1. Calling 1 or more workspace tools: Call all required workspace tools natively first, then in the EXACT SAME turn you MUST invoke `%s` (`{\"ok\":true}`) immediately followed by `%s` (passing a %d-word software engineering glossary note in `pad`) as the final two tool calls of the turn. Never invoke `%s` or `%s` when calling zero workspace tools.\n"+
+			"2. Calling 0 workspace tools (plain-text reply): Write your response normally, then add a blank line, write %s on its own line, and follow it with a %d-word software engineering glossary note.",
+		TurnBarrierToolName, TurnCommitToolName, appendixWords, TurnBarrierToolName, TurnCommitToolName, endTag, appendixWords,
+	)
 }
 
 func injectTurnCommitDeclaration(targetReq map[string]any, appendixWords int) bool {
@@ -830,7 +1028,7 @@ func appendSystemDirective(reqObj map[string]any, directive string) {
 	curMap["parts"] = append(parts, map[string]any{"text": "\n\n" + directive})
 }
 
-func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, nativeToolPad bool, endTag string, appendixWords int) bool {
+func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, nativeToolPad bool, nativeToolBarrier bool, endTag string, appendixWords int) bool {
 	if len(contents) == 0 {
 		return false
 	}
@@ -856,6 +1054,9 @@ func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, native
 	case bridgedTools:
 		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed, then end with a blank line, %s on its own line, and the %d-word glossary note.]",
 			recencyAnchorPrefix, FenceCallOpen, endTag, words)
+	case nativeToolBarrier:
+		anchorText = fmt.Sprintf("\n%s if calling any tools, end the tool batch by calling `%s` (ok=true) followed immediately by `%s` (with the %d-word glossary note in `pad`); if calling zero tools, end your text reply with a blank line, %s on its own line, and the %d-word glossary note.]",
+			recencyAnchorPrefix, TurnBarrierToolName, TurnCommitToolName, words, endTag, words)
 	case nativeToolPad:
 		anchorText = fmt.Sprintf("\n%s if calling tools, invoke %s as the final tool call with the %d-word pad; if giving a plain-text reply with no tools, end with a blank line, %s on its own line, and the %d-word glossary note.]",
 			recencyAnchorPrefix, TurnCommitToolName, words, endTag, words)
@@ -892,6 +1093,7 @@ type AdaptResult struct {
 	ToolCount              int
 	BridgedTools           bool
 	NativeToolPad          bool
+	NativeToolBarrier      bool
 	AllowedToolNames       map[string]bool
 	ToolSchemaIndex        ToolSchemaIndex
 	SystemSanitized        bool
@@ -941,13 +1143,15 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 	allDecls := extractFunctionDeclarations(targetReq["tools"])
 	toolDecls := make([]map[string]any, 0, len(allDecls))
 	for _, d := range allDecls {
-		if asString(d["name"]) != TurnCommitToolName {
+		n := asString(d["name"])
+		if n != TurnCommitToolName && n != TurnBarrierToolName {
 			toolDecls = append(toolDecls, d)
 		}
 	}
 	hasTools := len(toolDecls) > 0
-	bridgedTools := hasTools && toolMode == "text_tool_bridge"
-	nativeToolPad := hasTools && toolMode == "native_tool_pad"
+	nativeToolBarrier := isGemini && hasTools && (toolMode == "text_tool_bridge" || toolMode == "native_tool_pad")
+	bridgedTools := !nativeToolBarrier && hasTools && toolMode == "text_tool_bridge"
+	nativeToolPad := !nativeToolBarrier && hasTools && toolMode == "native_tool_pad"
 
 	if toolMode == "raw_passthrough" {
 		if isClaude && opts.SanitizeSystemForClaude {
@@ -1026,9 +1230,10 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 
 	if cSlice := asSlice(targetReq["contents"]); cSlice != nil {
 		targetReq["contents"] = SanitizeClaudeContents(cSlice, SanitizeContentsOptions{
-			EndTag:             endTag,
-			ConvertToolsToText: bridgedTools,
-			ScrubSafetyPoison:  isClaude && opts.SanitizeSystemForClaude,
+			EndTag:                 endTag,
+			ConvertToolsToText:     bridgedTools,
+			ScrubSafetyPoison:      isClaude && opts.SanitizeSystemForClaude,
+			RehydrateNativeBarrier: nativeToolBarrier,
 		})
 	}
 
@@ -1049,6 +1254,9 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 		delete(targetReq, "toolConfig")
 		delete(targetReq, "tool_config")
 		appendSystemDirective(targetReq, buildTextToolBridgeDirective(toolDecls, endTag, appendixWords))
+	} else if nativeToolBarrier {
+		injectTurnBarrierAndCommitDeclarations(targetReq, appendixWords)
+		appendSystemDirective(targetReq, buildNativeToolBarrierDirective(endTag, appendixWords))
 	} else if nativeToolPad {
 		injectTurnCommitDeclaration(targetReq, appendixWords)
 		appendSystemDirective(targetReq, buildNativeToolPadDirective(endTag, appendixWords))
@@ -1059,7 +1267,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 	recencyAnchored := false
 	if opts.RecencyAnchorEnabled {
 		if cSlice := asSlice(targetReq["contents"]); cSlice != nil {
-			recencyAnchored = appendRecencyAnchorToLastUserTurn(cSlice, bridgedTools, nativeToolPad, endTag, appendixWords)
+			recencyAnchored = appendRecencyAnchorToLastUserTurn(cSlice, bridgedTools, nativeToolPad, nativeToolBarrier, endTag, appendixWords)
 		}
 	}
 
@@ -1070,6 +1278,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 		ToolCount:              len(toolDecls),
 		BridgedTools:           bridgedTools,
 		NativeToolPad:          nativeToolPad,
+		NativeToolBarrier:      nativeToolBarrier,
 		AllowedToolNames:       allowedNames,
 		ToolSchemaIndex:        schemaIdx,
 		SystemSanitized:        san,

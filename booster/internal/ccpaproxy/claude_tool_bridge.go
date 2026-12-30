@@ -28,7 +28,7 @@ const (
 	TurnCommitToolName         = "turn_commit"
 	ToolResultLeakOpen         = "[tool_result:"
 	ToolResultLeakClose        = "[/tool_result]"
-	ClaudeEngineVersion        = "4.5.5-dual-zero-quota"
+	ClaudeEngineVersion        = "4.5.6-dual-zero-quota"
 )
 
 // CanonicalToolName trims whitespace and strips Gemini's internal `default_api:` namespace prefix if present.

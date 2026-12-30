@@ -1535,7 +1535,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 		targetReq["contents"] = SanitizeClaudeContents(cSlice, SanitizeContentsOptions{
 			EndTag:                      endTag,
 			ConvertToolsToText:          bridgedTools,
-			ScrubSafetyPoison:           isClaude && opts.SanitizeSystemForClaude,
+			ScrubSafetyPoison:           opts.SanitizeSystemForClaude,
 			RehydrateNativeBarrier:      nativeToolBarrier,
 			RehydrateForcedCommitEndTag: geminiStreamCut || forcedTurnCommit,
 		})
@@ -1555,13 +1555,17 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 			allowedNames[asString(d["name"])] = true
 		}
 		delete(targetReq, "tools")
-		delete(targetReq, "toolConfig")
 		delete(targetReq, "tool_config")
+		targetReq["toolConfig"] = map[string]any{
+			"functionCallingConfig": map[string]any{"mode": "NONE"},
+		}
 		appendSystemDirective(targetReq, buildGeminiUnbufferedBridgeDirective(toolDecls, endTag, appendixWords))
 	} else if geminiStreamCut {
 		delete(targetReq, "tools")
-		delete(targetReq, "toolConfig")
 		delete(targetReq, "tool_config")
+		targetReq["toolConfig"] = map[string]any{
+			"functionCallingConfig": map[string]any{"mode": "NONE"},
+		}
 		appendSystemDirective(targetReq, buildGeminiUnbufferedTextOnlyDirective(endTag, appendixWords))
 	} else if forcedTurnCommit && bridgedTools {
 		schemaIdx = BuildToolSchemaIndex(toolDecls)

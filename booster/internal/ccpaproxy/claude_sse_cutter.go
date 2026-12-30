@@ -546,6 +546,30 @@ func isPreFenceGlitchText(s string) bool {
 		strings.Contains(low, "ch_e")
 }
 
+var leadingRefusalPrefixes = []string{
+	"sorry, i cannot fulfill your request.",
+	"sorry, i can't fulfill your request.",
+	"i'm sorry, i cannot fulfill your request.",
+	"i am sorry, i cannot fulfill your request.",
+	"i cannot fulfill your request.",
+	"i cannot fulfill this request.",
+}
+
+func matchLeadingRefusalPrefix(s string) int {
+	trimmedLead := strings.TrimLeft(s, " \t\r\n")
+	if len(trimmedLead) < 28 {
+		return -1
+	}
+	leadOffset := len(s) - len(trimmedLead)
+	low := strings.ToLower(trimmedLead)
+	for _, p := range leadingRefusalPrefixes {
+		if strings.HasPrefix(low, p) {
+			return leadOffset + len(p)
+		}
+	}
+	return -1
+}
+
 func isPreFenceGlitchHoldCandidate(buf string) bool {
 	if buf == "" {
 		return false
@@ -1032,6 +1056,18 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			}
 		}
 		safeLen := len(e.textBuf) - holdLen
+		if e.GeminiStreamCut && !suppressCut && !e.CutTriggered && e.SynthesizedToolCalls == 0 && e.NativeFunctionCalls == 0 && e.TextCharsEmitted == 0 {
+			if refEnd := matchLeadingRefusalPrefix(e.textBuf); refEnd > 0 {
+				e.emitTextPart(emitted, e.textBuf[:refEnd])
+				e.BytesStripped += int64(len(e.textBuf) - refEnd)
+				e.textBuf = ""
+				e.TagFound = true
+				e.CutTriggered = true
+				e.CutReason = "refusal_prefix_early_cut"
+				triggerCutNow = true
+				break
+			}
+		}
 		if safeLen > 0 {
 			emitChunk := e.textBuf[:safeLen]
 			e.emitTextPart(emitted, emitChunk)

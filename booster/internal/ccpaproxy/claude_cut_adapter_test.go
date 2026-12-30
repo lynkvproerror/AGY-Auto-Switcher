@@ -160,17 +160,34 @@ func TestClaudeAdapter_ContextOptimizer_AppendOnlyToolsSystemPinAndLosslessRerea
 		t.Fatalf("unexpected dedup outputs: turn2Len=%d turn4=%q turn8Len=%d", len(turn2Out), turn4Out, len(turn8Out))
 	}
 
-	// ID-less Gemini native functionCall / functionResponse pairs MUST also deduplicate losslessly via per-tool FIFO matching!
+	// ID-less Gemini native functionCall / functionResponse pairs MUST also deduplicate losslessly via per-tool FIFO matching,
+	// even when interspersed with read-only fastsh `python -c` commands containing `str.replace(` / `>` comparisons or read-only `gitnexus` MCP queries!
 	idlessContents := []any{
 		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "inspect gemini.go"}}},
 		map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{"Path": "booster/gemini.go", "StartLine": 1, "EndLine": 50}}}}},
 		map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": bigBody}}}}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{"name": "call_mcp_tool", "args": map[string]any{
+				"ServerName": "fastsh",
+				"ToolName":   "run",
+				"Arguments":  map[string]any{"cmd": `python -c "s='a\\nb'; print(len(s) > 1, s.replace('\\n',' '))"`},
+			}}},
+			map[string]any{"functionCall": map[string]any{"name": "call_mcp_tool", "args": map[string]any{
+				"ServerName": "gitnexus",
+				"ToolName":   "impact",
+				"Arguments":  map[string]any{"target": "AdaptCCPARequest", "direction": "upstream"},
+			}}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"name": "call_mcp_tool", "response": map[string]any{"output": "True a b"}}},
+			map[string]any{"functionResponse": map[string]any{"name": "call_mcp_tool", "response": map[string]any{"output": "risk: LOW"}}},
+		}},
 		map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{"Path": "booster/gemini.go", "StartLine": 1, "EndLine": 50}}}}},
 		map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": bigBody}}}}},
 	}
 	idlessDedup := opt.DedupRepeatedFileReads(idlessContents)
 	if idlessDedup.Hits != 1 || idlessDedup.SavedBytes < 1000 {
-		t.Fatalf("expected 1 dedup hit on ID-less Gemini read_file history, got %+v", idlessDedup)
+		t.Fatalf("expected 1 dedup hit preserved across read-only python str.replace/> and gitnexus MCP queries, got %+v", idlessDedup)
 	}
 }
 

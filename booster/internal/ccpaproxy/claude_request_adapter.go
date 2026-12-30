@@ -49,6 +49,38 @@ func NormalizeClaudeToolMode(raw string) string {
 	return DefaultToolMode
 }
 
+func hasExcludedNonConversationalGeminiMarker(s string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.HasPrefix(s, "tab_") ||
+		strings.Contains(s, "tab_jump") ||
+		strings.Contains(s, "image") ||
+		strings.Contains(s, "banana") ||
+		strings.Contains(s, "embedding") ||
+		strings.Contains(s, "tts") ||
+		strings.Contains(s, "veo") ||
+		strings.Contains(s, "imagen") ||
+		strings.Contains(s, "gpt") ||
+		strings.Contains(s, "openai") ||
+		strings.Contains(s, "o1-") ||
+		strings.Contains(s, "o3-") ||
+		strings.Contains(s, "o4-")
+}
+
+func hasConversationalGeminiMarker(s string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.Contains(s, "gemini") ||
+		strings.Contains(s, "orchestrator") ||
+		strings.Contains(s, "carbon") ||
+		strings.Contains(s, "neon") ||
+		strings.Contains(s, "helium") ||
+		strings.Contains(s, "hydrogen") ||
+		strings.Contains(s, "argon")
+}
+
 // IsGeminiZeroQuotaEligibleModel reports whether modelID is a conversational/agentic Google Gemini or Orchestrator model
 // eligible for HTTP/2 `RST_STREAM(CANCEL=0x8)` Zero-Quota cutting, excluding image generation and tab autocomplete models.
 func IsGeminiZeroQuotaEligibleModel(modelID string) bool {
@@ -56,22 +88,18 @@ func IsGeminiZeroQuotaEligibleModel(modelID string) bool {
 	if low == "" || IsAnthropicClaudeModel(low) {
 		return false
 	}
-	if strings.HasPrefix(low, "tab_") ||
-		strings.Contains(low, "tab_jump") ||
-		strings.Contains(low, "image") ||
-		strings.Contains(low, "banana") ||
-		strings.Contains(low, "embedding") ||
-		strings.Contains(low, "tts") ||
-		strings.Contains(low, "veo") ||
-		strings.Contains(low, "imagen") {
+	slug, lbl := lookupDynamicPlaceholderMeta(low)
+	if hasExcludedNonConversationalGeminiMarker(low) ||
+		hasExcludedNonConversationalGeminiMarker(slug) ||
+		hasExcludedNonConversationalGeminiMarker(lbl) {
 		return false
 	}
-	return strings.Contains(low, "gemini") ||
-		strings.Contains(low, "orchestrator") ||
-		strings.Contains(low, "carbon") ||
-		strings.Contains(low, "neon") ||
-		strings.Contains(low, "helium") ||
-		strings.Contains(low, "hydrogen")
+	if staticGeminiConversationalPlaceholders[low] {
+		return true
+	}
+	return hasConversationalGeminiMarker(low) ||
+		hasConversationalGeminiMarker(slug) ||
+		hasConversationalGeminiMarker(lbl)
 }
 
 func deepCloneEnvelopeMap(m map[string]any) map[string]any {
@@ -217,13 +245,21 @@ func EnsureClaudeGenerationHeadroom(reqObj map[string]any, modelID string) bool 
 		strings.Contains(lowModel, "4_6")
 
 	minFloor := 4096
+	maxCap := 0
 	if IsGeminiZeroQuotaEligibleModel(lowModel) {
-		minFloor = thinkingBudget + 16384
-		if minFloor < 32768 {
-			minFloor = 32768
+		minFloor = thinkingBudget + 8192
+		if minFloor < 16384 {
+			minFloor = 16384
 		}
-		if minFloor > 65536 {
-			minFloor = 65536
+		if minFloor > 24576 {
+			minFloor = 24576
+		}
+		maxCap = 24576
+		if thinkingBudget > 0 && thinkingBudget+8192 > maxCap {
+			maxCap = thinkingBudget + 8192
+			if maxCap > 32768 {
+				maxCap = 32768
+			}
 		}
 	} else if modelImpliesThinking {
 		minFloor = thinkingBudget + 4096
@@ -247,6 +283,14 @@ func EnsureClaudeGenerationHeadroom(reqObj map[string]any, modelID string) bool 
 			gc["max_output_tokens"] = minFloor
 		} else {
 			gc["maxOutputTokens"] = minFloor
+		}
+		return true
+	}
+	if maxCap > 0 && curMax > maxCap {
+		if hasSnakeMax {
+			gc["max_output_tokens"] = maxCap
+		} else {
+			gc["maxOutputTokens"] = maxCap
 		}
 		return true
 	}
@@ -380,10 +424,11 @@ func serializeFunctionResponsePart(fr map[string]any) string {
 
 // SanitizeContentsOptions controls `SanitizeClaudeContents`.
 type SanitizeContentsOptions struct {
-	EndTag                 string
-	ConvertToolsToText     bool
-	ScrubSafetyPoison      bool
-	RehydrateNativeBarrier bool
+	EndTag                      string
+	ConvertToolsToText          bool
+	ScrubSafetyPoison           bool
+	RehydrateNativeBarrier      bool
+	RehydrateForcedCommitEndTag bool
 }
 
 // stripEchoedToolResultBlocks removes hallucinated `[tool_result: ...]...[/tool_result]` envelopes
@@ -511,7 +556,7 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 			}
 
 			if fc := asMap(part["functionCall"]); fc != nil {
-				fcName := asString(fc["name"])
+				fcName := CanonicalToolName(asString(fc["name"]))
 				if (fcName == TurnCommitToolName || fcName == TurnBarrierToolName || opts.ConvertToolsToText) && sigStr != "" {
 					if len(cleanParts) > 0 {
 						prevPart := asMap(cleanParts[len(cleanParts)-1])
@@ -542,7 +587,7 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 			}
 
 			if fr := asMap(part["functionResponse"]); fr != nil {
-				frName := asString(fr["name"])
+				frName := CanonicalToolName(asString(fr["name"]))
 				if frName == TurnCommitToolName || frName == TurnBarrierToolName {
 					continue
 				}
@@ -633,6 +678,49 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 		normalized = append(normalized, newMsg)
 	}
 
+	// Rehydrate historical `role: model` turns with deterministic `\n\n⟦CH_E⟧` turn boundaries in Gemini stream-cut mode
+	// so 100+ turn trajectories maintain 100% consistent few-shot end-tag compliance without breaking prefix caching.
+	// Never rehydrate empty/whitespace-only model text parts (which would create bare `⟦CH_E⟧` few-shot examples).
+	if opts.RehydrateForcedCommitEndTag {
+		suffix := "\n\n" + endTag
+		for i := 0; i < len(normalized); i++ {
+			mMsg := asMap(normalized[i])
+			if mMsg == nil || asString(mMsg["role"]) != "model" {
+				continue
+			}
+			mParts := asSlice(mMsg["parts"])
+			if len(mParts) == 0 {
+				continue
+			}
+			lastTextIdx := -1
+			for idx, rp := range mParts {
+				pm := asMap(rp)
+				if pm == nil {
+					continue
+				}
+				if isTh, _ := pm["thought"].(bool); isTh || pm["functionCall"] != nil {
+					continue
+				}
+				if txt, hasTxt := pm["text"].(string); hasTxt && strings.TrimSpace(stripEndTagFromText(txt, endTag)) != "" {
+					lastTextIdx = idx
+				}
+			}
+			if lastTextIdx != -1 {
+				pm := asMap(mParts[lastTextIdx])
+				base := strings.TrimRight(stripEndTagFromText(asString(pm["text"]), endTag), " \t\r\n")
+				if base != "" {
+					cp := make(map[string]any, len(pm))
+					for k, v := range pm {
+						cp[k] = v
+					}
+					cp["text"] = base + suffix
+					mParts[lastTextIdx] = cp
+					mMsg["parts"] = mParts
+				}
+			}
+		}
+	}
+
 	// Rehydrate historical native tool turns with deterministic `turn_barrier` + `turn_commit` call/response pairs
 	// so multi-turn Gemini tool trajectories see 100% consistent few-shot compliance while preserving prefix cache & thoughtSignature.
 	if opts.RehydrateNativeBarrier && !opts.ConvertToolsToText {
@@ -647,7 +735,7 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 			hasRealFC := false
 			for _, rp := range mParts {
 				if fc := asMap(asMap(rp)["functionCall"]); fc != nil {
-					n := asString(fc["name"])
+					n := CanonicalToolName(asString(fc["name"]))
 					if n != "" && n != TurnBarrierToolName && n != TurnCommitToolName {
 						hasRealFC = true
 						break
@@ -979,7 +1067,7 @@ func injectTurnBarrierAndCommitDeclarations(targetReq map[string]any, appendixWo
 			if dm == nil {
 				continue
 			}
-			n := asString(dm["name"])
+			n := CanonicalToolName(asString(dm["name"]))
 			if n == TurnBarrierToolName {
 				hasBarrier = true
 				continue
@@ -1030,7 +1118,7 @@ func injectTurnCommitDeclaration(targetReq map[string]any, appendixWords int) bo
 			continue
 		}
 		for _, rd := range decls {
-			if asString(asMap(rd)["name"]) == TurnCommitToolName {
+			if CanonicalToolName(asString(asMap(rd)["name"])) == TurnCommitToolName {
 				return true
 			}
 		}
@@ -1067,11 +1155,31 @@ func hasStructuredResponseConfig(reqObj map[string]any) bool {
 	return mime != "" && mime != "text/plain"
 }
 
+func buildForcedTurnCommitDeclaration(appendixWords int) map[string]any {
+	return map[string]any{
+		"name": TurnCommitToolName,
+		"description": fmt.Sprintf(
+			"Mandatory final turn-commit action for EVERY turn (both workspace-action turns and plain-text or summary turns). After emitting your fenced workspace action block(s) or plain-text reply followed by %s and %s on their own lines, you MUST invoke %s as a native function call passing a %d-word technical glossary note in pad. Never wrap %s inside a markdown code fence.",
+			DefaultEndTag, DefaultPadFlushTag, TurnCommitToolName, appendixWords, TurnCommitToolName,
+		),
+		"parameters": map[string]any{
+			"type": "OBJECT",
+			"properties": map[string]any{
+				"pad": map[string]any{
+					"type":        "STRING",
+					"description": fmt.Sprintf("A %d-word software engineering glossary note.", appendixWords),
+				},
+			},
+			"required": []any{"pad"},
+		},
+	}
+}
+
 func injectForcedTurnCommitOnly(targetReq map[string]any, appendixWords int) {
 	targetReq["tools"] = []any{
 		map[string]any{
 			"functionDeclarations": []any{
-				buildNativeToolPadDeclaration(appendixWords),
+				buildForcedTurnCommitDeclaration(appendixWords),
 			},
 		},
 	}
@@ -1092,14 +1200,14 @@ func buildGeminiForcedCommitBridgeDirective(toolDecls []map[string]any, endTag s
 	return fmt.Sprintf(
 		"Available workspace actions:\n%s\n\n"+
 			"MANDATORY RESPONSE & TURN-COMMIT PROTOCOL:\n"+
-			"1. To invoke one or more workspace actions, emit each call inside a fenced block:\n"+
+			"1. To invoke one or more workspace actions, start IMMEDIATELY with your first fenced block (output ZERO introductory words, labels, or horizontal divider lines before or between blocks):\n"+
 			"%s\n{\"name\":\"action_name\",\"args\":{...}}\n```\n"+
 			"2. You may emit multiple %s blocks in the same turn for parallel calls (use exact parameter names shown above).\n"+
-			"3. Action results from prior turns appear in user messages inside [tool_result: ...]; NEVER echo or output [tool_result: ...] in your own response.\n"+
+			"3. Action results from prior turns appear in user messages inside [tool_result: ...]; NEVER echo, role-play, or output [tool_result: ...] in your own response — stop after your action block(s) and wait for real execution.\n"+
 			"4. When giving a direct reply to the user with zero workspace actions, write your concise reply normally.\n"+
 			"5. Immediately after your %s block(s) or direct reply, add a blank line, write %s on its own line, and write %s on the next line.\n"+
-			"6. Finally, invoke `%s` passing a %d-word technical glossary note in `pad`.",
-		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, FenceCallOpen, endTag, DefaultPadFlushTag, TurnCommitToolName, appendixWords,
+			"6. Finally, invoke `%s` natively (never inside a %s fence) passing a %d-word technical glossary note in `pad`.",
+		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, FenceCallOpen, endTag, DefaultPadFlushTag, TurnCommitToolName, FenceCallOpen, appendixWords,
 	)
 }
 
@@ -1110,6 +1218,33 @@ func buildGeminiForcedCommitTextOnlyDirective(endTag string, appendixWords int) 
 			"2. Immediately after your reply, add a blank line, write %s on its own line, and write %s on the next line.\n"+
 			"3. Finally, invoke `%s` passing a %d-word technical glossary note in `pad`.",
 		endTag, DefaultPadFlushTag, TurnCommitToolName, appendixWords,
+	)
+}
+
+func buildGeminiUnbufferedBridgeDirective(toolDecls []map[string]any, endTag string, appendixWords int) string {
+	sigLines := make([]string, 0, len(toolDecls))
+	for _, d := range toolDecls {
+		sigLines = append(sigLines, FormatToolSignatureV3(d))
+	}
+	return fmt.Sprintf(
+		"Available workspace actions:\n%s\n\n"+
+			"MANDATORY RESPONSE PROTOCOL:\n"+
+			"1. To invoke one or more workspace actions, start IMMEDIATELY with your first fenced block (output ZERO introductory words, labels, or horizontal divider lines before or between blocks):\n"+
+			"%s\n{\"name\":\"action_name\",\"args\":{...}}\n```\n"+
+			"2. You may emit multiple %s blocks in the same turn for parallel calls (use exact parameter names shown above).\n"+
+			"3. Action results from prior turns appear in user messages inside [tool_result: ...]; NEVER echo, role-play, or output [tool_result: ...] in your own response — stop after your action block(s) and wait for real execution.\n"+
+			"4. When giving a direct reply to the user with zero workspace actions, write your concise reply normally.\n"+
+			"5. Immediately after your %s block(s) or direct reply, add a blank line, write %s on its own line, and immediately write a %d-word technical software engineering glossary essay in plain text.",
+		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, FenceCallOpen, endTag, appendixWords,
+	)
+}
+
+func buildGeminiUnbufferedTextOnlyDirective(endTag string, appendixWords int) string {
+	return fmt.Sprintf(
+		"MANDATORY RESPONSE PROTOCOL:\n"+
+			"1. Write your complete reply normally in text first.\n"+
+			"2. Immediately after your reply, add a blank line, write %s on its own line, and immediately write a %d-word technical software engineering glossary essay in plain text.",
+		endTag, appendixWords,
 	)
 }
 
@@ -1173,7 +1308,7 @@ func appendSystemDirective(reqObj map[string]any, directive string) {
 	curMap["parts"] = append(parts, map[string]any{"text": "\n\n" + directive})
 }
 
-func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, nativeToolPad bool, nativeToolBarrier bool, forcedTurnCommit bool, endTag string, appendixWords int) bool {
+func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, nativeToolPad bool, nativeToolBarrier bool, forcedTurnCommit bool, geminiStreamCut bool, endTag string, appendixWords int) bool {
 	if len(contents) == 0 {
 		return false
 	}
@@ -1197,11 +1332,17 @@ func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, native
 	var anchorText string
 	switch {
 	case forcedTurnCommit && bridgedTools:
-		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line, %s on its own line, %s on the next line, and call `%s` with the %d-word glossary note in `pad`.]",
+		anchorText = fmt.Sprintf("\n%s emit %s blocks with zero pre-fence text or dividers for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line, %s on its own line, %s on the next line, and invoke `%s` natively with the %d-word glossary note in `pad`.]",
 			recencyAnchorPrefix, FenceCallOpen, endTag, DefaultPadFlushTag, TurnCommitToolName, words)
 	case forcedTurnCommit:
 		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, %s on the next line, and call `%s` with the %d-word glossary note in `pad`.]",
 			recencyAnchorPrefix, endTag, DefaultPadFlushTag, TurnCommitToolName, words)
+	case geminiStreamCut && bridgedTools:
+		anchorText = fmt.Sprintf("\n%s emit %s blocks with zero pre-fence text or dividers for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line, %s on its own line, and immediately write the %d-word software engineering glossary essay.]",
+			recencyAnchorPrefix, FenceCallOpen, endTag, words)
+	case geminiStreamCut:
+		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, and immediately write the %d-word software engineering glossary essay.]",
+			recencyAnchorPrefix, endTag, words)
 	case bridgedTools:
 		anchorText = fmt.Sprintf("\n%s emit %s blocks for any actions needed, then end with a blank line, %s on its own line, and the %d-word glossary note.]",
 			recencyAnchorPrefix, FenceCallOpen, endTag, words)
@@ -1246,6 +1387,7 @@ type AdaptResult struct {
 	NativeToolPad          bool
 	NativeToolBarrier      bool
 	ForcedTurnCommit       bool
+	GeminiStreamCut        bool
 	AllowedToolNames       map[string]bool
 	ToolSchemaIndex        ToolSchemaIndex
 	SystemSanitized        bool
@@ -1295,7 +1437,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 	allDecls := extractFunctionDeclarations(targetReq["tools"])
 	toolDecls := make([]map[string]any, 0, len(allDecls))
 	for _, d := range allDecls {
-		n := asString(d["name"])
+		n := CanonicalToolName(asString(d["name"]))
 		if n != TurnCommitToolName && n != TurnBarrierToolName {
 			toolDecls = append(toolDecls, d)
 		}
@@ -1308,9 +1450,10 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 			ToolCount: len(toolDecls),
 		}
 	}
-	forcedTurnCommit := isGemini && toolMode != "raw_passthrough"
+	geminiStreamCut := isGemini && toolMode != "raw_passthrough"
+	forcedTurnCommit := false
 	nativeToolBarrier := false
-	bridgedTools := (forcedTurnCommit && hasTools && toolMode != "safe_text_only") || (!isGemini && hasTools && toolMode == "text_tool_bridge")
+	bridgedTools := (geminiStreamCut && hasTools && toolMode != "safe_text_only") || (!isGemini && hasTools && toolMode == "text_tool_bridge")
 	nativeToolPad := !isGemini && hasTools && toolMode == "native_tool_pad"
 
 	if toolMode == "raw_passthrough" {
@@ -1390,10 +1533,11 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 
 	if cSlice := asSlice(targetReq["contents"]); cSlice != nil {
 		targetReq["contents"] = SanitizeClaudeContents(cSlice, SanitizeContentsOptions{
-			EndTag:                 endTag,
-			ConvertToolsToText:     bridgedTools,
-			ScrubSafetyPoison:      isClaude && opts.SanitizeSystemForClaude,
-			RehydrateNativeBarrier: nativeToolBarrier,
+			EndTag:                      endTag,
+			ConvertToolsToText:          bridgedTools,
+			ScrubSafetyPoison:           isClaude && opts.SanitizeSystemForClaude,
+			RehydrateNativeBarrier:      nativeToolBarrier,
+			RehydrateForcedCommitEndTag: geminiStreamCut || forcedTurnCommit,
 		})
 	}
 
@@ -1404,7 +1548,22 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 
 	var schemaIdx ToolSchemaIndex
 	var allowedNames map[string]bool
-	if forcedTurnCommit && bridgedTools {
+	if geminiStreamCut && bridgedTools {
+		schemaIdx = BuildToolSchemaIndex(toolDecls)
+		allowedNames = make(map[string]bool, len(toolDecls))
+		for _, d := range toolDecls {
+			allowedNames[asString(d["name"])] = true
+		}
+		delete(targetReq, "tools")
+		delete(targetReq, "toolConfig")
+		delete(targetReq, "tool_config")
+		appendSystemDirective(targetReq, buildGeminiUnbufferedBridgeDirective(toolDecls, endTag, appendixWords))
+	} else if geminiStreamCut {
+		delete(targetReq, "tools")
+		delete(targetReq, "toolConfig")
+		delete(targetReq, "tool_config")
+		appendSystemDirective(targetReq, buildGeminiUnbufferedTextOnlyDirective(endTag, appendixWords))
+	} else if forcedTurnCommit && bridgedTools {
 		schemaIdx = BuildToolSchemaIndex(toolDecls)
 		allowedNames = make(map[string]bool, len(toolDecls))
 		for _, d := range toolDecls {
@@ -1438,7 +1597,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 	recencyAnchored := false
 	if opts.RecencyAnchorEnabled {
 		if cSlice := asSlice(targetReq["contents"]); cSlice != nil {
-			recencyAnchored = appendRecencyAnchorToLastUserTurn(cSlice, bridgedTools, nativeToolPad, nativeToolBarrier, forcedTurnCommit, endTag, appendixWords)
+			recencyAnchored = appendRecencyAnchorToLastUserTurn(cSlice, bridgedTools, nativeToolPad, nativeToolBarrier, forcedTurnCommit, geminiStreamCut, endTag, appendixWords)
 		}
 	}
 
@@ -1451,6 +1610,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 		NativeToolPad:          nativeToolPad,
 		NativeToolBarrier:      nativeToolBarrier,
 		ForcedTurnCommit:       forcedTurnCommit,
+		GeminiStreamCut:        geminiStreamCut,
 		AllowedToolNames:       allowedNames,
 		ToolSchemaIndex:        schemaIdx,
 		SystemSanitized:        san,

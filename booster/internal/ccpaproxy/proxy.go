@@ -432,18 +432,100 @@ func (p *Proxy) SnapshotStats() Stats {
 	return st
 }
 
+var staticClaudePlaceholders = map[string]bool{
+	"model_placeholder_m400": true,
+	"model_placeholder_m401": true,
+	"model_placeholder_m402": true,
+	"model_placeholder_m403": true,
+	"model_placeholder_m404": true,
+	"model_placeholder_m405": true,
+}
+
+var staticGeminiConversationalPlaceholders = map[string]bool{
+	"model_placeholder_m427":   true, // gemini-4-carbon-high
+	"model_placeholder_m437":   true, // gemini-4-carbon-medium
+	"model_placeholder_m438":   true, // gemini-4-carbon-low
+	"model_placeholder_m525":   true, // gemini-4-hydrogen-high
+	"model_placeholder_m526":   true, // gemini-4-hydrogen-medium
+	"model_placeholder_m527":   true, // gemini-4-hydrogen-low
+	"model_placeholder_m528":   true, // gemini-4-hydrogen-xhigh
+	"model_placeholder_m532":   true, // gemini-4-neon-high
+	"model_placeholder_m533":   true, // gemini-4-neon-medium
+	"model_placeholder_m534":   true, // gemini-4-neon-low
+	"model_placeholder_m535":   true, // gemini-4-neon-xhigh
+	"model_placeholder_m537":   true, // gemini-pro-orchestrator-neon
+	"model_placeholder_m556":   true, // gemini-helium-high
+	"model_placeholder_m557":   true, // gemini-helium-medium
+	"model_placeholder_m558":   true, // gemini-helium-low
+	"model_placeholder_m559":   true, // gemini-helium-xhigh
+	"model_placeholder_m667":   true, // gemini-pro-orchestrator
+	"model_placeholder_gemini": true,
+}
+
+var (
+	ccpaDynamicAliasMu     sync.RWMutex
+	ccpaPlaceholderToSlug  = map[string]string{}
+	ccpaPlaceholderToLabel = map[string]string{}
+)
+
+// RegisterDynamicModelAlias records live wire-slug and display-label metadata for an internal
+// language_server enum token (e.g. "MODEL_PLACEHOLDER_M427" -> "gemini-4-carbon-high") so
+// IsAnthropicClaudeModel and IsGeminiZeroQuotaEligibleModel classify placeholder requests accurately.
+func RegisterDynamicModelAlias(wireSlug string, placeholderEnum string, labelOrHint string) {
+	ph := strings.ToLower(strings.TrimSpace(placeholderEnum))
+	if ph == "" {
+		return
+	}
+	slug := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(wireSlug)), "-disabled")
+	lbl := strings.ToLower(strings.TrimSpace(labelOrHint))
+	ccpaDynamicAliasMu.Lock()
+	if slug != "" {
+		ccpaPlaceholderToSlug[ph] = slug
+	}
+	if lbl != "" {
+		ccpaPlaceholderToLabel[ph] = lbl
+	}
+	ccpaDynamicAliasMu.Unlock()
+}
+
+func lookupDynamicPlaceholderMeta(lowModel string) (slug string, label string) {
+	ccpaDynamicAliasMu.RLock()
+	slug = ccpaPlaceholderToSlug[lowModel]
+	label = ccpaPlaceholderToLabel[lowModel]
+	ccpaDynamicAliasMu.RUnlock()
+	return slug, label
+}
+
+func isClaudeKeywordToken(s string) bool {
+	if s == "" || strings.Contains(s, "gemini") || strings.Contains(s, "gpt") || strings.Contains(s, "openai") {
+		return false
+	}
+	return strings.Contains(s, "claude") ||
+		strings.Contains(s, "sonnet") ||
+		strings.Contains(s, "opus") ||
+		strings.Contains(s, "haiku") ||
+		strings.Contains(s, "anthropic")
+}
+
 // IsAnthropicClaudeModel reports whether modelID belongs specifically to Anthropic Claude models
 // (which BypassQuota Relay intercepts for SSE cut), excluding OpenAI GPT/o-series models.
 func IsAnthropicClaudeModel(modelID string) bool {
 	low := strings.ToLower(strings.TrimSpace(modelID))
-	if low == "" || strings.Contains(low, "gemini") || strings.Contains(low, "gpt") {
+	if low == "" {
 		return false
 	}
-	return strings.Contains(low, "claude") ||
-		strings.Contains(low, "sonnet") ||
-		strings.Contains(low, "opus") ||
-		strings.Contains(low, "haiku") ||
-		strings.Contains(low, "anthropic")
+	if staticClaudePlaceholders[low] || strings.HasPrefix(low, "model_placeholder_claude") {
+		return true
+	}
+	if slug, lbl := lookupDynamicPlaceholderMeta(low); slug != "" || lbl != "" {
+		if isClaudeKeywordToken(slug) || (slug == "" && isClaudeKeywordToken(lbl)) {
+			return true
+		}
+		if strings.Contains(slug+" "+lbl, "gemini") || strings.Contains(slug+" "+lbl, "gpt") || strings.Contains(slug+" "+lbl, "openai") {
+			return false
+		}
+	}
+	return isClaudeKeywordToken(low)
 }
 
 func normalizeRelayBaseURLs(raw []string) []string {
@@ -970,6 +1052,17 @@ func isInsufficientAICreditsErrorPayload(statusCode int, body []byte) bool {
 	return strings.Contains(up, `"ERROR_NUMBER"`) && strings.Contains(up, `"2008"`) && strings.Contains(up, "CREDITS")
 }
 
+func isTosViolationErrorPayload(statusCode int, body []byte) bool {
+	if statusCode != http.StatusForbidden || len(body) == 0 {
+		return false
+	}
+	up := strings.ToUpper(string(body))
+	return strings.Contains(up, "TOS_VIOLATION") ||
+		strings.Contains(up, "VIOLATION OF TERMS OF SERVICE") ||
+		strings.Contains(up, "ACCESS TO GOOGLE ANTIGRAVITY HAS BEEN RESTRICTED") ||
+		strings.Contains(up, "ANTIGRAVITY.GOOGLE.COM/APPEAL")
+}
+
 func peekResponseBody(resp *http.Response, maxBytes int64) ([]byte, error) {
 	if resp == nil || resp.Body == nil || maxBytes <= 0 {
 		return nil, nil
@@ -1409,7 +1502,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 									failStatus = http.StatusTooManyRequests
 									failReason = withModelReason("credits_2008")
 								} else if upResp.StatusCode == http.StatusForbidden {
-									failReason = withModelReason("forbidden_403")
+									if isTosViolationErrorPayload(upResp.StatusCode, errSample) {
+										failReason = withModelReason("tos_403")
+									} else {
+										failReason = withModelReason("forbidden_403")
+									}
 								} else if upResp.StatusCode == http.StatusNotFound {
 									failReason = withModelReason("model_404")
 								}
@@ -1644,7 +1741,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						failStatus = http.StatusTooManyRequests
 						failReason = withModelReason("credits_2008")
 					} else if upResp.StatusCode == http.StatusForbidden {
-						failReason = withModelReason("forbidden_403")
+						if isTosViolationErrorPayload(upResp.StatusCode, errSample) {
+							failReason = withModelReason("tos_403")
+						} else {
+							failReason = withModelReason("forbidden_403")
+						}
 					} else if upResp.StatusCode == http.StatusNotFound {
 						failReason = withModelReason("model_404")
 					}

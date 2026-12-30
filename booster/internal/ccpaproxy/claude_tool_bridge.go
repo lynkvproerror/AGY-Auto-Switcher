@@ -21,15 +21,25 @@ const (
 	DefaultCallCloseTag        = "</agy_call>"
 	DefaultMinPadChars         = 0
 	DefaultAppendixWords       = 350
-	DefaultGeminiAppendixWords = 400
-	MinGeminiAppendixWords     = 250
+	DefaultGeminiAppendixWords = 1600
+	MinGeminiAppendixWords     = 1200
 	DefaultToolMode            = "text_tool_bridge"
 	TurnBarrierToolName        = "turn_barrier"
 	TurnCommitToolName         = "turn_commit"
 	ToolResultLeakOpen         = "[tool_result:"
 	ToolResultLeakClose        = "[/tool_result]"
-	ClaudeEngineVersion        = "4.5.3-dual-zero-quota"
+	ClaudeEngineVersion        = "4.5.5-dual-zero-quota"
 )
+
+// CanonicalToolName trims whitespace and strips Gemini's internal `default_api:` namespace prefix if present.
+func CanonicalToolName(raw string) string {
+	s := strings.TrimSpace(raw)
+	const nsPrefix = "default_api:"
+	if len(s) >= len(nsPrefix) && strings.EqualFold(s[:len(nsPrefix)], nsPrefix) {
+		s = strings.TrimSpace(s[len(nsPrefix):])
+	}
+	return s
+}
 
 func isToolResultHeaderChar(ch byte) bool {
 	return (ch >= 'a' && ch <= 'z') ||
@@ -788,7 +798,7 @@ func IsControlSentinelJSONPrefix(str string, allowPadArgHeuristic bool) bool {
 			if !valOK {
 				return false
 			}
-			trimmedVal := strings.TrimSpace(val)
+			trimmedVal := CanonicalToolName(val)
 			return trimmedVal == TurnCommitToolName || trimmedVal == TurnBarrierToolName
 		case "pad":
 			if allowPadArgHeuristic {
@@ -891,11 +901,19 @@ func normalizeSingleCallCandidate(item map[string]any, allowedToolNames map[stri
 	if rawName == "" {
 		rawName = strings.TrimSpace(asString(item["tool"]))
 	}
-	if rawName == "" || rawName == TurnCommitToolName || rawName == TurnBarrierToolName {
+	canonName := CanonicalToolName(rawName)
+	if canonName == "" || canonName == TurnCommitToolName || canonName == TurnBarrierToolName {
 		return nil, 0
 	}
-	if len(allowedToolNames) > 0 && !allowedToolNames[rawName] {
-		return nil, 0
+	if len(allowedToolNames) > 0 {
+		if !allowedToolNames[rawName] {
+			if !allowedToolNames[canonName] {
+				return nil, 0
+			}
+			rawName = canonName
+		}
+	} else {
+		rawName = canonName
 	}
 	rawArgs := map[string]any{}
 	if m := asMap(item["args"]); m != nil {
@@ -973,9 +991,9 @@ func ParseToolCallsFromJSON(jsonText string, allowedToolNames map[string]bool, s
 	totalCoerced := 0
 	controlSentinelSeen := false
 	for _, item := range items {
-		rawItemName := strings.TrimSpace(asString(item["name"]))
+		rawItemName := CanonicalToolName(asString(item["name"]))
 		if rawItemName == "" {
-			rawItemName = strings.TrimSpace(asString(item["tool"]))
+			rawItemName = CanonicalToolName(asString(item["tool"]))
 		}
 		if rawItemName == TurnCommitToolName || rawItemName == TurnBarrierToolName {
 			controlSentinelSeen = true

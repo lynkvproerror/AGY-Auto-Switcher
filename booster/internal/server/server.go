@@ -992,13 +992,16 @@ func (s *Server) Handler() http.Handler {
 		if err != nil {
 			if errors.Is(err, switcher.ErrQuotaForbidden) {
 				if qSnap, hasQ := s.switcherEngine.GetAccountQuota(email); hasQ && qSnap.IsForbidden {
+					isTos := qSnap.TosBlocked || strings.EqualFold(strings.TrimSpace(qSnap.Status), "TosRestricted")
 					writeJSON(w, http.StatusOK, map[string]any{
 						"updated":        1,
 						"email":          strings.ToLower(strings.TrimSpace(email)),
 						"tier":           qSnap.Tier,
 						"quota_status":   qSnap.Status,
 						"is_forbidden":   true,
+						"tos_blocked":    isTos,
 						"validation_url": qSnap.ValidationURL,
+						"error_message":  qSnap.ErrorMessage,
 					})
 					return
 				}
@@ -1077,7 +1080,8 @@ func (s *Server) Handler() http.Handler {
 		cancelR()
 
 		q, hasQ := s.switcherEngine.GetAccountQuota(email)
-		if hasQ && !q.IsForbidden {
+		isTos := hasQ && (q.TosBlocked || strings.EqualFold(strings.TrimSpace(q.Status), "TosRestricted"))
+		if hasQ && !q.IsForbidden && !isTos {
 			s.switcherEngine.TriggerAutoPrimeAsync()
 			writeJSON(w, http.StatusOK, map[string]any{
 				"opened":           false,
@@ -1090,7 +1094,11 @@ func (s *Server) Handler() http.Handler {
 
 		verifyURL := strings.TrimSpace(q.ValidationURL)
 		if verifyURL == "" {
-			verifyURL = "https://accounts.google.com/AccountChooser?Email=" + url.QueryEscape(email) + "&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini"
+			if isTos {
+				verifyURL = "https://antigravity.google.com/appeal"
+			} else {
+				verifyURL = "https://accounts.google.com/AccountChooser?Email=" + url.QueryEscape(email) + "&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini"
+			}
 		}
 
 		var browserName, profileDir string
@@ -1131,6 +1139,9 @@ func (s *Server) Handler() http.Handler {
 			"opened":           true,
 			"already_verified": false,
 			"email":            email,
+			"tos_blocked":      isTos,
+			"quota_status":     q.Status,
+			"target_url":       verifyURL,
 			"browser_name":     browserName,
 			"profile_dir":      profileDir,
 			"matched_profile":  matchedProfile,

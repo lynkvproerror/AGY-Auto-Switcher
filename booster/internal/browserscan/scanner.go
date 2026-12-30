@@ -776,10 +776,16 @@ func (sc *Scanner) ScanWithOptions(ctx context.Context, opts ScanOptions) (ScanS
 				}
 				sc.mu.Lock()
 				if (qErr != nil || q.IsForbidden) && !isVerifyReq {
+					detLabel := "403"
+					noteText := "Đã kiểm tra ngầm: Không có quyền truy cập Cloud Code (403)"
+					if q.TosBlocked || q.Status == "TosRestricted" {
+						detLabel = "ToS 403"
+						noteText = "Đã kiểm tra ngầm: Bị hạn chế quyền truy cập Antigravity (ToS Restricted)"
+					}
 					sc.verdicts[email] = cachedVerdict{
 						Verdict:      "skipped_forbidden",
-						DetectedTier: "403",
-						Note:         "Đã kiểm tra ngầm: Không có quyền truy cập Cloud Code (403)",
+						DetectedTier: detLabel,
+						Note:         noteText,
 						CheckedAt:    now,
 					}
 				} else if !sc.isTierAllowed(q.Tier) {
@@ -1002,6 +1008,11 @@ func (sc *Scanner) ProbeEmailsWithOptions(emails []string, proxyURL string, opts
 				tierLabel = "403"
 				note = "Tài khoản không có quyền truy cập Cloud Code (403) — đã tự động bỏ qua"
 				cbTitle = "ℹ️ Tài khoản bị từ chối quyền Cloud Code (403) — Đã tự động bỏ qua"
+				if q.TosBlocked || q.Status == "TosRestricted" {
+					tierLabel = "ToS 403"
+					note = "Tài khoản bị hạn chế quyền Antigravity do ToS — không thể dùng Antigravity"
+					cbTitle = "🚫 Tài khoản bị hạn chế quyền Antigravity (ToS) — Đã tự động bỏ qua"
+				}
 			} else if sc.cfg.Config != nil {
 				grp := switcher.CanonicalTierGroup(tierLabel)
 				if grp != switcher.TierGroupFree {

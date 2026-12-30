@@ -34,8 +34,8 @@ const (
 	defaultSafetyBurstWindow       = 30 * time.Second
 	defaultPreCommitTimeout        = 75 * time.Second
 	defaultStreamIdleTimeout       = 90 * time.Second
-	defaultForcedCommitToolSilence = 950 * time.Millisecond
-	defaultForcedCommitTextSilence = 1600 * time.Millisecond
+	defaultForcedCommitToolSilence = 420 * time.Millisecond
+	defaultForcedCommitTextSilence = 850 * time.Millisecond
 )
 
 var (
@@ -377,11 +377,11 @@ func NewNativeClaudeEngine(initCfg NativeClaudeConfig) *NativeClaudeEngine {
 			if json.Unmarshal(raw, &persisted) == nil && persisted.Version >= 1 {
 				prevVer := persisted.Version
 				view = persisted.Config
-				// Smooth upgrade from v4/v5/v6 (1800-word heavy TPU buffer) -> v7 (fast 400-word runway + ⟦CH_PAD⟧ static flush sentinel)
+				// Smooth upgrade from v4..v8 (legacy ForcedTurnCommit 400w/800w/1200w/1800w) -> v9 (1600-word unbuffered pure-text runway)
 				if prevVer < 5 {
 					view.GeminiEnabled = initCfg.GeminiEnabled
 					view.GeminiAppendixWords = gemAppendix
-				} else if prevVer < 7 && (view.GeminiAppendixWords == 1800 || view.GeminiAppendixWords == 1200) {
+				} else if prevVer < 9 {
 					view.GeminiAppendixWords = DefaultGeminiAppendixWords
 				}
 				view.ToolMode = NormalizeClaudeToolMode(view.ToolMode)
@@ -659,7 +659,7 @@ func (e *NativeClaudeEngine) PersistState() {
 	poolSum := e.h2Pool.Summary()
 	e.mu.Lock()
 	payload := persistedClaudeStateFile{
-		Version:  7,
+		Version:  9,
 		SavedAt:  time.Now().UTC().Format(time.RFC3339),
 		Config:   e.cfg,
 		Lifetime: e.computeLifetimeLocked(optSum, poolSum),
@@ -1623,6 +1623,8 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 	modelID := asString(adaptRes.Body["model"])
 	if adaptRes.ForcedTurnCommit {
 		modeLabel = "gemini_forced_commit"
+	} else if adaptRes.GeminiStreamCut {
+		modeLabel = "gemini_text_cut"
 	} else if adaptRes.NativeToolBarrier {
 		modeLabel = "native_tool_barrier"
 	}
@@ -1685,6 +1687,7 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 		NativeToolPad:             adaptRes.NativeToolPad,
 		NativeToolBarrier:         adaptRes.NativeToolBarrier,
 		ForcedTurnCommit:          adaptRes.ForcedTurnCommit,
+		GeminiStreamCut:           adaptRes.GeminiStreamCut,
 		AllowedToolNames:          adaptRes.AllowedToolNames,
 		ToolSchemaIndex:           adaptRes.ToolSchemaIndex,
 		EstimatedOrigPromptTokens: estOrigPromptTokens,
@@ -1710,8 +1713,9 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 	watchdogDone := make(chan struct{})
 	var removeOnce sync.Once
 	go func() {
+		useSilenceGuard := adaptRes.ForcedTurnCommit || adaptRes.GeminiStreamCut
 		tickDur := 1 * time.Second
-		if adaptRes.ForcedTurnCommit {
+		if useSilenceGuard {
 			tickDur = 30 * time.Millisecond
 		}
 		ticker := time.NewTicker(tickDur)
@@ -1725,7 +1729,7 @@ func (e *NativeClaudeEngine) executeSingleClaudeAttempt(
 			case nowTick := <-ticker.C:
 				last := time.Unix(0, track.lastDataUnixNano.Load())
 				idle := nowTick.Sub(last)
-				if adaptRes.ForcedTurnCommit && track.readyForSilenceCut.Load() {
+				if useSilenceGuard && track.readyForSilenceCut.Load() {
 					silLimit := e.forcedCommitTextSilence
 					if track.hasSynthTools.Load() {
 						silLimit = e.forcedCommitToolSilence

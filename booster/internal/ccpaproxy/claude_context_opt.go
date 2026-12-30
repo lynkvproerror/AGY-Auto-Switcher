@@ -32,7 +32,7 @@ var multiAgentMutationTools = map[string]bool{
 }
 
 var (
-	mutatingPyRe      = regexp.MustCompile(`write_text|write_bytes|\.write\(|open\([^)]*['"][wa+]|unlink|remove|rmdir|rmtree|rename|replace\(|shutil|subprocess|os\.system|os\.popen`)
+	mutatingPyRe      = regexp.MustCompile(`write_text|write_bytes|\.write\(|open\([^)]*['"][wa+]|unlink|remove|rmdir|rmtree|rename|(?:os|pathlib|Path)\.replace\(|shutil|subprocess|os\.system|os\.popen`)
 	localTimeSysRe    = regexp.MustCompile(`(?i)The current local time is:[^\n<]*`)
 	isoTimestampSysRe = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b`)
 	additionalMetaRe  = regexp.MustCompile(`(?is)<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>`)
@@ -48,13 +48,69 @@ func normalizeDedupFilePath(p string) string {
 	return strings.ToLower(multiSlashRe.ReplaceAllString(slashed, "/"))
 }
 
+var readOnlyMCPServerTools = map[string]map[string]bool{
+	"gitnexus": {
+		"api_impact":     true,
+		"check":          true,
+		"context":        true,
+		"cypher":         true,
+		"detect_changes": true,
+		"explain":        true,
+		"group_list":     true,
+		"impact":         true,
+		"list_repos":     true,
+		"pdg_query":      true,
+		"query":          true,
+		"route_map":      true,
+		"shape_check":    true,
+		"tool_map":       true,
+		"trace":          true,
+	},
+	"codegraph": {
+		"codegraph_explore": true,
+	},
+}
+
+func hasUnquotedShellRedirect(cmd string) bool {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && ch == '>' {
+			// Allow harmless `2>&1` stderr merge
+			if i >= 1 && cmd[i-1] == '2' && i+2 < len(cmd) && cmd[i+1] == '&' && cmd[i+2] == '1' {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func isReadOnlyShellCommand(cmd string) bool {
 	c := strings.ToLower(strings.TrimSpace(cmd))
-	if c == "" {
+	if c == "" || hasUnquotedShellRedirect(c) {
 		return false
 	}
 	for _, bad := range []string{
-		">", "tee ", "sed -i", "rm ", "mv ", "cp ",
+		"tee ", "sed -i", "rm ", "mv ", "cp ",
 		"git checkout", "git reset", "git apply",
 		"npm install", "go build", "node ", "powershell",
 	} {
@@ -63,7 +119,7 @@ func isReadOnlyShellCommand(cmd string) bool {
 		}
 	}
 	if strings.HasPrefix(c, "python -c ") || strings.HasPrefix(c, "python3 -c ") {
-		return !mutatingPyRe.MatchString(c)
+		return !mutatingPyRe.MatchString(cmd)
 	}
 	if strings.Contains(c, "python ") {
 		return false
@@ -529,7 +585,7 @@ func (o *ClaudeContextOptimizer) DedupRepeatedFileReads(contents []any) RereadDe
 						if !allRO {
 							clear(liveReads)
 						}
-					} else {
+					} else if roTools := readOnlyMCPServerTools[srv]; roTools == nil || !roTools[tool] {
 						clear(liveReads)
 					}
 				}

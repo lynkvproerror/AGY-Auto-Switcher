@@ -218,6 +218,7 @@ type SSECutOptions struct {
 	NativeToolPad             bool
 	NativeToolBarrier         bool
 	ForcedTurnCommit          bool
+	GeminiStreamCut           bool
 	AllowedToolNames          map[string]bool
 	ToolSchemaIndex           ToolSchemaIndex
 	EstimatedOrigPromptTokens int
@@ -242,6 +243,7 @@ type CCPASSECutEngine struct {
 	NativeToolPad             bool
 	NativeToolBarrier         bool
 	ForcedTurnCommit          bool
+	GeminiStreamCut           bool
 	AllowedToolNames          map[string]bool
 	ToolSchemaIndex           ToolSchemaIndex
 	EstimatedOrigPromptTokens int
@@ -306,6 +308,7 @@ func NewCCPASSECutEngine(opts SSECutOptions) *CCPASSECutEngine {
 		NativeToolPad:             opts.NativeToolPad,
 		NativeToolBarrier:         opts.NativeToolBarrier,
 		ForcedTurnCommit:          opts.ForcedTurnCommit,
+		GeminiStreamCut:           opts.GeminiStreamCut,
 		AllowedToolNames:          opts.AllowedToolNames,
 		ToolSchemaIndex:           opts.ToolSchemaIndex,
 		EstimatedOrigPromptTokens: opts.EstimatedOrigPromptTokens,
@@ -485,6 +488,92 @@ func leadingWhitespaceLen(s string) int {
 		n++
 	}
 	return n
+}
+
+func isHorizontalDividerRune(r rune) bool {
+	switch r {
+	case '⎯', '─', '━', '—', '–', '-', '_', '═':
+		return true
+	default:
+		return false
+	}
+}
+
+func isDecorativeHorizontalDividerBlock(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	hasLine := false
+	for _, rawLine := range strings.Split(trimmed, "\n") {
+		ln := strings.TrimSpace(rawLine)
+		if ln == "" {
+			continue
+		}
+		hasLine = true
+		runeCount := 0
+		for _, r := range ln {
+			if !isHorizontalDividerRune(r) {
+				return false
+			}
+			runeCount++
+		}
+		if runeCount < 3 {
+			return false
+		}
+	}
+	return hasLine
+}
+
+func isPreFenceGlitchText(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if isDecorativeHorizontalDividerBlock(t) {
+		return true
+	}
+	if len(t) > 48 || strings.Contains(t, "\n") {
+		return false
+	}
+	if !strings.ContainsAny(t, " \t\r\n") {
+		return true
+	}
+	low := strings.ToLower(t)
+	return strings.Contains(low, "calendar") ||
+		strings.Contains(low, "ready flush") ||
+		strings.Contains(low, "ch_pad") ||
+		strings.Contains(low, "ch_e")
+}
+
+func isPreFenceGlitchHoldCandidate(buf string) bool {
+	if buf == "" {
+		return false
+	}
+	if strings.TrimSpace(buf) == "" {
+		return len(buf) <= 64
+	}
+	if isDecorativeHorizontalDividerBlock(buf) {
+		return len(buf) <= 512
+	}
+	return len(buf) <= 48 && !strings.Contains(buf, "\n\n")
+}
+
+func (e *CCPASSECutEngine) shouldSuppressPreOrInterFenceNoise(text string, beforeToolBlock bool) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	if (beforeToolBlock && e.TextCharsEmitted == 0) || e.SynthesizedToolCalls > 0 {
+		if isDecorativeHorizontalDividerBlock(text) {
+			return true
+		}
+	}
+	if (e.ForcedTurnCommit || e.GeminiStreamCut) && e.TextCharsEmitted == 0 && (beforeToolBlock || e.SynthesizedToolCalls > 0) {
+		if isPreFenceGlitchText(text) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *CCPASSECutEngine) workspaceToolHasPadArg() bool {
@@ -843,7 +932,11 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 					// the next user turn's `[tool_result: ...]`. Strip and cut immediately at 0ms before upstream
 					// finishes `[/tool_result]` with `STOP` or chains fake sequential tool calls!
 					before = strings.TrimRight(before, " \t\r\n")
-					e.emitTextPart(emitted, before)
+					if e.shouldSuppressPreOrInterFenceNoise(before, false) {
+						e.BytesStripped += int64(len(before))
+					} else {
+						e.emitTextPart(emitted, before)
+					}
 					e.BytesStripped += int64(len(e.textBuf) - next.idx)
 					e.textBuf = ""
 					e.TagFound = true
@@ -873,7 +966,11 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 				}
 				consumedTag := e.textBuf[next.idx:consumeEnd]
 				after := e.textBuf[consumeEnd:]
-				e.emitTextPart(emitted, before)
+				if e.shouldSuppressPreOrInterFenceNoise(before, false) {
+					e.BytesStripped += int64(len(before))
+				} else {
+					e.emitTextPart(emitted, before)
+				}
 				e.TagFound = true
 				if next.kind == "fuzzy_end" {
 					e.MatchedTagVariant = next.fuzzy.variant
@@ -894,7 +991,12 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 				openToken = FenceJSONOpen
 			}
 			before := e.textBuf[:next.idx]
-			e.emitTextPart(emitted, before)
+			isPrimaryToolFence := next.kind == "fence" || next.kind == "xml"
+			if isPrimaryToolFence && e.shouldSuppressPreOrInterFenceNoise(before, true) {
+				e.BytesStripped += int64(len(before))
+			} else {
+				e.emitTextPart(emitted, before)
+			}
 			e.textBuf = e.textBuf[next.idx+len(openToken):]
 			e.inCallBlock = true
 			e.activeCallKind = next.kind
@@ -922,6 +1024,11 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 						holdLen = h
 					}
 				}
+			}
+			if (e.ForcedTurnCommit || e.GeminiStreamCut) && e.TextCharsEmitted == 0 && isPreFenceGlitchHoldCandidate(e.textBuf) {
+				holdLen = len(e.textBuf)
+			} else if e.SynthesizedToolCalls > 0 && len(e.textBuf) <= 512 && (strings.TrimSpace(e.textBuf) == "" || isDecorativeHorizontalDividerBlock(e.textBuf)) {
+				holdLen = len(e.textBuf)
 			}
 		}
 		safeLen := len(e.textBuf) - holdLen
@@ -1021,7 +1128,7 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 		hasLaterRealNativeFC := false
 		for _, laterRaw := range parts[pIdx+1:] {
 			if lfc := asMap(asMap(laterRaw)["functionCall"]); lfc != nil {
-				lname := asString(lfc["name"])
+				lname := CanonicalToolName(asString(lfc["name"]))
 				if lname != TurnCommitToolName && lname != TurnBarrierToolName {
 					hasLaterRealNativeFC = true
 					break
@@ -1040,7 +1147,7 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 		}
 
 		if fc := asMap(part["functionCall"]); fc != nil {
-			fcName := asString(fc["name"])
+			fcName := CanonicalToolName(asString(fc["name"]))
 			if fcName == TurnBarrierToolName || fcName == TurnCommitToolName {
 				if sig := asString(part["thoughtSignature"]); sig != "" && !e.TagFound {
 					outParts = append(outParts, map[string]any{
@@ -1059,7 +1166,7 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 					e.BytesStripped += int64(len(b))
 				}
 				e.TagFound = true
-				if !hasLaterRealNativeFC && !e.CutTriggered && (e.NativeFunctionCalls > 0 || e.TextCharsEmitted > 0 || e.ThoughtCharsEmitted > 0) {
+				if !hasLaterRealNativeFC && !e.CutTriggered && e.HasMeaningfulOutput() {
 					e.CutTriggered = true
 					if fcName == TurnBarrierToolName {
 						e.CutReason = "native_turn_barrier_cut"
@@ -1134,7 +1241,9 @@ func (e *CCPASSECutEngine) processSSEEventObject(obj map[string]any) (map[string
 		} else {
 			rem := e.stripTrailingPartialSentinel(e.textBuf)
 			e.textBuf = ""
-			if rem != "" {
+			if e.shouldSuppressPreOrInterFenceNoise(rem, false) {
+				e.BytesStripped += int64(len(rem))
+			} else if rem != "" {
 				e.TextCharsEmitted += len(rem)
 				outParts = append(outParts, map[string]any{"text": rem})
 			}
@@ -1305,7 +1414,9 @@ func (e *CCPASSECutEngine) Flush() string {
 		} else {
 			remaining := e.stripTrailingPartialSentinel(e.textBuf)
 			e.textBuf = ""
-			if remaining != "" {
+			if e.shouldSuppressPreOrInterFenceNoise(remaining, false) {
+				e.BytesStripped += int64(len(remaining))
+			} else if remaining != "" {
 				e.TextCharsEmitted += len(remaining)
 				inner := map[string]any{
 					"candidates": []any{
@@ -1334,10 +1445,10 @@ func (e *CCPASSECutEngine) Flush() string {
 	return out.String()
 }
 
-// ReadyForForcedCommitSilenceCut reports whether an active `ForcedTurnCommit` stream has already emitted complete
-// tool call(s) or visible text and is not mid-JSON, so sustained upstream silence means the TPU is buffering `turn_commit(pad)`.
+// ReadyForForcedCommitSilenceCut reports whether an active Gemini stream-cut (`GeminiStreamCut` or `ForcedTurnCommit`) stream has already emitted complete
+// tool call(s) or visible text and is not mid-JSON, so sustained upstream silence allows safe early termination.
 func (e *CCPASSECutEngine) ReadyForForcedCommitSilenceCut() (bool, bool) {
-	if !e.ForcedTurnCommit || e.CutTriggered || e.TagFound {
+	if (!e.ForcedTurnCommit && !e.GeminiStreamCut) || e.CutTriggered || e.TagFound {
 		return false, false
 	}
 	if e.inCallBlock {
@@ -1347,11 +1458,16 @@ func (e *CCPASSECutEngine) ReadyForForcedCommitSilenceCut() (bool, bool) {
 		}
 		return false, false
 	}
-	if e.SynthesizedToolCalls > 0 {
+	if e.SynthesizedToolCalls > 0 || e.NativeFunctionCalls > 0 {
 		return true, true
 	}
-	if e.TextCharsEmitted > 0 && !e.inLeakBlock {
-		return true, false
+	if !e.inLeakBlock {
+		if e.TextCharsEmitted > 0 {
+			return true, false
+		}
+		if strings.TrimSpace(e.stripTrailingPartialSentinel(e.textBuf)) != "" {
+			return true, false
+		}
 	}
 	return false, false
 }
@@ -1402,7 +1518,9 @@ func (e *CCPASSECutEngine) FlushForForcedCommitCut() string {
 		} else {
 			rem := strings.TrimRight(e.stripTrailingPartialSentinel(e.textBuf), " \t\r\n")
 			e.textBuf = ""
-			if rem != "" {
+			if e.shouldSuppressPreOrInterFenceNoise(rem, false) {
+				e.BytesStripped += int64(len(rem))
+			} else if rem != "" {
 				e.TextCharsEmitted += len(rem)
 				extraParts = append(extraParts, map[string]any{"text": rem})
 			}

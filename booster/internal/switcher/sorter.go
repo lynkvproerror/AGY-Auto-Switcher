@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"as-oauth-booster/internal/ccpaproxy"
 	"as-oauth-booster/internal/vault"
 )
 
@@ -260,6 +261,7 @@ func RegisterDynamicModelMetadata(wireSlug string, placeholderEnum string, label
 		}
 	}
 	dynamicModelMu.Unlock()
+	ccpaproxy.RegisterDynamicModelAlias(wireSlug, placeholderEnum, labelOrPoolHint)
 }
 
 // LookupDynamicModelPool returns any dynamically learned model pool ("gemini" | "claude") for modelID or "".
@@ -424,10 +426,17 @@ type Candidate struct {
 	IsActive               bool      `json:"is_active"`
 	Eligible               bool      `json:"eligible"`
 	IsForbidden            bool      `json:"is_forbidden,omitempty"`
+	TosBlocked             bool      `json:"tos_blocked,omitempty"`
 	UnhydratedPlaceholder  bool      `json:"unhydrated_placeholder,omitempty"`
 	SkipReason             string    `json:"skip_reason,omitempty"`
+	ErrorMessage           string    `json:"error_message,omitempty"`
 	ValidationURL          string    `json:"validation_url,omitempty"`
 	runwayTier             int
+}
+
+// IsTosRestrictedCandidate reports whether cand represents an account restricted by Google Antigravity ToS.
+func IsTosRestrictedCandidate(c Candidate) bool {
+	return c.TosBlocked || strings.EqualFold(strings.TrimSpace(c.QuotaStatus), "TosRestricted") || c.SkipReason == "tos_restricted"
 }
 
 // ResolveEffectivePool maps Config.QuotaPoolMode + the IDE's active model pool ("gemini"|"claude") to "gemini", "claude", or "both".
@@ -877,8 +886,11 @@ func BuildAccountViewsForPool(
 			}
 		}
 
+		isTos := q.TosBlocked || strings.EqualFold(strings.TrimSpace(q.Status), "TosRestricted")
 		qStatus := q.Status
-		if (q.IsForbidden || q.TosBlocked) && strings.TrimSpace(qStatus) == "" {
+		if isTos {
+			qStatus = "TosRestricted"
+		} else if q.IsForbidden && strings.TrimSpace(qStatus) == "" {
 			qStatus = "Forbidden"
 		}
 		cand := Candidate{
@@ -904,8 +916,10 @@ func BuildAccountViewsForPool(
 			LastUpdated:            q.LastUpdated,
 			IsActive:               email == activeNorm,
 			Eligible:               true,
-			IsForbidden:            q.IsForbidden || q.TosBlocked,
+			IsForbidden:            q.IsForbidden || isTos,
+			TosBlocked:             isTos,
 			UnhydratedPlaceholder:  !hasQ,
+			ErrorMessage:           q.ErrorMessage,
 			ValidationURL:          q.ValidationURL,
 		}
 
@@ -930,10 +944,13 @@ func BuildAccountViewsForPool(
 		case cand.IsActive:
 			cand.Eligible = false
 			cand.SkipReason = "active"
+		case isTos:
+			cand.Eligible = false
+			cand.SkipReason = "tos_restricted"
 		case st != "on":
 			cand.Eligible = false
 			cand.SkipReason = "disabled"
-		case q.IsForbidden || q.TosBlocked:
+		case q.IsForbidden:
 			cand.Eligible = false
 			if q.Status == "VerifyRequired" {
 				cand.SkipReason = "verify_required"
@@ -965,8 +982,16 @@ func BuildAccountViewsForPool(
 		if out[i].IsActive != out[j].IsActive {
 			return out[i].IsActive
 		}
+		tosI, tosJ := IsTosRestrictedCandidate(out[i]), IsTosRestrictedCandidate(out[j])
+		if tosI != tosJ {
+			// Always push ToS-restricted accounts to the absolute bottom of the entire table (even below status="off" disabled accounts).
+			return !tosI
+		}
 		if out[i].Eligible != out[j].Eligible {
 			return out[i].Eligible
+		}
+		if tosI && tosJ {
+			return out[i].Email < out[j].Email
 		}
 		return compareCandidatesForPoolWithConfig(out[i], out[j], cfg, pool)
 	})

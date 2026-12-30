@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -821,11 +822,24 @@ func (e *Engine) splitAccountViews(
 		}
 	}
 	for i := range base {
-		if !base[i].Eligible && !base[i].IsActive && eligibleAny[strings.ToLower(base[i].Email)] {
+		if !base[i].Eligible && !base[i].IsActive && !IsTosRestrictedCandidate(base[i]) && eligibleAny[strings.ToLower(base[i].Email)] {
 			base[i].Eligible = true
 			base[i].SkipReason = ""
 		}
 	}
+	sort.SliceStable(base, func(i, j int) bool {
+		if base[i].IsActive != base[j].IsActive {
+			return base[i].IsActive
+		}
+		tosI, tosJ := IsTosRestrictedCandidate(base[i]), IsTosRestrictedCandidate(base[j])
+		if tosI != tosJ {
+			return !tosI
+		}
+		if base[i].Eligible != base[j].Eligible {
+			return base[i].Eligible
+		}
+		return false
+	})
 	return base
 }
 
@@ -911,7 +925,7 @@ func (e *Engine) handleProxyPoolFailover(ctx context.Context, pool string, faile
 	baseReason, reqModelID := splitFailoverReasonAndModel(reason)
 	if !strings.HasPrefix(baseReason, "split_") && !strings.HasPrefix(baseReason, "pre_gen_") && !strings.HasSuffix(baseReason, "_threshold") {
 		// Only real upstream failures update quota bookkeeping; local pre-gen / split / threshold rejections never zero quotas.
-		e.recordProxyStepFailure(failedNorm, statusCode, PoolModeClaude, reqModelID)
+		e.recordProxyStepFailureWithReason(failedNorm, statusCode, baseReason, PoolModeClaude, reqModelID)
 	}
 
 	claudeCfg := splitClaudeConfig(cfg)

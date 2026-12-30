@@ -328,6 +328,13 @@ func (e *CCPASSECutEngine) HasMeaningfulOutput() bool {
 		e.NativeFunctionCalls > 0
 }
 
+// HasNonThoughtOutput reports whether at least one visible assistant text character or tool call has been emitted.
+func (e *CCPASSECutEngine) HasNonThoughtOutput() bool {
+	return e.TextCharsEmitted > 0 ||
+		e.SynthesizedToolCalls > 0 ||
+		e.NativeFunctionCalls > 0
+}
+
 // BuildFinalUsageMetadata synthesizes the authoritative CCPA `usageMetadata` object for the final SSE frame,
 // restoring prompt tokens stripped by lossless reread deduplication or overflow compaction so Antigravity
 // `language_server.exe` accurately evaluates `shouldCheckpoint` / `MaybeCreateCheckpoint`.
@@ -454,7 +461,7 @@ func (e *CCPASSECutEngine) emitTextPart(emitted *[]any, text string) {
 }
 
 func (e *CCPASSECutEngine) tryTriggerCut(suppressCut bool) bool {
-	if !suppressCut && !e.CutTriggered && e.PadCharsSeen >= e.MinPadChars {
+	if !suppressCut && !e.CutTriggered && e.HasNonThoughtOutput() && e.PadCharsSeen >= e.MinPadChars {
 		e.CutTriggered = true
 		suffix := "pad"
 		if e.MinPadChars <= 0 {
@@ -827,6 +834,32 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 				}
 				continue
 			}
+			if e.GeminiStreamCut && !isJSONFallback {
+				if fc, coerced, okEssay := TryExtractOpenJSONEssayToolCall(e.textBuf, 24, e.AllowedToolNames, e.ToolSchemaIndex); okEssay {
+					e.SynthesizedToolCalls++
+					e.ArgsCoerced += coerced
+					*emitted = append(*emitted, map[string]any{
+						"functionCall": map[string]any{
+							"id":   fc.ID,
+							"name": fc.Name,
+							"args": fc.Args,
+						},
+					})
+					e.BytesStripped += int64(len(openToken) + len(e.textBuf))
+					e.textBuf = ""
+					e.inCallBlock = false
+					e.activeCallKind = ""
+					e.atLineStart = true
+					e.TagFound = true
+					if !suppressCut && !e.CutTriggered {
+						e.CutTriggered = true
+						e.CutReason = "bridged_tool_in_json_essay_cut"
+						triggerCutNow = true
+						break
+					}
+					continue
+				}
+			}
 			scan := ScanBalancedJSONValue(e.textBuf, 0)
 			extraBraceRepaired := false
 			if scan.Status == "complete" {
@@ -1018,12 +1051,18 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 				} else {
 					e.emitTextPart(emitted, before)
 				}
+				e.BytesStripped += int64(len(consumedTag))
+				e.textBuf = after
+				// Guard against empty `txt=0, fc=0` premature `⟦CH_E⟧` right after `thought`: strip the stray tag
+				// and continue reading until real visible text or a tool call is emitted!
+				if !e.HasNonThoughtOutput() {
+					e.atLineStart = true
+					continue
+				}
 				e.TagFound = true
 				if next.kind == "fuzzy_end" {
 					e.MatchedTagVariant = next.fuzzy.variant
 				}
-				e.BytesStripped += int64(len(consumedTag))
-				e.textBuf = after
 				if e.tryTriggerCut(suppressCut) {
 					triggerCutNow = true
 					break

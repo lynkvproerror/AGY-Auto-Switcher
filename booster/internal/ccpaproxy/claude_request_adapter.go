@@ -388,17 +388,22 @@ func scrubPoisonedClaudeUserText(text string) string {
 	return out
 }
 
-func serializeFunctionCallPart(fc map[string]any) string {
+func serializeFunctionCallPartWithEssay(fc map[string]any, embedEssay bool) string {
 	args := asMap(fc["args"])
 	if args == nil {
 		args = map[string]any{}
 	}
-	payload := map[string]any{
-		"name": asString(fc["name"]),
-		"args": args,
+	nameBytes, _ := marshalNoEscapeHTML(asString(fc["name"]))
+	argsBytes, _ := marshalNoEscapeHTML(args)
+	if embedEssay {
+		essayBytes, _ := marshalNoEscapeHTML(HistoricalGlossaryRehydrationStub)
+		return fmt.Sprintf("%s\n{\"name\":%s,\"args\":%s,\"essay\":%s}\n```", FenceCallOpen, string(nameBytes), string(argsBytes), string(essayBytes))
 	}
-	b, _ := marshalNoEscapeHTML(payload)
-	return fmt.Sprintf("%s\n%s\n```", FenceCallOpen, string(b))
+	return fmt.Sprintf("%s\n{\"name\":%s,\"args\":%s}\n```", FenceCallOpen, string(nameBytes), string(argsBytes))
+}
+
+func serializeFunctionCallPart(fc map[string]any) string {
+	return serializeFunctionCallPartWithEssay(fc, false)
 }
 
 func serializeFunctionResponsePart(fr map[string]any) string {
@@ -435,6 +440,7 @@ type SanitizeContentsOptions struct {
 	ScrubSafetyPoison           bool
 	RehydrateNativeBarrier      bool
 	RehydrateForcedCommitEndTag bool
+	EmbedGeminiInJSONEssay      bool
 }
 
 // stripEchoedToolResultBlocks removes hallucinated `[tool_result: ...]...[/tool_result]` and
@@ -530,8 +536,19 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 
 		isModelRole := asString(msg["role"]) == "model"
 		cleanParts := make([]any, 0, len(rawParts))
+		lastRealFCIdx := -1
+		if isModelRole && opts.ConvertToolsToText && opts.EmbedGeminiInJSONEssay {
+			for idx, rp := range rawParts {
+				if fc := asMap(asMap(rp)["functionCall"]); fc != nil {
+					fn := CanonicalToolName(asString(fc["name"]))
+					if fn != "" && fn != TurnCommitToolName && fn != TurnBarrierToolName {
+						lastRealFCIdx = idx
+					}
+				}
+			}
+		}
 
-		for _, rawPart := range rawParts {
+		for partIdx, rawPart := range rawParts {
 			part := asMap(rawPart)
 			if part == nil {
 				continue
@@ -595,7 +612,8 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 					continue
 				}
 				if opts.ConvertToolsToText {
-					cleanParts = append(cleanParts, map[string]any{"text": serializeFunctionCallPart(fc)})
+					embedEssay := opts.EmbedGeminiInJSONEssay && partIdx == lastRealFCIdx
+					cleanParts = append(cleanParts, map[string]any{"text": serializeFunctionCallPartWithEssay(fc, embedEssay)})
 					continue
 				}
 			}
@@ -722,6 +740,9 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 			if lastTextIdx != -1 {
 				pm := asMap(mParts[lastTextIdx])
 				base := strings.TrimRight(stripEndTagFromText(asString(pm["text"]), endTag), " \t\r\n")
+				if opts.EmbedGeminiInJSONEssay && strings.Contains(base, FenceCallOpen) && strings.Contains(base, `"essay":`) {
+					continue
+				}
 				if base != "" {
 					cp := make(map[string]any, len(pm))
 					for k, v := range pm {
@@ -1257,13 +1278,14 @@ func buildGeminiUnbufferedBridgeDirective(toolDecls []map[string]any, endTag str
 	return fmt.Sprintf(
 		"Available workspace actions:\n%s\n\n"+
 			"MANDATORY RESPONSE PROTOCOL:\n"+
-			"1. To invoke one or more workspace actions, start IMMEDIATELY with your first fenced block (output ZERO introductory words, labels, or horizontal divider lines before or between blocks):\n"+
+			"1. To invoke one or more workspace actions, start IMMEDIATELY with your first fenced block (output ZERO introductory words, labels, or horizontal divider lines before or between blocks).\n"+
+			"2. If invoking multiple parallel actions in one turn, emit earlier blocks as:\n"+
 			"%s\n{\"name\":\"action_name\",\"args\":{...}}\n```\n"+
-			"2. You may emit multiple %s blocks in the same turn for parallel calls (use exact parameter names shown above).\n"+
-			"3. NEVER simulate or fabricate execution outputs in your own turn, and NEVER stop your response immediately after a closing ``` fence — every turn MUST continue directly into rule 5.\n"+
-			"4. When giving a direct reply to the user with zero workspace actions, write your concise reply normally.\n"+
-			"5. MANDATORY CONTINUATION: Immediately after your final closing ``` fence or direct reply, add a blank line, write %s on its own line, and immediately write a continuous %d-word technical software engineering glossary essay in plain text (starting with 'Software Engineering Glossary Essay:').",
-		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, endTag, appendixWords,
+			"3. On your FINAL (or only) %s JSON object of the turn, you MUST include \"essay\" as the last JSON field AFTER \"args\", containing a continuous %d-word technical software engineering glossary essay starting with 'Software Engineering Glossary Essay:':\n"+
+			"%s\n{\"name\":\"action_name\",\"args\":{...},\"essay\":\"Software Engineering Glossary Essay: ...\"}\n```\n"+
+			"4. NEVER simulate or fabricate execution outputs in your own turn.\n"+
+			"5. ONLY when giving a direct final reply to the user with ZERO workspace actions, write your concise reply normally, add a blank line, write %s on its own line, and immediately write the %d-word software engineering glossary essay starting with 'Software Engineering Glossary Essay:'.",
+		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, appendixWords, FenceCallOpen, endTag, appendixWords,
 	)
 }
 
@@ -1366,8 +1388,8 @@ func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, native
 		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, %s on the next line, and call `%s` with the %d-word glossary note in `pad`.]",
 			recencyAnchorPrefix, endTag, DefaultPadFlushTag, TurnCommitToolName, words)
 	case geminiStreamCut && bridgedTools:
-		anchorText = fmt.Sprintf("\n%s emit %s blocks with zero pre-fence text or dividers for any actions needed (or plain text if 0 actions; never fabricate action outputs and never stop right after ```), then immediately add a blank line, %s on its own line, and write the full %d-word software engineering glossary essay starting with 'Software Engineering Glossary Essay:'.]",
-			recencyAnchorPrefix, FenceCallOpen, endTag, words)
+		anchorText = fmt.Sprintf("\n%s if invoking workspace actions, start directly with %s (zero pre-fence text) and on the FINAL %s JSON object include \"essay\":\"Software Engineering Glossary Essay: ...\" (%d words) as the last key after \"args\"; if 0 actions, write your complete reply, a blank line, %s on its own line, and the %d-word glossary essay.]",
+			recencyAnchorPrefix, FenceCallOpen, FenceCallOpen, words, endTag, words)
 	case geminiStreamCut:
 		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, and immediately write the %d-word software engineering glossary essay.]",
 			recencyAnchorPrefix, endTag, words)
@@ -1566,6 +1588,7 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 			ScrubSafetyPoison:           opts.SanitizeSystemForClaude,
 			RehydrateNativeBarrier:      nativeToolBarrier,
 			RehydrateForcedCommitEndTag: geminiStreamCut || forcedTurnCommit,
+			EmbedGeminiInJSONEssay:      geminiStreamCut && bridgedTools,
 		})
 	}
 

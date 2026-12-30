@@ -31,7 +31,7 @@ const (
 	WorkspaceResultOpen               = "<workspace_result"
 	WorkspaceResultClose              = "</workspace_result>"
 	HistoricalGlossaryRehydrationStub = "Software Engineering Glossary Essay: Abstraction isolates module contracts behind deterministic interfaces, while cohesion and low coupling preserve architectural invariants across distributed systems. Idempotency guarantees that repeated state transitions or retried remote procedure calls converge to a single consistent outcome without unintended side effects. Immutability eliminates shared-memory data races across concurrent execution pipelines, enabling lock-free read paths and predictable snapshot isolation. Backpressure regulates producer throughput whenever downstream consumers approach saturation, preventing unbounded queue growth, memory exhaustion, and cascading latency degradation across microservice topologies. Observability unifies structured telemetry, distributed tracing, and high-cardinality metrics for deterministic root-cause isolation."
-	ClaudeEngineVersion               = "4.5.9-dual-zero-quota"
+	ClaudeEngineVersion               = "4.6.0-dual-zero-quota"
 )
 
 // CanonicalToolName trims whitespace and strips Gemini's internal `default_api:` namespace prefix if present.
@@ -969,6 +969,143 @@ func TryRepairExtraClosingBraceJSON(buf string, scan BalancedJSONScan) (repaired
 		anyApplied = true
 	}
 	return curBuf, curScan, anyApplied
+}
+
+// TryExtractOpenJSONEssayToolCall inspects an unclosed (or closed) fenced JSON object for a complete
+// top-level `name`/`tool` string and balanced `args`/`arguments`/`parameters` object followed by an
+// in-progress top-level `"essay"` (or `"_essay"`) string literal with at least `minEssayChars` characters.
+// Because the model is mid-string inside an unclosed JSON object and unclosed code fence, upstream EOS (`STOP`)
+// and post-fence `<workspace_result>` role-play are syntactically impossible at cut time.
+func TryExtractOpenJSONEssayToolCall(str string, minEssayChars int, allowedToolNames map[string]bool, schemaIndex ToolSchemaIndex) (*SynthesizedFunctionCall, int, bool) {
+	if minEssayChars <= 0 {
+		minEssayChars = 24
+	}
+	i := skipJSONWS(str, 0)
+	if i >= len(str) || str[i] != '{' {
+		return nil, 0, false
+	}
+	i++
+
+	var haveName bool
+	var nameVal string
+	var idVal string
+	var haveArgs bool
+	var parsedArgs any
+
+	for i < len(str) {
+		i = skipJSONWS(str, i)
+		if i >= len(str) || str[i] == '}' {
+			return nil, 0, false
+		}
+		if str[i] == ',' {
+			i++
+			continue
+		}
+		if str[i] != '"' {
+			return nil, 0, false
+		}
+		key, nextIdx, ok := readJSONQuotedStringLiteral(str, i)
+		if !ok {
+			return nil, 0, false
+		}
+		i = skipJSONWS(str, nextIdx)
+		if i >= len(str) || str[i] != ':' {
+			return nil, 0, false
+		}
+		i = skipJSONWS(str, i+1)
+		if i >= len(str) {
+			return nil, 0, false
+		}
+
+		switch key {
+		case "name", "tool":
+			if str[i] != '"' {
+				return nil, 0, false
+			}
+			val, afterStr, strOK := readJSONQuotedStringLiteral(str, i)
+			if !strOK {
+				return nil, 0, false
+			}
+			nameVal = val
+			haveName = true
+			i = afterStr
+			continue
+		case "id":
+			if str[i] != '"' {
+				return nil, 0, false
+			}
+			val, afterStr, strOK := readJSONQuotedStringLiteral(str, i)
+			if !strOK {
+				return nil, 0, false
+			}
+			idVal = val
+			i = afterStr
+			continue
+		case "args", "arguments", "parameters":
+			if str[i] == '{' {
+				sub := ScanBalancedJSONValue(str, i)
+				if sub.Status != "complete" {
+					return nil, 0, false
+				}
+				rawSub := str[sub.JSONStart:sub.JSONEnd]
+				var m map[string]any
+				if json.Unmarshal([]byte(rawSub), &m) != nil {
+					if json.Unmarshal([]byte(RepairLooseJSON(rawSub)), &m) != nil || m == nil {
+						return nil, 0, false
+					}
+				}
+				parsedArgs = m
+				haveArgs = true
+				i = sub.JSONEnd
+				continue
+			} else if str[i] == '"' {
+				val, afterStr, strOK := readJSONQuotedStringLiteral(str, i)
+				if !strOK {
+					return nil, 0, false
+				}
+				parsedArgs = val
+				haveArgs = true
+				i = afterStr
+				continue
+			}
+			return nil, 0, false
+		case "essay", "_essay":
+			if !haveName || str[i] != '"' {
+				return nil, 0, false
+			}
+			contentLen := len(str) - (i + 1)
+			if contentLen < minEssayChars {
+				return nil, 0, false
+			}
+			candidate := map[string]any{
+				"name": nameVal,
+			}
+			if idVal != "" {
+				candidate["id"] = idVal
+			}
+			if haveArgs && parsedArgs != nil {
+				if m, okM := parsedArgs.(map[string]any); okM {
+					candidate["args"] = m
+				} else {
+					candidate["arguments"] = parsedArgs
+				}
+			} else {
+				candidate["args"] = map[string]any{}
+			}
+			fc, coerced := normalizeSingleCallCandidate(candidate, allowedToolNames, schemaIndex)
+			if fc == nil {
+				return nil, 0, false
+			}
+			return fc, coerced, true
+		default:
+			afterSub, subOK := skipBalancedJSONSubvalue(str, i)
+			if !subOK {
+				return nil, 0, false
+			}
+			i = afterSub
+		}
+	}
+	return nil, 0, false
 }
 
 func randomRelayToolCallID() string {

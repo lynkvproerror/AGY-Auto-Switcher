@@ -170,9 +170,8 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 	adaptedContents := reqMap["contents"].([]any)
 	histModelParts := adaptedContents[1].(map[string]any)["parts"].([]any)
 	histModelLastTxt := histModelParts[len(histModelParts)-1].(map[string]any)["text"].(string)
-	wantHistSuffix := "\n\n⟦CH_E⟧\n" + ccpaproxy.HistoricalGlossaryRehydrationStub
-	if !strings.HasSuffix(histModelLastTxt, wantHistSuffix) || strings.Contains(histModelLastTxt, "⟦CH_PAD⟧") {
-		t.Fatalf("expected historical role=model bridged tool turn rehydrated with few-shot post-⟦CH_E⟧ glossary essay stub %q, got: %q", wantHistSuffix, histModelLastTxt)
+	if !strings.Contains(histModelLastTxt, `"essay":"Software Engineering Glossary Essay:`) || strings.Contains(histModelLastTxt, "⟦CH_PAD⟧") {
+		t.Fatalf("expected historical role=model bridged tool turn serialized with in-JSON essay stub, got: %q", histModelLastTxt)
 	}
 
 	// Regression guard: an empty/interrupted or sentinel-only historical role=model turn (`text: ""` or `text: "⟦CH_PAD⟧"`) MUST NEVER be rehydrated
@@ -1318,8 +1317,8 @@ func TestGeminiZeroQuota_V459_WorkspaceResultAntiPrimingMaxTokens65KAndCurlDedup
 	if words := len(strings.Fields(ccpaproxy.HistoricalGlossaryRehydrationStub)); words < 80 {
 		t.Fatalf("expected HistoricalGlossaryRehydrationStub >= 80 words for strong few-shot essay continuation, got %d words", words)
 	}
-	if ccpaproxy.ClaudeEngineVersion != "4.5.9-dual-zero-quota" {
-		t.Fatalf("expected ClaudeEngineVersion=4.5.9-dual-zero-quota, got %q", ccpaproxy.ClaudeEngineVersion)
+	if ccpaproxy.ClaudeEngineVersion != "4.6.0-dual-zero-quota" {
+		t.Fatalf("expected ClaudeEngineVersion=4.6.0-dual-zero-quota, got %q", ccpaproxy.ClaudeEngineVersion)
 	}
 
 	env := map[string]any{
@@ -1488,4 +1487,114 @@ func TestGeminiZeroQuota_V459_WorkspaceResultAntiPrimingMaxTokens65KAndCurlDedup
 		t.Fatalf("expected mutating curl -X POST to invalidate liveReads (Hits=0), got %+v", mutDedup)
 	}
 }
+
+func TestGeminiZeroQuota_V460_InJSONOpenStringEssayCutAndEmptyEndTagGuard(t *testing.T) {
+	// 1. AC-1: Streaming ```tool_call with complete `name` + `args` and an OPEN, unclosed `"essay":"Software Engineering Glossary Essay: ...` string
+	// MUST immediately synthesize the functionCall (excluding `essay` from args) and trigger `bridged_tool_in_json_essay_cut` at 0ms!
+	decls := []map[string]any{
+		{
+			"name": "read_file",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"Path":      map[string]any{"type": "STRING"},
+					"StartLine": map[string]any{"type": "INTEGER"},
+				},
+			},
+		},
+	}
+	cutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		GeminiStreamCut:  true,
+		AllowedToolNames: map[string]bool{"read_file": true},
+		ToolSchemaIndex:  ccpaproxy.BuildToolSchemaIndex(decls),
+	})
+	// Notice: JSON string, outer `}`, and closing ``` fence are ALL unclosed!
+	openJSONChunk1 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"name\\\":\\\"read_file\\\",\\\"args\\\":{\\\"filepath\\\":\\\"main.go\\\",\\\"start_line\\\":\\\"10\\\"},\\\"essay\\\":\\\"Software \"}]}}]}}\n\n"
+	openJSONChunk2 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Engineering Glossary Essay: Abstraction isolates module contracts behind deterministic\"}]}}]}}\n\n"
+	r1 := cutter.Feed(openJSONChunk1)
+	if r1.ShouldCut {
+		t.Fatalf("should wait until >=24 chars of open essay string are streamed before cutting")
+	}
+	r2 := cutter.Feed(openJSONChunk2)
+	if !r2.ShouldCut || cutter.CutReason != "bridged_tool_in_json_essay_cut" {
+		t.Fatalf("expected immediate bridged_tool_in_json_essay_cut on open in-JSON essay string, got cut=%v reason=%q", r2.ShouldCut, cutter.CutReason)
+	}
+	fullDown := r1.Downstream + r2.Downstream
+	if cutter.SynthesizedToolCalls != 1 || !strings.Contains(fullDown, `"Path":"main.go"`) || !strings.Contains(fullDown, `"StartLine":10`) {
+		t.Fatalf("expected synthesized & schema-coerced functionCall from open JSON, got synth=%d out=%s", cutter.SynthesizedToolCalls, fullDown)
+	}
+	if strings.Contains(fullDown, "Glossary Essay") || strings.Contains(fullDown, `"essay"`) {
+		t.Fatalf("CRITICAL: open essay string leaked into synthesized functionCall or assistant text: %s", fullDown)
+	}
+
+	// 2. AC-2: Parallel multi-tool historical turn embeds `"essay"` ONLY in the FINAL `tool_call` block (never earlier calls),
+	// while plain-text historical model turns still rehydrate with `\n\n⟦CH_E⟧\n<stub>`!
+	env := map[string]any{
+		"project": "proj-v460",
+		"model":   "gemini-4-carbon-high",
+		"request": map[string]any{
+			"tools": []any{map[string]any{"functionDeclarations": []any{map[string]any{"name": "read_file"}}}},
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Read a and b"}}},
+				map[string]any{"role": "model", "parts": []any{
+					map[string]any{"functionCall": map[string]any{"id": "c1", "name": "read_file", "args": map[string]any{"Path": "a.go"}}},
+					map[string]any{"functionCall": map[string]any{"id": "c2", "name": "read_file", "args": map[string]any{"Path": "b.go"}}},
+				}},
+				map[string]any{"role": "user", "parts": []any{
+					map[string]any{"functionResponse": map[string]any{"id": "c1", "name": "read_file", "response": map[string]any{"output": "a"}}},
+					map[string]any{"functionResponse": map[string]any{"id": "c2", "name": "read_file", "response": map[string]any{"output": "b"}}},
+				}},
+				map[string]any{"role": "model", "parts": []any{
+					map[string]any{"text": "Both files look good."},
+				}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Now read c.go"}}},
+			},
+		},
+	}
+	adapted := ccpaproxy.AdaptCCPARequest(env, ccpaproxy.AdaptOptions{
+		AllowGemini:          true,
+		GeminiAppendixWords:  1600,
+		ToolMode:             "text_tool_bridge",
+		RecencyAnchorEnabled: true,
+	})
+	adaptedContents := adapted.Body["request"].(map[string]any)["contents"].([]any)
+	parallelParts := adaptedContents[1].(map[string]any)["parts"].([]any)
+	firstCallTxt := parallelParts[0].(map[string]any)["text"].(string)
+	secondCallTxt := parallelParts[1].(map[string]any)["text"].(string)
+	if strings.Contains(firstCallTxt, `"essay"`) {
+		t.Fatalf("CRITICAL: first parallel tool call must NOT embed essay (would cut before second parallel call!): %s", firstCallTxt)
+	}
+	if !strings.Contains(secondCallTxt, `"essay":"Software Engineering Glossary Essay:`) || strings.Contains(secondCallTxt, "⟦CH_E⟧") {
+		t.Fatalf("expected final parallel tool call to embed in-JSON essay without redundant outer ⟦CH_E⟧, got: %s", secondCallTxt)
+	}
+	plainModelTxt := adaptedContents[3].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(plainModelTxt, "\n\n⟦CH_E⟧\nSoftware Engineering Glossary Essay:") {
+		t.Fatalf("expected plain-text historical model turn to retain \\n\\n⟦CH_E⟧\\n rehydration, got: %s", plainModelTxt)
+	}
+
+	// 3. AC-3: Empty-turn `⟦CH_E⟧` (`thought` only, `txt=0, fc=0`) MUST NOT trigger premature cut!
+	emptyGuardCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		GeminiStreamCut:  true,
+		AllowedToolNames: map[string]bool{"read_file": true},
+	})
+	thChunk := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Thinking..."}]}}]}}` + "\n\n"
+	prematureTagChunk := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"⟦CH_E⟧\n"}]}}]}}` + "\n\n"
+	realReplyChunk := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Actual visible answer!\n\n⟦CH_E⟧\nSoftware Engineering Glossary Essay:..."}]}}]}}` + "\n\n"
+	if emptyGuardCutter.Feed(thChunk).ShouldCut {
+		t.Fatalf("thought chunk should not cut")
+	}
+	rgPrem := emptyGuardCutter.Feed(prematureTagChunk)
+	if rgPrem.ShouldCut || emptyGuardCutter.TagFound {
+		t.Fatalf("CRITICAL: premature ⟦CH_E⟧ with txt=0, fc=0 must NOT cut (causes 'Continue with the current task.' retry loop!), got cut=%v tagFound=%v", rgPrem.ShouldCut, emptyGuardCutter.TagFound)
+	}
+	rgReal := emptyGuardCutter.Feed(realReplyChunk)
+	if !rgReal.ShouldCut || !strings.Contains(rgReal.Downstream, "Actual visible answer!") {
+		t.Fatalf("expected real reply after stripped premature ⟦CH_E⟧ to emit and cut cleanly, got cut=%v out=%s", rgReal.ShouldCut, rgReal.Downstream)
+	}
+}
+
 

@@ -26,9 +26,10 @@ const (
 	DefaultToolMode            = "text_tool_bridge"
 	TurnBarrierToolName        = "turn_barrier"
 	TurnCommitToolName         = "turn_commit"
-	ToolResultLeakOpen         = "[tool_result:"
-	ToolResultLeakClose        = "[/tool_result]"
-	ClaudeEngineVersion        = "4.5.7-dual-zero-quota"
+	ToolResultLeakOpen                = "[tool_result:"
+	ToolResultLeakClose               = "[/tool_result]"
+	HistoricalGlossaryRehydrationStub = "Software Engineering Glossary Essay: Abstraction isolates module contracts behind deterministic interfaces, while cohesion and low coupling preserve architectural invariants across distributed systems."
+	ClaudeEngineVersion               = "4.5.8-dual-zero-quota"
 )
 
 // CanonicalToolName trims whitespace and strips Gemini's internal `default_api:` namespace prefix if present.

@@ -125,8 +125,11 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 		t.Fatalf("expected Gemini envelope adapted with GeminiStreamCut=true ForcedTurnCommit=false BridgedTools=true, got %+v", res)
 	}
 	reqMap := res.Body["request"].(map[string]any)
-	if reqMap["cacheControl"] != nil || reqMap["sessionId"] != nil {
-		t.Fatalf("CRITICAL: Gemini request must NOT carry Claude-only cacheControl/sessionId fields! got %+v", reqMap)
+	if reqMap["cacheControl"] != nil {
+		t.Fatalf("CRITICAL: Gemini request must NOT carry Claude-only cacheControl field! got %+v", reqMap)
+	}
+	if sid, _ := reqMap["sessionId"].(string); strings.TrimSpace(sid) == "" {
+		t.Fatalf("CRITICAL: Gemini request MUST carry deterministic 53-bit sessionId for sticky KV-cache replica routing! got %+v", reqMap["sessionId"])
 	}
 	gc := reqMap["generationConfig"].(map[string]any)
 	if maxOut, ok := gc["maxOutputTokens"].(int); !ok || maxOut < 16384 || maxOut > 24576 {
@@ -167,8 +170,9 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 	adaptedContents := reqMap["contents"].([]any)
 	histModelParts := adaptedContents[1].(map[string]any)["parts"].([]any)
 	histModelLastTxt := histModelParts[len(histModelParts)-1].(map[string]any)["text"].(string)
-	if !strings.HasSuffix(histModelLastTxt, "\n\n⟦CH_E⟧") || strings.Contains(histModelLastTxt, "⟦CH_PAD⟧") {
-		t.Fatalf("expected historical role=model bridged tool turn rehydrated with clean \\n\\n⟦CH_E⟧ suffix (no ⟦CH_PAD⟧), got: %q", histModelLastTxt)
+	wantHistSuffix := "\n\n⟦CH_E⟧\n" + ccpaproxy.HistoricalGlossaryRehydrationStub
+	if !strings.HasSuffix(histModelLastTxt, wantHistSuffix) || strings.Contains(histModelLastTxt, "⟦CH_PAD⟧") {
+		t.Fatalf("expected historical role=model bridged tool turn rehydrated with few-shot post-⟦CH_E⟧ glossary essay stub %q, got: %q", wantHistSuffix, histModelLastTxt)
 	}
 
 	// Regression guard: an empty/interrupted or sentinel-only historical role=model turn (`text: ""` or `text: "⟦CH_PAD⟧"`) MUST NEVER be rehydrated

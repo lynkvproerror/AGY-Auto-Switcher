@@ -689,11 +689,11 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 		normalized = append(normalized, newMsg)
 	}
 
-	// Rehydrate historical `role: model` turns with deterministic `\n\n⟦CH_E⟧` turn boundaries in Gemini stream-cut mode
-	// so 100+ turn trajectories maintain 100% consistent few-shot end-tag compliance without breaking prefix caching.
-	// Never rehydrate empty/whitespace-only model text parts (which would create bare `⟦CH_E⟧` few-shot examples).
+	// Rehydrate historical `role: model` turns with deterministic `\n\n⟦CH_E⟧\n<glossary_stub>` turn boundaries in Gemini stream-cut mode
+	// so 100+ turn trajectories maintain 100% consistent few-shot end-tag + post-tag essay compliance (eliminating 0-essay `[tool_result:]` role-play)
+	// without breaking prefix caching. Never rehydrate empty/whitespace-only model text parts.
 	if opts.RehydrateForcedCommitEndTag {
-		suffix := "\n\n" + endTag
+		suffix := "\n\n" + endTag + "\n" + HistoricalGlossaryRehydrationStub
 		for i := 0; i < len(normalized); i++ {
 			mMsg := asMap(normalized[i])
 			if mMsg == nil || asString(mMsg["role"]) != "model" {
@@ -976,6 +976,20 @@ func SanitizeClaudeSystemInstruction(reqObj map[string]any) (bool, []string) {
 		}
 	}
 	return sanitized, allReasons
+}
+
+// EnsureGeminiSessionAffinity injects a deterministic 53-bit `sessionId` (without Claude-only `cacheControl`)
+// so Google CCPA routes consecutive turns of the same Gemini conversation branch to the same warm KV-cache replica.
+func EnsureGeminiSessionAffinity(reqObj map[string]any) {
+	if len(reqObj) == 0 {
+		return
+	}
+	if reqObj["sessionId"] == nil && reqObj["session_id"] == nil {
+		seed := ComputeConversationBranchSeed(reqObj)
+		sum := sha256.Sum256([]byte(seed))
+		idNum := binary.BigEndian.Uint64(sum[:8]) & 0x1fffffffffffff
+		reqObj["sessionId"] = strconv.FormatUint(idNum, 10)
+	}
 }
 
 // EnsureClaudePromptCacheHints injects `cacheControl: {"mode":"AUTO"}` and a deterministic 53-bit `sessionId`.
@@ -1554,6 +1568,8 @@ func AdaptCCPARequest(envelope map[string]any, opts AdaptOptions) AdaptResult {
 
 	if isClaude {
 		EnsureClaudePromptCacheHints(targetReq)
+	} else if isGemini {
+		EnsureGeminiSessionAffinity(targetReq)
 	}
 	headroomAdjusted := EnsureClaudeGenerationHeadroom(targetReq, modelID)
 

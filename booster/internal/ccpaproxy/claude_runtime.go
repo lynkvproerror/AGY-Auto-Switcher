@@ -496,6 +496,17 @@ func (e *NativeClaudeEngine) ShouldInterceptModel(modelID string) bool {
 	return false
 }
 
+// InFlightCount returns the number of active streams currently managed by NativeClaudeEngine.
+func (e *NativeClaudeEngine) InFlightCount() int {
+	if e == nil {
+		return 0
+	}
+	e.inFlightMu.Lock()
+	n := len(e.inFlightStreams)
+	e.inFlightMu.Unlock()
+	return n
+}
+
 // IsEnabled reports whether the native engine handles Claude requests (even in raw_passthrough sanitizer mode).
 func (e *NativeClaudeEngine) IsEnabled() bool {
 	if e == nil {
@@ -1281,11 +1292,14 @@ func (e *NativeClaudeEngine) HandleClaudeGeneration(w http.ResponseWriter, step 
 	}
 
 	// 2. Per-Session SAFETY Circuit Breaker & Mode Selection
+	// Conversational Gemini requests MUST NEVER downgrade to `raw_passthrough` (neither via within-turn fallback nor via 5-minute `safetyCircuits` cooldown),
+	// because `raw_passthrough` disables early stream cutting on multi-hundred-thousand-token Gemini turns!
+	isGeminiReq := !IsAnthropicClaudeModel(modelID) && IsGeminiZeroQuotaEligibleModel(modelID)
 	e.mu.Lock()
 	sessionCooling := false
 	if existing, ok := e.safetyCircuits[sessionKey]; ok {
 		if now.Before(existing.until) {
-			sessionCooling = true
+			sessionCooling = !isGeminiReq
 		} else {
 			delete(e.safetyCircuits, sessionKey)
 		}
@@ -1293,7 +1307,7 @@ func (e *NativeClaudeEngine) HandleClaudeGeneration(w http.ResponseWriter, step 
 	bridgeCooling := false
 	if until, ok := e.bridgeSafetyCircuits[sessionKey]; ok {
 		if now.Before(until) {
-			bridgeCooling = true
+			bridgeCooling = !isGeminiReq
 		} else {
 			delete(e.bridgeSafetyCircuits, sessionKey)
 		}
@@ -1301,19 +1315,29 @@ func (e *NativeClaudeEngine) HandleClaudeGeneration(w http.ResponseWriter, step 
 	e.mu.Unlock()
 
 	var modesToTry []string
-	switch {
-	case sessionCooling || cfgSnap.ToolMode == "raw_passthrough":
-		modesToTry = []string{"raw_passthrough"}
-	case cfgSnap.ToolMode == "native_tool_pad" && !bridgeCooling:
-		modesToTry = []string{"native_tool_pad", "raw_passthrough"}
-	case cfgSnap.ToolMode == "text_tool_bridge" && !bridgeCooling:
-		modesToTry = []string{"text_tool_bridge", "raw_passthrough"}
-	default:
-		modesToTry = []string{"safe_text_only", "raw_passthrough"}
+	if isGeminiReq {
+		switch cfgSnap.ToolMode {
+		case "raw_passthrough":
+			modesToTry = []string{"raw_passthrough"}
+		case "safe_text_only":
+			modesToTry = []string{"safe_text_only"}
+		default:
+			modesToTry = []string{"text_tool_bridge"}
+		}
+	} else {
+		switch {
+		case sessionCooling || cfgSnap.ToolMode == "raw_passthrough":
+			modesToTry = []string{"raw_passthrough"}
+		case cfgSnap.ToolMode == "native_tool_pad" && !bridgeCooling:
+			modesToTry = []string{"native_tool_pad", "raw_passthrough"}
+		case cfgSnap.ToolMode == "text_tool_bridge" && !bridgeCooling:
+			modesToTry = []string{"text_tool_bridge", "raw_passthrough"}
+		default:
+			modesToTry = []string{"safe_text_only", "raw_passthrough"}
+		}
 	}
 
 	workingEnvelope := origEnvelope
-	isGeminiReq := !IsAnthropicClaudeModel(modelID) && IsGeminiZeroQuotaEligibleModel(modelID)
 	proactiveCap := DefaultClaudeProactiveMaxBytes
 	if isGeminiReq {
 		proactiveCap = DefaultGeminiProactiveMaxBytes
@@ -1440,19 +1464,21 @@ func (e *NativeClaudeEngine) HandleClaudeGeneration(w http.ResponseWriter, step 
 		if attempt.outcome == "upstream_safety_empty" {
 			tsNow := time.Now()
 			e.mu.Lock()
-			e.safetySeq++
-			prevHits := 0
-			if prev, ok := e.safetyCircuits[sessionKey]; ok {
-				prevHits = prev.hits
+			if !isGeminiReq {
+				e.safetySeq++
+				prevHits := 0
+				if prev, ok := e.safetyCircuits[sessionKey]; ok {
+					prevHits = prev.hits
+				}
+				e.safetyCircuits[sessionKey] = &safetyCircuitEntry{
+					kind:       "upstream_safety",
+					until:      tsNow.Add(defaultSafetyUpstreamCooldown),
+					hits:       prevHits + 1,
+					lastReason: "upstream_safety_empty",
+					seq:        e.safetySeq,
+				}
+				e.pruneSafetyMapsLocked()
 			}
-			e.safetyCircuits[sessionKey] = &safetyCircuitEntry{
-				kind:       "upstream_safety",
-				until:      tsNow.Add(defaultSafetyUpstreamCooldown),
-				hits:       prevHits + 1,
-				lastReason: "upstream_safety_empty",
-				seq:        e.safetySeq,
-			}
-			e.pruneSafetyMapsLocked()
 
 			if prevH, ok := e.safetyTurnHits[turnFp]; ok && tsNow.Sub(prevH.lastAt) <= defaultSafetyLoopWindow {
 				prevH.count++

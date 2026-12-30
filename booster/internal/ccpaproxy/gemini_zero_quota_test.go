@@ -1056,3 +1056,254 @@ func TestGeminiZeroQuota_H2PoolHardDestroyAppliesZeroLingerTCPResetAndLogsForced
 		t.Fatalf("expected log entry to record mode=gemini_text_cut & reason=forced_commit_silence_cut, got: %s", joined)
 	}
 }
+
+func TestGeminiZeroQuota_V457_NeverDowngradesToRawPassthrough_CapsThinking_DedupsStringifiedFastshAndSynthesizesComplexEditFile(t *testing.T) {
+	// 1. AC-1: Even when a Gemini stream hits an upstream SAFETY response, NativeClaudeEngine MUST NEVER
+	// fall back to `raw_passthrough` on that turn OR arm a 5-minute `safetyCircuits` passthrough cooldown for subsequent Gemini turns!
+	var upstreamCalls atomic.Int64
+	var sawRawPassthroughOnGemini atomic.Bool
+	upSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		bodyStr := string(raw)
+		n := upstreamCalls.Add(1)
+		if !strings.Contains(bodyStr, `"mode":"NONE"`) || strings.Contains(bodyStr, `"functionDeclarations"`) {
+			sawRawPassthroughOnGemini.Store(true)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if n == 1 {
+			// First Gemini turn returns finishReason=SAFETY with empty parts
+			_, _ = w.Write([]byte(`data: {"response":{"modelVersion":"gemini-4-carbon-high","candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"SAFETY"}]}}` + "\n\n"))
+			return
+		}
+		// Second Gemini turn (different prompt, same session!) MUST STILL be adapted in gemini_text_cut (NOT raw_passthrough!)
+		_, _ = w.Write([]byte("data: {\"response\":{\"modelVersion\":\"gemini-4-carbon-high\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"name\\\":\\\"edit_file\\\",\\\"args\\\":{\\\"Path\\\":\\\"worker.mjs\\\"}}\\n```\\n\\n⟦CH_E⟧\\npad\"}]}}]}}\n\n"))
+	}))
+	upSrv.EnableHTTP2 = true
+	upSrv.StartTLS()
+	defer upSrv.Close()
+
+	tmp := t.TempDir()
+	eng := ccpaproxy.NewNativeClaudeEngine(ccpaproxy.NativeClaudeConfig{
+		Enabled:                 true,
+		GeminiEnabled:           true,
+		UpstreamURL:             upSrv.URL,
+		InsecureSkipVerify:      true,
+		ToolMode:                "text_tool_bridge",
+		SafetyLoopShieldEnabled: true,
+		SanitizeSystemForClaude: true,
+		RecencyAnchorEnabled:    true,
+		PrefixFreezeEnabled:     true,
+		RereadDedupEnabled:      true,
+		LogFilePath:             filepath.Join(tmp, "relay.log"),
+	})
+	defer eng.Close()
+
+	p := ccpaproxy.New(ccpaproxy.Config{
+		UpstreamBaseURL:           upSrv.URL,
+		HTTPClient:                upSrv.Client(),
+		DisableDefaultClaudeRelay: true,
+		NativeClaude:              eng,
+	})
+	p.SetTarget(ccpaproxy.TargetAccount{Email: "gem@example.com", AccessToken: "tok", ProjectID: "proj", Expiry: time.Now().Add(time.Hour)})
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	reqTurn1 := `{"project":"proj","model":"gemini-4-carbon-high","request":{"systemInstruction":{"parts":[{"text":"System prompt header. The current local time is: 2026-12-30T11:00:01+07:00."}]},"tools":[{"functionDeclarations":[{"name":"edit_file"}]}],"contents":[{"role":"user","parts":[{"text":"Turn 1 trigger safety"}]}]}}`
+	r1, err := http.Post(srv.URL+"/cloudcode-pa/v1internal:generateContent", "application/json", strings.NewReader(reqTurn1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("expected Gemini SAFETY turn NOT to retry in raw_passthrough (expected 1 upstream call, got %d)", upstreamCalls.Load())
+	}
+
+	reqTurn2 := `{"project":"proj","model":"gemini-4-carbon-high","request":{"systemInstruction":{"parts":[{"text":"System prompt header. The current local time is: 2026-12-30T11:01:45+07:00."}]},"tools":[{"functionDeclarations":[{"name":"edit_file"}]}],"contents":[{"role":"user","parts":[{"text":"Turn 1 trigger safety"}]},{"role":"model","parts":[{"text":"Ok"}]},{"role":"user","parts":[{"text":"Turn 2 apply edit_file now"}]}]}}`
+	r2, err := http.Post(srv.URL+"/cloudcode-pa/v1internal:generateContent", "application/json", strings.NewReader(reqTurn2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if sawRawPassthroughOnGemini.Load() {
+		t.Fatalf("CRITICAL: Gemini downgraded to raw_passthrough after SAFETY hit!")
+	}
+	if !strings.Contains(string(b2), `"functionCall"`) || !strings.Contains(string(b2), `"edit_file"`) {
+		t.Fatalf("expected Turn 2 to cut & synthesize edit_file cleanly, got: %s", string(b2))
+	}
+	snap := eng.SnapshotState()
+	if snap.SafetyCircuitCount != 0 || snap.Stats.ClaudeSafetyFallbacksTotal != 0 || snap.Stats.GeminiCutsTotal != 1 {
+		t.Fatalf("expected 0 safetyCircuits, 0 safety fallbacks, and 1 Gemini cut on Turn 2, got circuits=%d fallbacks=%d cuts=%d",
+			snap.SafetyCircuitCount, snap.Stats.ClaudeSafetyFallbacksTotal, snap.Stats.GeminiCutsTotal)
+	}
+
+	// 2. AC-2: Excessive Gemini thinkingBudget (e.g. 24576) MUST be capped to 8192 so thinking never starves edit_file output,
+	// and stateless timestamp canonicalization MUST make systemInstruction deterministic even across fresh engine restarts!
+	thinkEnv := map[string]any{
+		"model": "gemini-4-carbon-high",
+		"request": map[string]any{
+			"systemInstruction": map[string]any{
+				"parts": []any{map[string]any{"text": strings.Repeat("Workspace rule line. ", 20) + "The current local time is: 2026-12-30T11:13:23+07:00."}},
+			},
+			"generationConfig": map[string]any{
+				"maxOutputTokens": float64(32768),
+				"thinkingConfig":  map[string]any{"includeThoughts": true, "thinkingBudget": float64(24576)},
+			},
+			"tools": []any{map[string]any{"functionDeclarations": []any{map[string]any{"name": "edit_file"}}}},
+			"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Edit worker.mjs"}}}},
+		},
+	}
+	optA := ccpaproxy.NewClaudeContextOptimizer()
+	optB := ccpaproxy.NewClaudeContextOptimizer() // Simulates brand-new optimizer after daemon hot-restart!
+	resA := ccpaproxy.AdaptCCPARequest(thinkEnv, ccpaproxy.AdaptOptions{
+		AllowGemini:         true,
+		ToolMode:            "text_tool_bridge",
+		PrefixFreezeEnabled: true,
+		SessionKey:          "sid:restart_test",
+		ContextOptimizer:    optA,
+	})
+	thinkEnvAfterRestart := map[string]any{
+		"model": "gemini-4-carbon-high",
+		"request": map[string]any{
+			"systemInstruction": map[string]any{
+				"parts": []any{map[string]any{"text": strings.Repeat("Workspace rule line. ", 20) + "The current local time is: 2026-12-30T11:19:59+07:00."}},
+			},
+			"generationConfig": map[string]any{
+				"maxOutputTokens": float64(32768),
+				"thinkingConfig":  map[string]any{"includeThoughts": true, "thinkingBudget": float64(24576)},
+			},
+			"tools": []any{map[string]any{"functionDeclarations": []any{map[string]any{"name": "edit_file"}}}},
+			"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Edit worker.mjs"}}}},
+		},
+	}
+	resB := ccpaproxy.AdaptCCPARequest(thinkEnvAfterRestart, ccpaproxy.AdaptOptions{
+		AllowGemini:         true,
+		ToolMode:            "text_tool_bridge",
+		PrefixFreezeEnabled: true,
+		SessionKey:          "sid:restart_test",
+		ContextOptimizer:    optB,
+	})
+	gcA := resA.Body["request"].(map[string]any)["generationConfig"].(map[string]any)
+	tcA := gcA["thinkingConfig"].(map[string]any)
+	if tb, ok := tcA["thinkingBudget"].(int); !ok || tb != 8192 {
+		t.Fatalf("expected excessive Gemini thinkingBudget=24576 clamped to 8192, got %v (%T)", tcA["thinkingBudget"], tcA["thinkingBudget"])
+	}
+	sysBytesA, _ := json.Marshal(resA.Body["request"].(map[string]any)["systemInstruction"])
+	sysBytesB, _ := json.Marshal(resB.Body["request"].(map[string]any)["systemInstruction"])
+	if string(sysBytesA) != string(sysBytesB) {
+		t.Fatalf("expected stateless restart-safe systemInstruction prefix identical across fresh optimizer instances!\nA=%s\nB=%s", string(sysBytesA), string(sysBytesB))
+	}
+
+	// 3. AC-3: DedupRepeatedFileReads MUST NOT wipe liveReads when interleaved with stringified-JSON `call_mcp_tool` (`fastsh` `run` / `run_batch`)!
+	bigWorkerBody := strings.Repeat("export function handleStreamChunk(chunk) { return chunk; }\n", 120)
+	contentsWithStringifiedFastsh := []any{
+		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Inspect worker"}}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{"id": "r1", "name": "read_file", "args": map[string]any{"Path": "d:/repo/local_conduit_worker.mjs", "StartLine": 1, "EndLine": 120}}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "r1", "name": "read_file", "response": map[string]any{"output": bigWorkerBody}}},
+		}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{
+				"id":   "m1",
+				"name": "call_mcp_tool",
+				"args": map[string]any{
+					"Arguments":  `{"cmd":"rg -n handleStreamChunk .","cwd":"d:/repo"}`,
+					"ServerName": `"fastsh"`,
+					"ToolName":   `"run"`,
+				},
+			}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "m1", "name": "call_mcp_tool", "response": map[string]any{"output": "1:export function handleStreamChunk"}}},
+		}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{"id": "r2", "name": "read_file", "args": map[string]any{"Path": "d:/repo/local_conduit_worker.mjs", "StartLine": 1, "EndLine": 120}}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "r2", "name": "read_file", "response": map[string]any{"output": bigWorkerBody}}},
+		}},
+	}
+	dedupRes := optA.DedupRepeatedFileReads(contentsWithStringifiedFastsh)
+	if dedupRes.Hits != 1 || dedupRes.SavedBytes < 4000 {
+		t.Fatalf("expected RereadDedup Hits=1 across stringified fastsh run (saved >=4000B), got %+v", dedupRes)
+	}
+
+	// 4. AC-4: Multi-hunk `edit_file` (`Edits[]`) containing embedded ``` fences, Windows paths, and stringified nested boolean/int fields!
+	editDecls := []map[string]any{
+		{
+			"name": "edit_file",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"Path": map[string]any{"type": "STRING"},
+					"ArtifactMetadata": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"RequestFeedback": map[string]any{"type": "BOOLEAN"},
+						},
+					},
+					"Edits": map[string]any{
+						"type": "ARRAY",
+						"items": map[string]any{
+							"type": "OBJECT",
+							"properties": map[string]any{
+								"Target":      map[string]any{"type": "STRING"},
+								"Replacement": map[string]any{"type": "STRING"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	editCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		GeminiStreamCut:  true,
+		AllowedToolNames: map[string]bool{"edit_file": true},
+		ToolSchemaIndex:  ccpaproxy.BuildToolSchemaIndex(editDecls),
+	})
+	complexEditCall := map[string]any{
+		"name": "edit_file",
+		"args": map[string]any{
+			"filepath":         `d:\Music\Codex Replay\local_conduit_worker.mjs`,
+			"ArtifactMetadata": map[string]any{"RequestFeedback": "false"},
+			"Edits": []any{
+				map[string]any{
+					"old_string": "const FENCE = \"```tool_call\";\nconst END = \"```\";",
+					"new_string": "const FENCE = \"```tool_call\";\nconst PAD = \"⟦CH_E⟧\";\nconst END = \"```\";",
+				},
+			},
+		},
+	}
+	callJSON, _ := json.Marshal(complexEditCall)
+	sseEvt, _ := json.Marshal(map[string]any{
+		"response": map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"role": "model",
+						"parts": []any{
+							map[string]any{"text": "```tool_call\n" + string(callJSON) + "\n```\n\n⟦CH_E⟧\nGlossary essay..."},
+						},
+					},
+				},
+			},
+		},
+	})
+	feedEdit := editCutter.Feed("data: " + string(sseEvt) + "\n\n")
+	if !feedEdit.ShouldCut || editCutter.SynthesizedToolCalls != 1 {
+		t.Fatalf("expected complex edit_file synthesized and cut cleanly, got cut=%v synth=%d out=%s", feedEdit.ShouldCut, editCutter.SynthesizedToolCalls, feedEdit.Downstream)
+	}
+	if !strings.Contains(feedEdit.Downstream, `"Path":"d:\\Music\\Codex Replay\\local_conduit_worker.mjs"`) ||
+		!strings.Contains(feedEdit.Downstream, `"RequestFeedback":false`) ||
+		!strings.Contains(feedEdit.Downstream, `"Target":`) ||
+		!strings.Contains(feedEdit.Downstream, `"Replacement":`) {
+		t.Fatalf("expected recursive coercion of Path, ArtifactMetadata.RequestFeedback=false, and Edits[].Target/Replacement, got: %s", feedEdit.Downstream)
+	}
+}

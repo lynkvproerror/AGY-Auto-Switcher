@@ -3,6 +3,7 @@ package ccpaproxy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -166,6 +167,42 @@ func extractArgInt(args map[string]any, keys ...string) int {
 		}
 	}
 	return 0
+}
+
+func canonicalizeVolatileSysTimestamps(text string) (string, bool) {
+	out := localTimeSysRe.ReplaceAllString(text, "The current local time is: 2026-01-01T00:00:00Z.")
+	out = additionalMetaRe.ReplaceAllString(out, "<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-01T00:00:00Z.\n</ADDITIONAL_METADATA>")
+	return out, out != text
+}
+
+func unquoteTrimmedArgStr(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		if uq, err := strconv.Unquote(s); err == nil {
+			return strings.TrimSpace(uq)
+		}
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func parseMapOrJSONString(v any) map[string]any {
+	if m := asMap(v); m != nil {
+		return m
+	}
+	if s, ok := v.(string); ok {
+		trimmed := strings.TrimSpace(s)
+		if strings.HasPrefix(trimmed, "{") {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed != nil {
+				return parsed
+			}
+			if json.Unmarshal([]byte(RepairLooseJSON(trimmed)), &parsed) == nil && parsed != nil {
+				return parsed
+			}
+		}
+	}
+	return nil
 }
 
 func normalizeSysForPinComparison(text string) string {
@@ -415,6 +452,31 @@ func (o *ClaudeContextOptimizer) StabilizeSystemInstruction(reqObj map[string]an
 		return false
 	}
 
+	// Stateless deterministic canonicalization of volatile local-time lines on Gemini sessions so prefix hashes remain byte-identical even across fresh daemon restarts!
+	if strings.HasPrefix(variantKey, "gemini|") {
+		if len(multiParts) > 0 {
+			texts := make([]string, len(multiParts))
+			for i, pm := range multiParts {
+				canon, ch := canonicalizeVolatileSysTimestamps(asString(pm["text"]))
+				if ch {
+					pm["text"] = canon
+				}
+				texts[i] = canon
+			}
+			currentText = strings.Join(texts, "\n<<PART_BOUNDARY>>\n")
+		} else if singlePart != nil {
+			if canon, ch := canonicalizeVolatileSysTimestamps(currentText); ch {
+				singlePart["text"] = canon
+				currentText = canon
+			}
+		} else {
+			if canon, ch := canonicalizeVolatileSysTimestamps(currentText); ch {
+				reqObj[sysKey] = canon
+				currentText = canon
+			}
+		}
+	}
+
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	sess := o.getOrCreateSessionLocked(sessionKey)
@@ -527,7 +589,7 @@ func (o *ClaudeContextOptimizer) DedupRepeatedFileReads(contents []any) RereadDe
 				}
 				switch {
 				case nameLow == "read_file" || nameLow == "view_file":
-					p := extractArgStr(args, "Path", "path", "AbsolutePath", "TargetFile", "file_path", "filePath")
+					p := unquoteTrimmedArgStr(extractArgStr(args, "Path", "path", "AbsolutePath", "TargetFile", "file_path", "filePath"))
 					id := strings.TrimSpace(asString(fc["id"]))
 					if p != "" {
 						meta := pendingFileReadMeta{
@@ -543,7 +605,7 @@ func (o *ClaudeContextOptimizer) DedupRepeatedFileReads(contents []any) RereadDe
 					}
 				case nameLow == "edit_file" || nameLow == "write_file" || nameLow == "write_to_file" ||
 					nameLow == "replace_file_content" || nameLow == "multi_replace_file_content":
-					p := extractArgStr(args, "Path", "path", "AbsolutePath", "TargetFile", "file_path", "filePath")
+					p := unquoteTrimmedArgStr(extractArgStr(args, "Path", "path", "AbsolutePath", "TargetFile", "file_path", "filePath"))
 					invalidatePath(normalizeDedupFilePath(p))
 				case multiAgentMutationTools[nameLow]:
 					clear(liveReads)
@@ -553,9 +615,12 @@ func (o *ClaudeContextOptimizer) DedupRepeatedFileReads(contents []any) RereadDe
 						clear(liveReads)
 					}
 				case nameLow == "call_mcp_tool":
-					srv := strings.ToLower(extractArgStr(args, "ServerName", "server_name"))
-					tool := strings.ToLower(extractArgStr(args, "ToolName", "tool_name"))
-					innerArgs := asMap(args["Arguments"])
+					srv := strings.ToLower(unquoteTrimmedArgStr(extractArgStr(args, "ServerName", "server_name")))
+					tool := strings.ToLower(unquoteTrimmedArgStr(extractArgStr(args, "ToolName", "tool_name")))
+					innerArgs := parseMapOrJSONString(args["Arguments"])
+					if innerArgs == nil {
+						innerArgs = parseMapOrJSONString(args["arguments"])
+					}
 					if srv == "fastsh" && tool == "run" {
 						innerCmd := asString(innerArgs["cmd"])
 						if innerCmd == "" || !isReadOnlyShellCommand(innerCmd) {

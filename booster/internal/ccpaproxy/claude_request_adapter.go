@@ -246,7 +246,18 @@ func EnsureClaudeGenerationHeadroom(reqObj map[string]any, modelID string) bool 
 
 	minFloor := 4096
 	maxCap := 0
+	thinkingClamped := false
 	if IsGeminiZeroQuotaEligibleModel(lowModel) {
+		// Cap excessive Gemini thinkingBudget (<= 8192) so thinking never consumes 15k-20k tokens and starves edit_file/write_file output.
+		if tc != nil && thinkingBudget > 8192 {
+			thinkingBudget = 8192
+			if _, hasSnakeTB := tc["thinking_budget"]; hasSnakeTB {
+				tc["thinking_budget"] = 8192
+			} else {
+				tc["thinkingBudget"] = 8192
+			}
+			thinkingClamped = true
+		}
 		minFloor = thinkingBudget + 8192
 		if minFloor < 16384 {
 			minFloor = 16384
@@ -294,7 +305,7 @@ func EnsureClaudeGenerationHeadroom(reqObj map[string]any, modelID string) bool 
 		}
 		return true
 	}
-	return false
+	return thinkingClamped
 }
 
 func stripEndTagFromText(text string, endTag string) string {

@@ -706,6 +706,11 @@ func (p *Proxy) InFlightSteps() int64 {
 	p.inFlightMu.Lock()
 	n := p.inFlightCount
 	p.inFlightMu.Unlock()
+	if p.nativeClaude != nil {
+		if nc := int64(p.nativeClaude.InFlightCount()); nc > n {
+			n = nc
+		}
+	}
 	return n
 }
 
@@ -744,19 +749,27 @@ func (p *Proxy) WaitInFlight(ctx context.Context) bool {
 	if p == nil {
 		return true
 	}
-	p.inFlightMu.Lock()
-	if p.inFlightCount <= 0 || p.inFlightZeroCh == nil {
+	for {
+		p.inFlightMu.Lock()
+		n := p.inFlightCount
+		ch := p.inFlightZeroCh
 		p.inFlightMu.Unlock()
-		return true
-	}
-	ch := p.inFlightZeroCh
-	p.inFlightMu.Unlock()
-
-	select {
-	case <-ch:
-		return true
-	case <-ctx.Done():
-		return p.InFlightSteps() <= 0
+		if n <= 0 && (p.nativeClaude == nil || p.nativeClaude.InFlightCount() == 0) {
+			return true
+		}
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return p.InFlightSteps() <= 0
+			}
+		} else {
+			select {
+			case <-time.After(40 * time.Millisecond):
+			case <-ctx.Done():
+				return p.InFlightSteps() <= 0
+			}
+		}
 	}
 }
 

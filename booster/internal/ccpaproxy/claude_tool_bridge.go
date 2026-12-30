@@ -28,7 +28,7 @@ const (
 	TurnCommitToolName         = "turn_commit"
 	ToolResultLeakOpen         = "[tool_result:"
 	ToolResultLeakClose        = "[/tool_result]"
-	ClaudeEngineVersion        = "4.5.6-dual-zero-quota"
+	ClaudeEngineVersion        = "4.5.7-dual-zero-quota"
 )
 
 // CanonicalToolName trims whitespace and strips Gemini's internal `default_api:` namespace prefix if present.
@@ -412,6 +412,23 @@ func BuildToolSchemaIndex(toolDecls []map[string]any) ToolSchemaIndex {
 	return idx
 }
 
+func coerceSchemaMap(rawMap map[string]any, objSchema map[string]any) (map[string]any, int) {
+	if rawMap == nil {
+		return nil, 0
+	}
+	rawProps := asMap(objSchema["properties"])
+	if len(rawProps) == 0 {
+		return rawMap, 0
+	}
+	subEntry := BuildToolSchemaIndex([]map[string]any{
+		{
+			"name":       "__sub__",
+			"parameters": objSchema,
+		},
+	})
+	return CoerceToolArgs("__sub__", rawMap, subEntry)
+}
+
 func coercePrimitiveValue(val any, schema map[string]any) (any, bool) {
 	if len(schema) == 0 {
 		return val, false
@@ -452,18 +469,48 @@ func coercePrimitiveValue(val any, schema map[string]any) (any, bool) {
 			if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
 				var parsed map[string]any
 				if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed != nil {
-					return parsed, true
+					subMap, _ := coerceSchemaMap(parsed, schema)
+					return subMap, true
 				}
+			}
+		} else if m := asMap(val); m != nil {
+			subMap, c := coerceSchemaMap(m, schema)
+			if c > 0 {
+				return subMap, true
 			}
 		}
 	case "array":
+		var arr []any
+		fromString := false
 		if s, ok := val.(string); ok {
 			trimmed := strings.TrimSpace(s)
 			if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
 				var parsed []any
 				if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed != nil {
-					return parsed, true
+					arr = parsed
+					fromString = true
 				}
+			}
+		} else if sl := asSlice(val); sl != nil {
+			arr = sl
+		}
+		if arr != nil {
+			itemSchema := asMap(schema["items"])
+			if len(itemSchema) > 0 {
+				outArr := make([]any, len(arr))
+				anyElemChanged := false
+				for idx, elem := range arr {
+					ce, ch := coercePrimitiveValue(elem, itemSchema)
+					outArr[idx] = ce
+					if ch {
+						anyElemChanged = true
+					}
+				}
+				if fromString || anyElemChanged {
+					return outArr, true
+				}
+			} else if fromString {
+				return arr, true
 			}
 		}
 	case "string":

@@ -31,7 +31,7 @@ const (
 	WorkspaceResultOpen               = "<workspace_result"
 	WorkspaceResultClose              = "</workspace_result>"
 	HistoricalGlossaryRehydrationStub = "Software Engineering Glossary Essay: Abstraction isolates module contracts behind deterministic interfaces, while cohesion and low coupling preserve architectural invariants across distributed systems. Idempotency guarantees that repeated state transitions or retried remote procedure calls converge to a single consistent outcome without unintended side effects. Immutability eliminates shared-memory data races across concurrent execution pipelines, enabling lock-free read paths and predictable snapshot isolation. Backpressure regulates producer throughput whenever downstream consumers approach saturation, preventing unbounded queue growth, memory exhaustion, and cascading latency degradation across microservice topologies. Observability unifies structured telemetry, distributed tracing, and high-cardinality metrics for deterministic root-cause isolation."
-	ClaudeEngineVersion               = "4.6.0-dual-zero-quota"
+	ClaudeEngineVersion               = "4.6.1-dual-zero-quota"
 )
 
 // CanonicalToolName trims whitespace and strips Gemini's internal `default_api:` namespace prefix if present.

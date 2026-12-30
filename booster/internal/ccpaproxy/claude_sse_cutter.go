@@ -252,9 +252,10 @@ type CCPASSECutEngine struct {
 
 	lineBuf        string
 	textBuf        string
-	inCallBlock    bool
-	inLeakBlock    bool
-	leakCloseTok   string
+	inCallBlock            bool
+	inLeakBlock            bool
+	awaitingEmptyTagDisamb bool
+	leakCloseTok           string
 	barrierSeen    bool
 	activeCallKind string // "fence" | "json_fence" | "xml"
 	atLineStart    bool
@@ -719,6 +720,34 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 			break
 		}
 
+		if e.awaitingEmptyTagDisamb {
+			const glossaryLead = "Software Engineering Glossary"
+			trimmed := strings.TrimLeft(e.textBuf, " \t\r\n")
+			if trimmed == "" {
+				e.BytesStripped += int64(len(e.textBuf))
+				e.textBuf = ""
+				break
+			}
+			if len(trimmed) < len(glossaryLead) && strings.HasPrefix(glossaryLead, trimmed) {
+				// Wait for enough characters to tell whether this is an accidental 0-reply glossary essay or a real reply.
+				break
+			}
+			if strings.HasPrefix(trimmed, glossaryLead) {
+				e.BytesStripped += int64(len(e.textBuf))
+				e.textBuf = ""
+				e.awaitingEmptyTagDisamb = false
+				e.TagFound = true
+				if !suppressCut && !e.CutTriggered {
+					e.CutTriggered = true
+					e.CutReason = "empty_reply_glossary_early_cut"
+					triggerCutNow = true
+					break
+				}
+				break
+			}
+			e.awaitingEmptyTagDisamb = false
+		}
+
 		if e.inLeakBlock {
 			const maxLeakHoldBytes = 128 * 1024
 			closeTok := e.leakCloseTok
@@ -1054,8 +1083,9 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 				e.BytesStripped += int64(len(consumedTag))
 				e.textBuf = after
 				// Guard against empty `txt=0, fc=0` premature `⟦CH_E⟧` right after `thought`: strip the stray tag
-				// and continue reading until real visible text or a tool call is emitted!
+				// and disambiguate whether trailing text is an accidental glossary essay (cut & strip immediately) or real reply prose!
 				if !e.HasNonThoughtOutput() {
+					e.awaitingEmptyTagDisamb = true
 					e.atLineStart = true
 					continue
 				}

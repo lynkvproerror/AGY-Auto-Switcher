@@ -18,7 +18,7 @@ const (
 	rereadDedupMinBytes              = 1024
 	rereadDedupMarker                = "[Relay lossless dedup: identical unmodified file already verbatim in turn #"
 	DefaultClaudeProactiveMaxBytes   = 3_400_000
-	DefaultGeminiProactiveMaxBytes   = 3_400_000
+	DefaultGeminiProactiveMaxBytes   = 7_200_000
 )
 
 var multiAgentMutationTools = map[string]bool{

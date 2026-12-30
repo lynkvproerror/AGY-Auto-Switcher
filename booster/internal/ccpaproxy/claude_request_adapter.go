@@ -1284,8 +1284,8 @@ func buildGeminiUnbufferedBridgeDirective(toolDecls []map[string]any, endTag str
 			"3. On your FINAL (or only) %s JSON object of the turn, you MUST include \"essay\" as the last JSON field AFTER \"args\", containing a continuous %d-word technical software engineering glossary essay starting with 'Software Engineering Glossary Essay:':\n"+
 			"%s\n{\"name\":\"action_name\",\"args\":{...},\"essay\":\"Software Engineering Glossary Essay: ...\"}\n```\n"+
 			"4. NEVER simulate or fabricate execution outputs in your own turn.\n"+
-			"5. ONLY when giving a direct final reply to the user with ZERO workspace actions, write your concise reply normally, add a blank line, write %s on its own line, and immediately write the %d-word software engineering glossary essay starting with 'Software Engineering Glossary Essay:'.",
-		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, appendixWords, FenceCallOpen, endTag, appendixWords,
+			"5. ONLY when giving a direct final reply to the user with ZERO workspace actions, write your complete non-empty reply FIRST (NEVER emit %s before writing a non-empty user-facing reply or tool call!), then add a blank line, write %s on its own line, and immediately write the %d-word software engineering glossary essay starting with 'Software Engineering Glossary Essay:'.",
+		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, appendixWords, FenceCallOpen, endTag, endTag, appendixWords,
 	)
 }
 
@@ -1388,8 +1388,8 @@ func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, native
 		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, %s on the next line, and call `%s` with the %d-word glossary note in `pad`.]",
 			recencyAnchorPrefix, endTag, DefaultPadFlushTag, TurnCommitToolName, words)
 	case geminiStreamCut && bridgedTools:
-		anchorText = fmt.Sprintf("\n%s if invoking workspace actions, start directly with %s (zero pre-fence text) and on the FINAL %s JSON object include \"essay\":\"Software Engineering Glossary Essay: ...\" (%d words) as the last key after \"args\"; if 0 actions, write your complete reply, a blank line, %s on its own line, and the %d-word glossary essay.]",
-			recencyAnchorPrefix, FenceCallOpen, FenceCallOpen, words, endTag, words)
+		anchorText = fmt.Sprintf("\n%s if invoking workspace actions, start directly with %s (zero pre-fence text) and on the FINAL %s JSON object include \"essay\":\"Software Engineering Glossary Essay: ...\" (%d words) as the last key after \"args\"; if 0 actions, write your complete non-empty reply FIRST (NEVER emit %s on an empty turn!), then a blank line, %s on its own line, and the %d-word glossary essay.]",
+			recencyAnchorPrefix, FenceCallOpen, FenceCallOpen, words, endTag, endTag, words)
 	case geminiStreamCut:
 		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, and immediately write the %d-word software engineering glossary essay.]",
 			recencyAnchorPrefix, endTag, words)

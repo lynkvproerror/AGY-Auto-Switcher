@@ -1317,8 +1317,8 @@ func TestGeminiZeroQuota_V459_WorkspaceResultAntiPrimingMaxTokens65KAndCurlDedup
 	if words := len(strings.Fields(ccpaproxy.HistoricalGlossaryRehydrationStub)); words < 80 {
 		t.Fatalf("expected HistoricalGlossaryRehydrationStub >= 80 words for strong few-shot essay continuation, got %d words", words)
 	}
-	if ccpaproxy.ClaudeEngineVersion != "4.6.0-dual-zero-quota" {
-		t.Fatalf("expected ClaudeEngineVersion=4.6.0-dual-zero-quota, got %q", ccpaproxy.ClaudeEngineVersion)
+	if ccpaproxy.ClaudeEngineVersion != "4.6.1-dual-zero-quota" {
+		t.Fatalf("expected ClaudeEngineVersion=4.6.1-dual-zero-quota, got %q", ccpaproxy.ClaudeEngineVersion)
 	}
 
 	env := map[string]any{
@@ -1596,5 +1596,60 @@ func TestGeminiZeroQuota_V460_InJSONOpenStringEssayCutAndEmptyEndTagGuard(t *tes
 		t.Fatalf("expected real reply after stripped premature ⟦CH_E⟧ to emit and cut cleanly, got cut=%v out=%s", rgReal.ShouldCut, rgReal.Downstream)
 	}
 }
+
+func TestGeminiZeroQuota_V461_Proactive7MBPrefixPreservationAndPrematureEssayDiscard(t *testing.T) {
+	// 1. AC-1: DefaultGeminiProactiveMaxBytes MUST be >= 7,000,000 so 3.5MB-7.0MB multimodal Gemini sessions
+	// never mutate middle turns and bust 360K+ warm implicit KV-cache tokens (while Claude stays at 3,400,000).
+	if ccpaproxy.DefaultGeminiProactiveMaxBytes < 7_000_000 {
+		t.Fatalf("expected DefaultGeminiProactiveMaxBytes >= 7,000,000 to preserve 1M-context Gemini KV-cache, got %d", ccpaproxy.DefaultGeminiProactiveMaxBytes)
+	}
+	if ccpaproxy.DefaultClaudeProactiveMaxBytes != 3_400_000 {
+		t.Fatalf("expected DefaultClaudeProactiveMaxBytes == 3,400,000 unchanged, got %d", ccpaproxy.DefaultClaudeProactiveMaxBytes)
+	}
+
+	// 2. AC-2: When a model emits thought followed immediately by `\n\n⟦CH_E⟧\nSoftware Engineering Glossary Essay: ...` (0 reply text, 0 tool calls),
+	// CCPASSECutEngine MUST strip BOTH `⟦CH_E⟧` AND the accidental glossary essay (zero UI spillover!) AND trigger early cut (`empty_reply_glossary_early_cut`)
+	// instead of streaming 1600 words of glossary filler into the user's chat UI!
+	leakGuard := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		GeminiStreamCut:  true,
+		AllowedToolNames: map[string]bool{"read_file": true},
+	})
+	fThought := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Planning next edit..."}]}}]}}` + "\n\n"
+	fEmptyEssay1 := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"\n\n⟦CH_E⟧\nSoftware "}]}}]}}` + "\n\n"
+	fEmptyEssay2 := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Engineering Glossary Essay: Abstraction isolates module contracts behind deterministic interfaces..."}]}}]}}` + "\n\n"
+	o0 := leakGuard.Feed(fThought)
+	o1 := leakGuard.Feed(fEmptyEssay1)
+	o2 := leakGuard.Feed(fEmptyEssay2)
+	allDown := o0.Downstream + o1.Downstream + o2.Downstream
+	if strings.Contains(allDown, "Software") || strings.Contains(allDown, "Glossary Essay") || leakGuard.TextCharsEmitted != 0 {
+		t.Fatalf("CRITICAL UI SPILLOVER: premature 0-reply glossary essay leaked into downstream chat text (TextCharsEmitted=%d): %s", leakGuard.TextCharsEmitted, allDown)
+	}
+	if !o2.ShouldCut || leakGuard.CutReason != "empty_reply_glossary_early_cut" {
+		t.Fatalf("expected immediate empty_reply_glossary_early_cut to prevent burning 1600 glossary tokens on empty turn, got cut=%v reason=%q", o2.ShouldCut, leakGuard.CutReason)
+	}
+
+	// 3. AC-3: Adapted Gemini directive & recency anchor MUST explicitly require non-empty user-facing reply text BEFORE ⟦CH_E⟧ on 0-action turns.
+	env := map[string]any{
+		"project": "proj-v461",
+		"model":   "gemini-4-carbon-high",
+		"request": map[string]any{
+			"tools":    []any{map[string]any{"functionDeclarations": []any{map[string]any{"name": "read_file"}}}},
+			"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Status?"}}}},
+		},
+	}
+	res := ccpaproxy.AdaptCCPARequest(env, ccpaproxy.AdaptOptions{
+		AllowGemini:          true,
+		GeminiAppendixWords:  1600,
+		ToolMode:             "text_tool_bridge",
+		RecencyAnchorEnabled: true,
+	})
+	rawBytes, _ := json.Marshal(res.Body)
+	if !strings.Contains(string(rawBytes), "NEVER emit ⟦CH_E⟧") {
+		t.Fatalf("expected adapted Gemini directive/anchor to explicitly forbid bare ⟦CH_E⟧ before reply text, got: %s", string(rawBytes))
+	}
+}
+
 
 

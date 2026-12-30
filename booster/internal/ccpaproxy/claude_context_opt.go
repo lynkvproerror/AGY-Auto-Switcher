@@ -105,8 +105,33 @@ func hasUnquotedShellRedirect(cmd string) bool {
 	return false
 }
 
-func isReadOnlyShellCommand(cmd string) bool {
-	c := strings.ToLower(strings.TrimSpace(cmd))
+func isReadOnlyCurlSegment(seg string) bool {
+	for _, mutFlag := range []string{
+		"-x ", "--request", "-d ", "--data", "-f ", "--form", "--json",
+		"-o ", "--output", "-t ", "--upload-file", "--remote-name", " -o",
+	} {
+		if strings.Contains(seg, mutFlag) {
+			return false
+		}
+	}
+	// Also check case-sensitive `-O` / `-T` / `-F` / `-X` on raw tokens before lowercasing via caller check
+	return true
+}
+
+func isReadOnlyFindSegment(seg string) bool {
+	for _, mutFlag := range []string{
+		"-delete", "-exec", "-ok", "-fls", "-fprint",
+	} {
+		if strings.Contains(seg, mutFlag) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSingleReadOnlyShellSegment(rawSeg string) bool {
+	rawTrim := strings.TrimSpace(rawSeg)
+	c := strings.ToLower(rawTrim)
 	if c == "" || hasUnquotedShellRedirect(c) {
 		return false
 	}
@@ -120,20 +145,101 @@ func isReadOnlyShellCommand(cmd string) bool {
 		}
 	}
 	if strings.HasPrefix(c, "python -c ") || strings.HasPrefix(c, "python3 -c ") {
-		return !mutatingPyRe.MatchString(cmd)
+		return !mutatingPyRe.MatchString(rawTrim)
 	}
 	if strings.Contains(c, "python ") {
 		return false
 	}
+	if c == "curl" || strings.HasPrefix(c, "curl ") {
+		for _, csBad := range []string{" -O", " -T", " -F", " -X"} {
+			if strings.Contains(rawTrim, csBad) {
+				return false
+			}
+		}
+		return isReadOnlyCurlSegment(c)
+	}
+	if c == "find" || strings.HasPrefix(c, "find ") {
+		return isReadOnlyFindSegment(c)
+	}
 	for _, prefix := range []string{
-		"rg ", "fd ", "slice ", "outline ", "git status", "git diff", "git log",
-		"ls ", "dir ", "cat ", "head ", "tail ", "wc ", "netstat", "tasklist", "where ", "whoami",
+		"rg ", "fd ", "slice ", "outline ", "git status", "git diff", "git log", "git show",
+		"ls ", "dir ", "cat ", "head ", "tail ", "wc ", "sort ", "grep ", "jq ", "cut ", "tr ",
+		"diff ", "stat ", "file ", "du ", "netstat", "tasklist", "where ", "whoami",
 	} {
 		if c == strings.TrimSpace(prefix) || strings.HasPrefix(c, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func splitUnquotedShellPipeline(cmd string) []string {
+	var parts []string
+	inSingle := false
+	inDouble := false
+	escaped := false
+	start := 0
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble {
+			if ch == ';' {
+				parts = append(parts, cmd[start:i])
+				start = i + 1
+			} else if ch == '|' {
+				if i+1 < len(cmd) && cmd[i+1] == '|' {
+					parts = append(parts, cmd[start:i])
+					i++
+					start = i + 1
+				} else {
+					parts = append(parts, cmd[start:i])
+					start = i + 1
+				}
+			} else if ch == '&' && i+1 < len(cmd) && cmd[i+1] == '&' {
+				parts = append(parts, cmd[start:i])
+				i++
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, cmd[start:])
+	return parts
+}
+
+func isReadOnlyShellCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(cmd)
+	if trimmed == "" || hasUnquotedShellRedirect(trimmed) {
+		return false
+	}
+	segs := splitUnquotedShellPipeline(trimmed)
+	if len(segs) == 0 {
+		return false
+	}
+	for _, seg := range segs {
+		s := strings.TrimSpace(seg)
+		if s == "" {
+			return false
+		}
+		if !isSingleReadOnlyShellSegment(s) {
+			return false
+		}
+	}
+	return true
 }
 
 func extractArgStr(args map[string]any, keys ...string) string {

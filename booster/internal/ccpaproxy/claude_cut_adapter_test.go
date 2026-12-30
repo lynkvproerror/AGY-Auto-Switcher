@@ -316,8 +316,9 @@ func TestClaudeAdapter_SwarmForkSeed_ThoughtSignatureMerge_SystemSanitize_AndHea
 	if !strings.Contains(s, "Let me read the file first.") {
 		t.Fatalf("expected consecutive thought chunks merged onto the signed thought block, got: %s", s)
 	}
-	if !strings.Contains(s, "```tool_call") || !strings.Contains(s, "[tool_result: read_file") {
-		t.Fatalf("expected historical functionCall/functionResponse serialized for text_tool_bridge: %s", s)
+	histTurn2Text := res.Body["request"].(map[string]any)["contents"].([]any)[2].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(s, "```tool_call") || !strings.Contains(histTurn2Text, `<workspace_result tool="read_file"`) {
+		t.Fatalf("expected historical functionCall/functionResponse serialized as passive <workspace_result> for text_tool_bridge: %s", histTurn2Text)
 	}
 
 	reqMap := res.Body["request"].(map[string]any)

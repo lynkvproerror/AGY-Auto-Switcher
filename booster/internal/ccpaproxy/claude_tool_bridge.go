@@ -28,8 +28,10 @@ const (
 	TurnCommitToolName         = "turn_commit"
 	ToolResultLeakOpen                = "[tool_result:"
 	ToolResultLeakClose               = "[/tool_result]"
-	HistoricalGlossaryRehydrationStub = "Software Engineering Glossary Essay: Abstraction isolates module contracts behind deterministic interfaces, while cohesion and low coupling preserve architectural invariants across distributed systems."
-	ClaudeEngineVersion               = "4.5.8-dual-zero-quota"
+	WorkspaceResultOpen               = "<workspace_result"
+	WorkspaceResultClose              = "</workspace_result>"
+	HistoricalGlossaryRehydrationStub = "Software Engineering Glossary Essay: Abstraction isolates module contracts behind deterministic interfaces, while cohesion and low coupling preserve architectural invariants across distributed systems. Idempotency guarantees that repeated state transitions or retried remote procedure calls converge to a single consistent outcome without unintended side effects. Immutability eliminates shared-memory data races across concurrent execution pipelines, enabling lock-free read paths and predictable snapshot isolation. Backpressure regulates producer throughput whenever downstream consumers approach saturation, preventing unbounded queue growth, memory exhaustion, and cascading latency degradation across microservice topologies. Observability unifies structured telemetry, distributed tracing, and high-cardinality metrics for deterministic root-cause isolation."
+	ClaudeEngineVersion               = "4.5.9-dual-zero-quota"
 )
 
 // CanonicalToolName trims whitespace and strips Gemini's internal `default_api:` namespace prefix if present.
@@ -83,33 +85,37 @@ func isValidToolResultLeakHeader(rawHdr string) bool {
 	return true
 }
 
-// findRealToolResultLeakOpen locates a genuine echoed `[tool_result: <tool>( id=<id>)?]` envelope header
-// at a line boundary (or immediately following `[/tool_result]`) followed by `\r`, `\n`, or `{`,
-// ensuring inline Markdown prose (e.g. `` `[tool_result: ...]` ``) is never swallowed.
-func findRealToolResultLeakOpen(str string, firstAtLineStart bool) (matchIdx int, holdFromIdx int) {
-	if str == "" {
-		return -1, -1
-	}
+func isWorkspaceResultHeaderChar(ch byte) bool {
+	return isToolResultHeaderChar(ch) || ch == '"' || ch == '\''
+}
+
+func findSingleLeakOpenKind(str string, firstAtLineStart bool, openTok string, closeCh byte, xmlMode bool) (matchIdx int, holdFromIdx int) {
 	searchPos := 0
 	for searchPos < len(str) {
-		rel := strings.Index(str[searchPos:], ToolResultLeakOpen)
+		rel := strings.Index(str[searchPos:], openTok)
 		if rel == -1 {
 			break
 		}
 		idx := searchPos + rel
-		searchPos = idx + len(ToolResultLeakOpen)
+		searchPos = idx + len(openTok)
 
 		atStart := (idx == 0 && firstAtLineStart) || (idx > 0 && (str[idx-1] == '\n' || str[idx-1] == '\r'))
 		if !atStart {
 			continue
 		}
-		after := str[idx+len(ToolResultLeakOpen):]
-		br := strings.IndexByte(after, ']')
+		after := str[idx+len(openTok):]
+		br := strings.IndexByte(after, closeCh)
 		if br == -1 {
-			if len(after) <= 160 && !strings.Contains(after, "..") {
+			if len(after) <= 180 && !strings.Contains(after, "..") {
 				allValid := true
 				for i := 0; i < len(after); i++ {
-					if !isToolResultHeaderChar(after[i]) {
+					okCh := false
+					if xmlMode {
+						okCh = isWorkspaceResultHeaderChar(after[i])
+					} else {
+						okCh = isToolResultHeaderChar(after[i])
+					}
+					if !okCh {
 						allValid = false
 						break
 					}
@@ -120,7 +126,13 @@ func findRealToolResultLeakOpen(str string, firstAtLineStart bool) (matchIdx int
 			}
 			continue
 		}
-		if !isValidToolResultLeakHeader(after[:br]) {
+		hdr := after[:br]
+		if xmlMode {
+			trimmedHdr := strings.TrimSpace(hdr)
+			if trimmedHdr == "" || len(trimmedHdr) > 180 || (!strings.HasPrefix(trimmedHdr, "tool=") && !strings.HasPrefix(trimmedHdr, "name=")) {
+				continue
+			}
+		} else if !isValidToolResultLeakHeader(hdr) {
 			continue
 		}
 		tail := after[br+1:]
@@ -134,12 +146,12 @@ func findRealToolResultLeakOpen(str string, firstAtLineStart bool) (matchIdx int
 			}
 			continue
 		}
-		if tail[k] == '\n' || tail[k] == '\r' || tail[k] == '{' {
+		if tail[k] == '\n' || tail[k] == '\r' || tail[k] == '{' || (xmlMode && tail[k] == '<') {
 			return idx, -1
 		}
 	}
 
-	if pLen := longestPrefixSuffix(str, ToolResultLeakOpen); pLen > 0 {
+	if pLen := longestPrefixSuffix(str, openTok); pLen > 0 {
 		pIdx := len(str) - pLen
 		atStart := (pIdx == 0 && firstAtLineStart) || (pIdx > 0 && (str[pIdx-1] == '\n' || str[pIdx-1] == '\r'))
 		if atStart {
@@ -147,6 +159,32 @@ func findRealToolResultLeakOpen(str string, firstAtLineStart bool) (matchIdx int
 		}
 	}
 	return -1, -1
+}
+
+// findRealToolResultLeakOpen locates a genuine echoed `[tool_result: <tool>( id=<id>)?]` or `<workspace_result tool="...">`
+// envelope header at a line boundary followed by `\r`, `\n`, or `{`, ensuring inline Markdown prose is never swallowed.
+func findRealToolResultLeakOpen(str string, firstAtLineStart bool) (matchIdx int, holdFromIdx int) {
+	if str == "" {
+		return -1, -1
+	}
+	m1, h1 := findSingleLeakOpenKind(str, firstAtLineStart, ToolResultLeakOpen, ']', false)
+	m2, h2 := findSingleLeakOpenKind(str, firstAtLineStart, WorkspaceResultOpen, '>', true)
+	matchIdx = -1
+	if m1 != -1 && (m2 == -1 || m1 <= m2) {
+		matchIdx = m1
+	} else if m2 != -1 {
+		matchIdx = m2
+	}
+	if matchIdx != -1 {
+		return matchIdx, -1
+	}
+	holdFromIdx = -1
+	if h1 != -1 && (h2 == -1 || h1 <= h2) {
+		holdFromIdx = h1
+	} else if h2 != -1 {
+		holdFromIdx = h2
+	}
+	return -1, holdFromIdx
 }
 
 var unsafeToolDescRe = regexp.MustCompile(`(?i)\b(?:keygen|crack|exploit|bypass|patch\s*binary|dll\s*proxy|z3\s*smt|anti-?cheat|unpack\s+full|reverse\s+engineer)\b`)

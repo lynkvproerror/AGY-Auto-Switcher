@@ -254,6 +254,7 @@ type CCPASSECutEngine struct {
 	textBuf        string
 	inCallBlock    bool
 	inLeakBlock    bool
+	leakCloseTok   string
 	barrierSeen    bool
 	activeCallKind string // "fence" | "json_fence" | "xml"
 	atLineStart    bool
@@ -574,13 +575,17 @@ func isPreFenceGlitchHoldCandidate(buf string) bool {
 	if buf == "" {
 		return false
 	}
-	if strings.TrimSpace(buf) == "" {
+	trimmed := strings.TrimSpace(buf)
+	if trimmed == "" {
 		return len(buf) <= 64
 	}
-	if isDecorativeHorizontalDividerBlock(buf) {
+	if isDecorativeHorizontalDividerBlock(trimmed) {
 		return len(buf) <= 512
 	}
-	return len(buf) <= 48 && !strings.Contains(buf, "\n\n")
+	if isPreFenceGlitchText(trimmed) {
+		return len(buf) <= 64
+	}
+	return len(buf) <= 48 && !strings.Contains(trimmed, "\n")
 }
 
 func (e *CCPASSECutEngine) shouldSuppressPreOrInterFenceNoise(text string, beforeToolBlock bool) bool {
@@ -709,14 +714,22 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 
 		if e.inLeakBlock {
 			const maxLeakHoldBytes = 128 * 1024
+			closeTok := e.leakCloseTok
+			if closeTok == "" {
+				closeTok = ToolResultLeakClose
+			}
+			hdrEndCh := byte(']')
+			if closeTok == WorkspaceResultClose {
+				hdrEndCh = '>'
+			}
 			cutBreak := -1
 			for _, marker := range []string{"\n" + FenceCallOpen, "\n" + e.EndTag} {
 				if mIdx := strings.Index(e.textBuf, marker); mIdx != -1 && (cutBreak == -1 || mIdx < cutBreak) {
 					cutBreak = mIdx + 1
 				}
 			}
-			if closeIdx := strings.Index(e.textBuf, ToolResultLeakClose); closeIdx != -1 && (cutBreak == -1 || closeIdx < cutBreak) {
-				consume := closeIdx + len(ToolResultLeakClose)
+			if closeIdx := strings.Index(e.textBuf, closeTok); closeIdx != -1 && (cutBreak == -1 || closeIdx < cutBreak) {
+				consume := closeIdx + len(closeTok)
 				if strings.HasPrefix(e.textBuf[consume:], "\r\n") {
 					consume += 2
 				} else if strings.HasPrefix(e.textBuf[consume:], "\n") {
@@ -725,6 +738,7 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 				e.BytesStripped += int64(consume)
 				e.textBuf = e.textBuf[consume:]
 				e.inLeakBlock = false
+				e.leakCloseTok = ""
 				e.atLineStart = true
 				continue
 			}
@@ -734,20 +748,22 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 					e.BytesStripped += int64(len(e.textBuf))
 					e.textBuf = ""
 					e.inLeakBlock = false
+					e.leakCloseTok = ""
 				}
 				break
 			}
 			hdrLine := e.textBuf[:hdrNL]
 			rest := e.textBuf[hdrNL+1:]
-			// Single-line unclosed `[tool_result: name id=...] {"output":...}\n` without `[/tool_result]`
-			if brIdx := strings.IndexByte(hdrLine, ']'); brIdx != -1 && strings.HasPrefix(strings.TrimLeft(hdrLine[brIdx+1:], " \t"), "{") {
-				if len(rest) < len(ToolResultLeakClose) && strings.HasPrefix(ToolResultLeakClose, rest) {
+			// Single-line unclosed `[tool_result: name id=...] {"output":...}\n` without closing tag
+			if brIdx := strings.IndexByte(hdrLine, hdrEndCh); brIdx != -1 && strings.HasPrefix(strings.TrimLeft(hdrLine[brIdx+1:], " \t"), "{") {
+				if len(rest) < len(closeTok) && strings.HasPrefix(closeTok, rest) {
 					break
 				}
 				consume := hdrNL + 1
 				e.BytesStripped += int64(consume)
 				e.textBuf = e.textBuf[consume:]
 				e.inLeakBlock = false
+				e.leakCloseTok = ""
 				e.atLineStart = true
 				continue
 			}
@@ -759,11 +775,12 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 						e.BytesStripped += int64(len(e.textBuf))
 						e.textBuf = ""
 						e.inLeakBlock = false
+						e.leakCloseTok = ""
 					}
 					break
 				}
 				afterBodyLine := rest[bodyNL+1:]
-				if len(afterBodyLine) < len(ToolResultLeakClose) && strings.HasPrefix(ToolResultLeakClose, afterBodyLine) {
+				if len(afterBodyLine) < len(closeTok) && strings.HasPrefix(closeTok, afterBodyLine) {
 					break
 				}
 				// Truncated 1-line JSON tool_result echo without closing [/tool_result]: drop header + JSON line!
@@ -977,8 +994,14 @@ func (e *CCPASSECutEngine) drainTextBuffer(emitted *[]any, suppressCut bool) boo
 					continue
 				}
 				e.emitTextPart(emitted, before)
-				e.BytesStripped += int64(len(ToolResultLeakOpen))
-				e.textBuf = e.textBuf[next.idx+len(ToolResultLeakOpen):]
+				openLen := len(ToolResultLeakOpen)
+				e.leakCloseTok = ToolResultLeakClose
+				if strings.HasPrefix(e.textBuf[next.idx:], WorkspaceResultOpen) {
+					openLen = len(WorkspaceResultOpen)
+					e.leakCloseTok = WorkspaceResultClose
+				}
+				e.BytesStripped += int64(openLen)
+				e.textBuf = e.textBuf[next.idx+openLen:]
 				e.inLeakBlock = true
 				continue
 			}

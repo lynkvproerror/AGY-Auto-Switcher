@@ -258,20 +258,14 @@ func EnsureClaudeGenerationHeadroom(reqObj map[string]any, modelID string) bool 
 			}
 			thinkingClamped = true
 		}
-		minFloor = thinkingBudget + 8192
-		if minFloor < 16384 {
-			minFloor = 16384
+		minFloor = thinkingBudget + 24576
+		if minFloor < 32768 {
+			minFloor = 32768
 		}
-		if minFloor > 24576 {
-			minFloor = 24576
+		if minFloor > 65536 {
+			minFloor = 65536
 		}
-		maxCap = 24576
-		if thinkingBudget > 0 && thinkingBudget+8192 > maxCap {
-			maxCap = thinkingBudget + 8192
-			if maxCap > 32768 {
-				maxCap = 32768
-			}
-		}
+		maxCap = 65536
 	} else if modelImpliesThinking {
 		minFloor = thinkingBudget + 4096
 		if minFloor < 8192 {
@@ -412,9 +406,10 @@ func serializeFunctionResponsePart(fr map[string]any) string {
 	if name == "" {
 		name = "tool"
 	}
-	idPart := ""
+	idAttr := ""
 	if rawID := strings.TrimSpace(asString(fr["id"])); rawID != "" {
-		idPart = " id=" + wsBracketCollapseRe.ReplaceAllString(rawID, "_")
+		cleanID := strings.ReplaceAll(wsBracketCollapseRe.ReplaceAllString(rawID, "_"), `"`, "")
+		idAttr = fmt.Sprintf(` id=%q`, cleanID)
 	}
 	var bodyStr string
 	if s, ok := fr["response"].(string); ok {
@@ -429,8 +424,8 @@ func serializeFunctionResponsePart(fr map[string]any) string {
 			bodyStr = string(b)
 		}
 	}
-	cleanName := closeBracketStripRe.ReplaceAllString(name, "")
-	return fmt.Sprintf("[tool_result: %s%s]\n%s\n[/tool_result]", cleanName, idPart, bodyStr)
+	cleanName := strings.ReplaceAll(closeBracketStripRe.ReplaceAllString(name, ""), `"`, "")
+	return fmt.Sprintf("<workspace_result tool=%q%s>\n%s\n</workspace_result>", cleanName, idAttr, bodyStr)
 }
 
 // SanitizeContentsOptions controls `SanitizeClaudeContents`.
@@ -442,10 +437,10 @@ type SanitizeContentsOptions struct {
 	RehydrateForcedCommitEndTag bool
 }
 
-// stripEchoedToolResultBlocks removes hallucinated `[tool_result: ...]...[/tool_result]` envelopes
-// (including truncated 1-line JSON `[tool_result: ...]\n{"output":...` prefixes) from historical model text turns.
+// stripEchoedToolResultBlocks removes hallucinated `[tool_result: ...]...[/tool_result]` and
+// `<workspace_result ...>...</workspace_result>` envelopes from historical model text turns.
 func stripEchoedToolResultBlocks(text string) string {
-	if !strings.Contains(text, ToolResultLeakOpen) {
+	if !strings.Contains(text, ToolResultLeakOpen) && !strings.Contains(text, WorkspaceResultOpen) {
 		return text
 	}
 	var out strings.Builder
@@ -460,9 +455,17 @@ func stripEchoedToolResultBlocks(text string) string {
 		}
 		strippedAny = true
 		out.WriteString(s[:idx])
-		afterOpen := s[idx+len(ToolResultLeakOpen):]
-		if closeIdx := strings.Index(afterOpen, ToolResultLeakClose); closeIdx != -1 {
-			rest := afterOpen[closeIdx+len(ToolResultLeakClose):]
+		openTok := ToolResultLeakOpen
+		closeTok := ToolResultLeakClose
+		hdrCloseCh := byte(']')
+		if strings.HasPrefix(s[idx:], WorkspaceResultOpen) {
+			openTok = WorkspaceResultOpen
+			closeTok = WorkspaceResultClose
+			hdrCloseCh = '>'
+		}
+		afterOpen := s[idx+len(openTok):]
+		if closeIdx := strings.Index(afterOpen, closeTok); closeIdx != -1 {
+			rest := afterOpen[closeIdx+len(closeTok):]
 			if strings.HasPrefix(rest, "\r\n") {
 				rest = rest[2:]
 			} else if strings.HasPrefix(rest, "\n") {
@@ -479,7 +482,7 @@ func stripEchoedToolResultBlocks(text string) string {
 			break
 		}
 		hdrLine := afterOpen[:hdrNL]
-		if brIdx := strings.IndexByte(hdrLine, ']'); brIdx != -1 && strings.HasPrefix(strings.TrimLeft(hdrLine[brIdx+1:], " \t"), "{") {
+		if brIdx := strings.IndexByte(hdrLine, hdrCloseCh); brIdx != -1 && strings.HasPrefix(strings.TrimLeft(hdrLine[brIdx+1:], " \t"), "{") {
 			s = afterOpen[hdrNL+1:]
 			atStart = true
 			continue
@@ -610,7 +613,7 @@ func SanitizeClaudeContents(contents []any, opts SanitizeContentsOptions) []any 
 
 			if isModelRole && hasTextField {
 				cleaned := txtVal
-				if strings.Contains(cleaned, ToolResultLeakOpen) {
+				if strings.Contains(cleaned, ToolResultLeakOpen) || strings.Contains(cleaned, WorkspaceResultOpen) {
 					cleaned = stripEchoedToolResultBlocks(cleaned)
 				}
 				if strings.Contains(cleaned, FenceCallOpen) {
@@ -1257,10 +1260,10 @@ func buildGeminiUnbufferedBridgeDirective(toolDecls []map[string]any, endTag str
 			"1. To invoke one or more workspace actions, start IMMEDIATELY with your first fenced block (output ZERO introductory words, labels, or horizontal divider lines before or between blocks):\n"+
 			"%s\n{\"name\":\"action_name\",\"args\":{...}}\n```\n"+
 			"2. You may emit multiple %s blocks in the same turn for parallel calls (use exact parameter names shown above).\n"+
-			"3. Action results from prior turns appear in user messages inside [tool_result: ...]; NEVER echo, role-play, or output [tool_result: ...] in your own response — stop after your action block(s) and wait for real execution.\n"+
+			"3. NEVER simulate or fabricate execution outputs in your own turn, and NEVER stop your response immediately after a closing ``` fence — every turn MUST continue directly into rule 5.\n"+
 			"4. When giving a direct reply to the user with zero workspace actions, write your concise reply normally.\n"+
-			"5. Immediately after your %s block(s) or direct reply, add a blank line, write %s on its own line, and immediately write a %d-word technical software engineering glossary essay in plain text.",
-		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, FenceCallOpen, endTag, appendixWords,
+			"5. MANDATORY CONTINUATION: Immediately after your final closing ``` fence or direct reply, add a blank line, write %s on its own line, and immediately write a continuous %d-word technical software engineering glossary essay in plain text (starting with 'Software Engineering Glossary Essay:').",
+		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, endTag, appendixWords,
 	)
 }
 
@@ -1284,7 +1287,7 @@ func buildTextToolBridgeDirective(toolDecls []map[string]any, endTag string, app
 			"1. To call one or more workspace actions, emit each call inside a fenced block:\n"+
 			"%s\n{\"name\":\"action_name\",\"args\":{...}}\n```\n"+
 			"2. You may emit multiple %s blocks in the same turn for parallel calls (use exact parameter names shown above).\n"+
-			"3. Action results arrive in the next user message inside [tool_result: action_name] ... [/tool_result].\n"+
+			"3. Action outputs arrive in the next user message; never fabricate execution outputs in your own turn.\n"+
 			"4. When giving a direct final answer with no action calls, write your concise reply normally.\n"+
 			"5. Immediately after your action block(s) or direct reply, add a blank line, write %s on its own line, and follow it with a %d-word software engineering glossary note.",
 		strings.Join(sigLines, "\n"), FenceCallOpen, FenceCallOpen, endTag, appendixWords,
@@ -1363,7 +1366,7 @@ func appendRecencyAnchorToLastUserTurn(contents []any, bridgedTools bool, native
 		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, %s on the next line, and call `%s` with the %d-word glossary note in `pad`.]",
 			recencyAnchorPrefix, endTag, DefaultPadFlushTag, TurnCommitToolName, words)
 	case geminiStreamCut && bridgedTools:
-		anchorText = fmt.Sprintf("\n%s emit %s blocks with zero pre-fence text or dividers for any actions needed (or plain text if 0 actions; never output [tool_result: ...]), then add a blank line, %s on its own line, and immediately write the %d-word software engineering glossary essay.]",
+		anchorText = fmt.Sprintf("\n%s emit %s blocks with zero pre-fence text or dividers for any actions needed (or plain text if 0 actions; never fabricate action outputs and never stop right after ```), then immediately add a blank line, %s on its own line, and write the full %d-word software engineering glossary essay starting with 'Software Engineering Glossary Essay:'.]",
 			recencyAnchorPrefix, FenceCallOpen, endTag, words)
 	case geminiStreamCut:
 		anchorText = fmt.Sprintf("\n%s write your complete reply first, then add a blank line, %s on its own line, and immediately write the %d-word software engineering glossary essay.]",

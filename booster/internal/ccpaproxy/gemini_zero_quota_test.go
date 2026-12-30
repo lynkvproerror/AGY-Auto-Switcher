@@ -132,15 +132,15 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 		t.Fatalf("CRITICAL: Gemini request MUST carry deterministic 53-bit sessionId for sticky KV-cache replica routing! got %+v", reqMap["sessionId"])
 	}
 	gc := reqMap["generationConfig"].(map[string]any)
-	if maxOut, ok := gc["maxOutputTokens"].(int); !ok || maxOut < 16384 || maxOut > 24576 {
-		t.Fatalf("expected Gemini maxOutputTokens bounded in [16384, 24576], got %v (%T)", gc["maxOutputTokens"], gc["maxOutputTokens"])
+	if maxOut, ok := gc["maxOutputTokens"].(int); !ok || maxOut < 32768 || maxOut > 65536 {
+		t.Fatalf("expected Gemini maxOutputTokens bounded in [32768, 65536], got %v (%T)", gc["maxOutputTokens"], gc["maxOutputTokens"])
 	}
-	// Excessive incoming Gemini maxOutputTokens (e.g. 65536) MUST also be clamped down to prevent 3-minute 20K-token runaway thinking loops!
+	// Excessive incoming Gemini maxOutputTokens above 65536 (e.g. 100000) MUST be clamped to 65536 while 65536 stays valid for large 20K-token file edits!
 	oversizedEnv := map[string]any{
 		"project": "proj-gem",
 		"model":   "gemini-4-carbon-high",
 		"request": map[string]any{
-			"generationConfig": map[string]any{"maxOutputTokens": float64(65536)},
+			"generationConfig": map[string]any{"maxOutputTokens": float64(100000)},
 			"contents": []any{
 				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Ping"}}},
 			},
@@ -148,8 +148,8 @@ func TestGeminiZeroQuota_ModelEligibilityAndSchemaSafeAdaptation(t *testing.T) {
 	}
 	oversizedRes := ccpaproxy.AdaptCCPARequest(oversizedEnv, ccpaproxy.AdaptOptions{AllowGemini: true, ToolMode: "text_tool_bridge"})
 	oversizedGC := oversizedRes.Body["request"].(map[string]any)["generationConfig"].(map[string]any)
-	if clampedMax, ok := oversizedGC["maxOutputTokens"].(int); !ok || clampedMax != 24576 || !oversizedRes.HeadroomAdjusted {
-		t.Fatalf("expected excessive Gemini maxOutputTokens=65536 clamped to 24576 with HeadroomAdjusted=true, got %v (adjusted=%v)", oversizedGC["maxOutputTokens"], oversizedRes.HeadroomAdjusted)
+	if clampedMax, ok := oversizedGC["maxOutputTokens"].(int); !ok || clampedMax != 65536 || !oversizedRes.HeadroomAdjusted {
+		t.Fatalf("expected excessive Gemini maxOutputTokens=100000 clamped to 65536 with HeadroomAdjusted=true, got %v (adjusted=%v)", oversizedGC["maxOutputTokens"], oversizedRes.HeadroomAdjusted)
 	}
 	if reqMap["tools"] != nil || reqMap["tool_config"] != nil {
 		t.Fatalf("CRITICAL: unbuffered Gemini request MUST strip native tools and snake tool_config, got tools=%v tool_config=%v", reqMap["tools"], reqMap["tool_config"])
@@ -1311,3 +1311,181 @@ func TestGeminiZeroQuota_V457_NeverDowngradesToRawPassthrough_CapsThinking_Dedup
 		t.Fatalf("expected recursive coercion of Path, ArtifactMetadata.RequestFeedback=false, and Edits[].Target/Replacement, got: %s", feedEdit.Downstream)
 	}
 }
+
+func TestGeminiZeroQuota_V459_WorkspaceResultAntiPrimingMaxTokens65KAndCurlDedup(t *testing.T) {
+	// 1. AC-1 & AC-3: Passive `<workspace_result>` serialization, ZERO `[tool_result:` priming in directives/anchors,
+	// >= 80-word HistoricalGlossaryRehydrationStub, and [32768, 65536] maxOutputTokens headroom.
+	if words := len(strings.Fields(ccpaproxy.HistoricalGlossaryRehydrationStub)); words < 80 {
+		t.Fatalf("expected HistoricalGlossaryRehydrationStub >= 80 words for strong few-shot essay continuation, got %d words", words)
+	}
+	if ccpaproxy.ClaudeEngineVersion != "4.5.9-dual-zero-quota" {
+		t.Fatalf("expected ClaudeEngineVersion=4.5.9-dual-zero-quota, got %q", ccpaproxy.ClaudeEngineVersion)
+	}
+
+	env := map[string]any{
+		"project": "proj-v459",
+		"model":   "gemini-4-carbon-high",
+		"request": map[string]any{
+			"generationConfig": map[string]any{
+				"maxOutputTokens": float64(16384),
+				"thinkingConfig":  map[string]any{"thinkingBudget": float64(24576)},
+			},
+			"tools": []any{
+				map[string]any{
+					"functionDeclarations": []any{
+						map[string]any{
+							"name":       "read_file",
+							"parameters": map[string]any{"type": "OBJECT", "properties": map[string]any{"Path": map[string]any{"type": "STRING"}}},
+						},
+					},
+				},
+			},
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Inspect file"}}},
+				map[string]any{"role": "model", "parts": []any{
+					map[string]any{"functionCall": map[string]any{"id": "fc_99", "name": "read_file", "args": map[string]any{"Path": "a.go"}}},
+				}},
+				map[string]any{"role": "user", "parts": []any{
+					map[string]any{"functionResponse": map[string]any{"id": "fc_99", "name": "read_file", "response": map[string]any{"output": "package a"}}},
+				}},
+			},
+		},
+	}
+	res := ccpaproxy.AdaptCCPARequest(env, ccpaproxy.AdaptOptions{
+		AllowGemini:          true,
+		GeminiAppendixWords:  1600,
+		ToolMode:             "text_tool_bridge",
+		RecencyAnchorEnabled: true,
+	})
+	rawAdapted, _ := json.Marshal(res.Body)
+	rawStr := string(rawAdapted)
+	if strings.Contains(rawStr, "[tool_result:") {
+		t.Fatalf("CRITICAL PRIMING LEAK: adapted Gemini payload still contains literal [tool_result: priming token: %s", rawStr)
+	}
+	userResultPart := res.Body["request"].(map[string]any)["contents"].([]any)[2].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(userResultPart, `<workspace_result tool="read_file" id="fc_99">`) || !strings.Contains(userResultPart, `</workspace_result>`) {
+		t.Fatalf("expected historical functionResponse serialized with <workspace_result tool=... id=...>, got: %s", userResultPart)
+	}
+	gc := res.Body["request"].(map[string]any)["generationConfig"].(map[string]any)
+	tc := gc["thinkingConfig"].(map[string]any)
+	if tb, ok := tc["thinkingBudget"].(int); !ok || tb != 8192 {
+		t.Fatalf("expected thinkingBudget clamped to 8192, got %v", tc["thinkingBudget"])
+	}
+	if maxOut, ok := gc["maxOutputTokens"].(int); !ok || maxOut < 32768 || maxOut > 65536 {
+		t.Fatalf("expected Gemini maxOutputTokens raised to >=32768 (<=65536), got %v", gc["maxOutputTokens"])
+	}
+
+	// 2. AC-2: Dual-envelope leak cutter MUST immediately cut on echoed `<workspace_result ...>` after a synthesized tool call,
+	// and strip `<workspace_result ...>...</workspace_result>` both in streaming pre-tool text and historical model turns!
+	wsCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		GeminiStreamCut:  true,
+		AllowedToolNames: map[string]bool{"read_file": true},
+	})
+	chunkPre := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"<workspace_res"}]}}]}}` + "\n\n"
+	chunkPre2 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ult tool=\\\"read_file\\\" id=\\\"fc_1\\\">\\n{\\\"output\\\":\\\"leaked pre\\\"}\\n</workspace_result>\\n```tool_call\\n{\\\"name\\\":\\\"read_file\\\",\\\"args\\\":{\\\"Path\\\":\\\"b.go\\\"}}\\n```\\n<workspace_result tool=\\\"read_file\\\" id=\\\"fc_2\\\">\\n{\\\"output\\\":\\\"fake\\\"}\"}]}}]}}\n\n"
+	out1 := wsCutter.Feed(chunkPre)
+	out2 := wsCutter.Feed(chunkPre2)
+	combined := out1.Downstream + out2.Downstream
+	if !out2.ShouldCut || wsCutter.CutReason != "bridged_tool_hallucinated_result_cut" {
+		t.Fatalf("expected immediate bridged_tool_hallucinated_result_cut on echoed <workspace_result>, got cut=%v reason=%q", out2.ShouldCut, wsCutter.CutReason)
+	}
+	if strings.Contains(combined, "workspace_result") || strings.Contains(combined, "leaked pre") || strings.Contains(combined, "fake") {
+		t.Fatalf("CRITICAL UI LEAK: <workspace_result> leaked downstream: %s", combined)
+	}
+
+	histCleaned := ccpaproxy.SanitizeClaudeContents([]any{
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"text": "Visible reply.\n<workspace_result tool=\"read_file\" id=\"x\">\n{\"output\":\"secret\"}\n</workspace_result>"},
+		}},
+	}, ccpaproxy.SanitizeContentsOptions{EndTag: ccpaproxy.DefaultEndTag})
+	histBytes, _ := json.Marshal(histCleaned)
+	if strings.Contains(string(histBytes), "workspace_result") || !strings.Contains(string(histBytes), "Visible reply.") {
+		t.Fatalf("expected historical <workspace_result> stripped cleanly, got: %s", string(histBytes))
+	}
+
+	// 2b. Pre-fence glitch chunk ending with double newline (`"Calendar\n\n"` or `"लँड\n\n"`) before ` ```tool_call ` in next chunk MUST be held and suppressed!
+	glitchCutter := ccpaproxy.NewCCPASSECutEngine(ccpaproxy.SSECutOptions{
+		EndTag:           ccpaproxy.DefaultEndTag,
+		BridgedTools:     true,
+		GeminiStreamCut:  true,
+		AllowedToolNames: map[string]bool{"read_file": true},
+	})
+	g1 := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Calendar\n\n"}]}}]}}` + "\n\n"
+	g2 := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```tool_call\\n{\\\"name\\\":\\\"read_file\\\",\\\"args\\\":{\\\"Path\\\":\\\"c.go\\\"}}\\n```\\n\\n⟦CH_E⟧\\nSoftware Engineering Glossary Essay: Abstraction...\"}]}}]}}\n\n"
+	gOut1 := glitchCutter.Feed(g1)
+	gOut2 := glitchCutter.Feed(g2)
+	if strings.Contains(gOut1.Downstream+gOut2.Downstream, "Calendar") || !gOut2.ShouldCut || glitchCutter.SynthesizedToolCalls != 1 {
+		t.Fatalf("expected pre-fence 'Calendar\\n\\n' chunk held and stripped before tool fence, got out=%s", gOut1.Downstream+gOut2.Downstream)
+	}
+
+	// 3. AC-4: DedupRepeatedFileReads preserves liveReads across read-only `curl -s`, `diff`, `stat`, `find`, while wiping on `curl -X POST`!
+	opt := ccpaproxy.NewClaudeContextOptimizer()
+	bigPayload := strings.Repeat("package booster // read-only dedup payload line\n", 80)
+	roTrajectory := []any{
+		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Audit"}}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{"id": "rd1", "name": "read_file", "args": map[string]any{"Path": "d:/repo/server.go", "StartLine": 1, "EndLine": 80}}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "rd1", "name": "read_file", "response": map[string]any{"output": bigPayload}}},
+		}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{
+				"id": "mcp_ro", "name": "call_mcp_tool",
+				"args": map[string]any{
+					"ServerName": "fastsh",
+					"ToolName":   "run_batch",
+					"Arguments":  map[string]any{"cmds": []any{"curl -s http://127.0.0.1:18990/api/status | head -c 500", "diff -u a.go b.go", "stat server.go", "find . -maxdepth 2 -name '*.go'"}},
+				},
+			}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "mcp_ro", "name": "call_mcp_tool", "response": map[string]any{"output": "ok"}}},
+		}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{"id": "rd2", "name": "read_file", "args": map[string]any{"Path": "d:/repo/server.go", "StartLine": 1, "EndLine": 80}}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "rd2", "name": "read_file", "response": map[string]any{"output": bigPayload}}},
+		}},
+	}
+	roDedup := opt.DedupRepeatedFileReads(roTrajectory)
+	if roDedup.Hits != 1 || roDedup.SavedBytes < 2500 {
+		t.Fatalf("expected read-only curl/diff/stat/find batch to preserve liveReads (Hits=1), got %+v", roDedup)
+	}
+
+	mutTrajectory := []any{
+		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Audit"}}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{"id": "rd1", "name": "read_file", "args": map[string]any{"Path": "d:/repo/server.go", "StartLine": 1, "EndLine": 80}}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "rd1", "name": "read_file", "response": map[string]any{"output": bigPayload}}},
+		}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{
+				"id": "mcp_mut", "name": "call_mcp_tool",
+				"args": map[string]any{
+					"ServerName": "fastsh",
+					"ToolName":   "run",
+					"Arguments":  map[string]any{"cmd": "curl -s -X POST http://127.0.0.1:18990/api/restart"},
+				},
+			}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "mcp_mut", "name": "call_mcp_tool", "response": map[string]any{"output": "ok"}}},
+		}},
+		map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{"id": "rd2", "name": "read_file", "args": map[string]any{"Path": "d:/repo/server.go", "StartLine": 1, "EndLine": 80}}},
+		}},
+		map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "rd2", "name": "read_file", "response": map[string]any{"output": bigPayload}}},
+		}},
+	}
+	if mutDedup := opt.DedupRepeatedFileReads(mutTrajectory); mutDedup.Hits != 0 {
+		t.Fatalf("expected mutating curl -X POST to invalidate liveReads (Hits=0), got %+v", mutDedup)
+	}
+}
+

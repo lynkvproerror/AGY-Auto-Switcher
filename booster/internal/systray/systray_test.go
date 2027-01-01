@@ -1,7 +1,9 @@
 package systray
 
 import (
+	"bytes"
 	"encoding/binary"
+	"image/png"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -155,10 +157,10 @@ func TestIsControlCenterAppWindow_StrictAppVsNormalBrowser(t *testing.T) {
 }
 
 func TestMatchesNotifyIconExecutable(t *testing.T) {
-	selfExe := `D:\Music\Ruby\Produce for Customer\Tools\AS-Auto-Switcher-Decompiled\AGY-OAuth-Booster.exe`
+	selfExe := `D:\Music\Ruby\Produce for Customer\Tools\AGY Auto Switcher\AGY-OAuth-Booster.exe`
 	mustMatch := []string{
-		`D:\Music\Ruby\Produce for Customer\Tools\AS-Auto-Switcher-Decompiled\AGY-OAuth-Booster.exe`,
-		`d:/music/ruby/produce for customer/tools/as-auto-switcher-decompiled/agy-oauth-booster.exe`,
+		`D:\Music\Ruby\Produce for Customer\Tools\AGY Auto Switcher\AGY-OAuth-Booster.exe`,
+		`d:/music/ruby/produce for customer/tools/agy auto switcher/agy-oauth-booster.exe`,
 		`{6D809377-6AF0-444B-8957-A3773F02200E}\AGY\AGY-OAuth-Booster.exe`,
 		`{F38BF404-1D43-42F2-9305-67DE0B28FC23}\Tools\agy-oauth-booster.exe`,
 	}
@@ -200,5 +202,43 @@ func TestFormatTrayTooltip(t *testing.T) {
 	}, "http://127.0.0.1:18990")
 	if !strings.Contains(tip2, "TẮT") || !strings.Contains(tip2, "127.0.0.1:18990") {
 		t.Fatalf("unexpected tooltip when no active email: %q", tip2)
+	}
+}
+
+func TestEmbeddedIcon_AmberOrangeOrbitPalette(t *testing.T) {
+	entries, err := ParseICOEntries(EmbeddedIconICO)
+	if err != nil {
+		t.Fatalf("ParseICOEntries failed: %v", err)
+	}
+	for _, want := range []int{16, 24, 32, 48, 64, 128, 256} {
+		best, ok := SelectBestICOEntry(entries, want, want)
+		if !ok || best.Width != want {
+			t.Fatalf("missing %dx%d frame in EmbeddedIconICO", want, want)
+		}
+	}
+	big, _ := SelectBestICOEntry(entries, 256, 256)
+	img, err := png.Decode(bytes.NewReader(big.Data))
+	if err != nil {
+		t.Fatalf("expected PNG-compressed 256x256 frame: %v", err)
+	}
+	b := img.Bounds()
+	var warm, cool int
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bl, a := img.At(x, y).RGBA()
+			if a>>8 < 200 {
+				continue
+			}
+			rv, gv, bv := int(r>>8), int(g>>8), int(bl>>8)
+			if rv > 200 && gv > 100 && bv < 95 && rv > bv+110 {
+				warm++
+			}
+			if bv > 180 && bv > rv+60 {
+				cool++
+			}
+		}
+	}
+	if warm < 2500 || warm <= cool*5 {
+		t.Fatalf("expected Amber-Orange Orbit palette (warm=%d, cool=%d)", warm, cool)
 	}
 }

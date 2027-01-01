@@ -14,6 +14,9 @@ import (
 // DefaultLauncherName is the filename created in the user's Windows Startup directory.
 const DefaultLauncherName = "AGY-Auto-Switcher.vbs"
 
+// ErrTaskRunnerTimeout indicates a scheduled task CLI invocation exceeded its deadline.
+var ErrTaskRunnerTimeout = errors.New("task runner timed out")
+
 // Config defines target paths and launch flags for the Windows Startup manager.
 type Config struct {
 	StartupDir   string
@@ -42,10 +45,11 @@ type Status struct {
 
 // Manager manages the windowless Startup launcher for AGY Auto Switcher.
 type Manager struct {
-	mu           sync.Mutex
-	startupDir   string
-	launcherName string
-	exePath      string
+	mu            sync.Mutex // protects config fields & fast VBS file I/O ONLY; never held across taskRunner
+	taskMu        sync.Mutex // serializes slow schtasks.exe invocations without blocking Status()
+	startupDir    string
+	launcherName  string
+	exePath       string
 	workDir       string
 	args          []string
 	optOutPath    string
@@ -53,6 +57,30 @@ type Manager struct {
 	taskStampPath string
 	port          int
 	taskRunner    func(args []string) error
+}
+
+type taskSnapshot struct {
+	exePath       string
+	workDir       string
+	args          []string
+	port          int
+	syncTasks     bool
+	taskStampPath string
+	taskRunner    func(args []string) error
+}
+
+func (m *Manager) snapshotTaskConfigLocked() taskSnapshot {
+	argsCopy := make([]string, len(m.args))
+	copy(argsCopy, m.args)
+	return taskSnapshot{
+		exePath:       m.exePath,
+		workDir:       m.workDir,
+		args:          argsCopy,
+		port:          m.port,
+		syncTasks:     m.syncTasks,
+		taskStampPath: m.taskStampPath,
+		taskRunner:    m.taskRunner,
+	}
 }
 
 // DefaultWindowsStartupDir resolves %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup.
@@ -206,42 +234,63 @@ func (m *Manager) Status() Status {
 // SetEnabled atomically writes or removes the windowless Startup VBS launcher.
 func (m *Manager) SetEnabled(enabled bool) (Status, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	lPath := m.launcherPathLocked()
 	if lPath == "" || m.exePath == "" {
-		return m.statusLocked(), errors.New("không xác định được thư mục Windows Startup hoặc đường dẫn thực thi")
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, errors.New("không xác định được thư mục Windows Startup hoặc đường dẫn thực thi")
 	}
 
 	if !enabled {
 		if err := os.Remove(lPath); err != nil && !os.IsNotExist(err) {
-			return m.statusLocked(), err
+			st := m.statusLocked()
+			m.mu.Unlock()
+			return st, err
 		}
-		m.removeScheduledTasksLocked()
 		if m.optOutPath != "" {
 			_ = os.MkdirAll(filepath.Dir(m.optOutPath), 0o755)
 			_ = os.WriteFile(m.optOutPath, []byte("user disabled autostart\r\n"), 0o644)
 		}
-		return m.statusLocked(), nil
+		snap := m.snapshotTaskConfigLocked()
+		st := m.statusLocked()
+		m.mu.Unlock()
+
+		// Run external schtasks.exe strictly outside m.mu so Status() never stalls.
+		m.taskMu.Lock()
+		removeScheduledTasksWithSnapshot(snap)
+		m.taskMu.Unlock()
+		return st, nil
 	}
 	if m.optOutPath != "" {
 		_ = os.Remove(m.optOutPath)
 	}
 
 	if err := os.MkdirAll(m.startupDir, 0o755); err != nil {
-		return m.statusLocked(), err
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, err
 	}
 	encoded := EncodeUTF16LEWithBOM(m.expectedVBSContent())
 	tmpPath := lPath + ".tmp"
 	if err := os.WriteFile(tmpPath, encoded, 0o644); err != nil {
-		return m.statusLocked(), err
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, err
 	}
 	if err := os.Rename(tmpPath, lPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return m.statusLocked(), err
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, err
 	}
-	_ = m.registerScheduledTasksLocked()
-	return m.statusLocked(), nil
+	snap := m.snapshotTaskConfigLocked()
+	st := m.statusLocked()
+	m.mu.Unlock()
+
+	m.taskMu.Lock()
+	_ = registerScheduledTasksWithSnapshot(snap)
+	m.taskMu.Unlock()
+	return st, nil
 }
 
 // EnsureEnabled registers (or repairs) the Startup launcher and Windows Scheduled Tasks unless the user explicitly disabled autostart.
@@ -250,7 +299,7 @@ func (m *Manager) EnsureEnabled() (bool, error) {
 	m.mu.Lock()
 	st := m.statusLocked()
 	optOut := m.optOutPath
-	tasksOK := m.scheduledTasksHealthyLocked()
+	snap := m.snapshotTaskConfigLocked()
 	m.mu.Unlock()
 	if !st.Supported {
 		return false, nil
@@ -260,18 +309,18 @@ func (m *Manager) EnsureEnabled() (bool, error) {
 			return false, nil
 		}
 	}
-	if st.Enabled && tasksOK {
-		return false, nil
-	}
 	if !st.Enabled {
 		if _, err := m.SetEnabled(true); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.registerScheduledTasksLocked(); err != nil {
+	m.taskMu.Lock()
+	defer m.taskMu.Unlock()
+	if scheduledTasksHealthyWithSnapshot(snap) {
+		return false, nil
+	}
+	if err := registerScheduledTasksWithSnapshot(snap); err != nil {
 		return false, err
 	}
 	return true, nil

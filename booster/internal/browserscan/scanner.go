@@ -931,11 +931,20 @@ func (sc *Scanner) ProbeEmailsWithOptions(emails []string, proxyURL string, opts
 
 			now := time.Now().UTC()
 			isVerifyReq := errors.Is(qErr, switcher.ErrQuotaForbidden) && q.Status == "VerifyRequired"
-			if ((qErr == nil && !q.IsForbidden) || isVerifyReq) && (opts.IncludeAllTiers || sc.isTierAllowed(q.Tier)) {
+			isBanned403 := errors.Is(qErr, switcher.ErrQuotaForbidden) && !isVerifyReq
+			if (((qErr == nil && !q.IsForbidden) || isVerifyReq) && (opts.IncludeAllTiers || sc.isTierAllowed(q.Tier))) || (opts.IncludeAllTiers && isBanned403) {
 				tierNorm := strings.ToUpper(strings.TrimSpace(q.Tier))
 				if tierNorm == "" {
-					tierNorm = "FREE"
-					q.Tier = "FREE"
+					if isBanned403 {
+						tierNorm = "PRO"
+					} else {
+						tierNorm = "FREE"
+					}
+					q.Tier = tierNorm
+				}
+				initSt := ""
+				if isBanned403 {
+					initSt = "off"
 				}
 				if sc.cfg.Store != nil {
 					if sErr := sc.cfg.Store.SaveAuthenticatedAccount(vault.AccountInput{
@@ -947,6 +956,7 @@ func (sc *Scanner) ProbeEmailsWithOptions(emails []string, proxyURL string, opts
 						Expiry:       acc.Expiry,
 						Tier:         tierNorm,
 						ProjectID:    q.ProjectID,
+						Status:       initSt,
 					}); sErr != nil {
 						return oauthflow.ProbeCallbackResult{}, sErr
 					}
@@ -960,7 +970,11 @@ func (sc *Scanner) ProbeEmailsWithOptions(emails []string, proxyURL string, opts
 				note := fmt.Sprintf("Đã nạp gói %s (Gemini %.0f%%)", tierNorm, q.WeeklyFraction*100)
 				cbTitle := "✅ Phát hiện gói " + tierNorm + " — Đã tự động nạp vào Switcher!"
 				cbMsg := fmt.Sprintf("%s (%s) đã được lưu và đồng bộ hạn mức thành công.", actualEm, tierNorm)
-				if isVerifyReq {
+				if isBanned403 {
+					note = fmt.Sprintf("Đã nạp vào Tab Bị hạn chế / Ban 403 (%s · trạng thái Tạm tắt)", tierNorm)
+					cbTitle = "🚫 Đã lưu tài khoản 403 vào Tab Bị hạn chế / Ban (403)"
+					cbMsg = fmt.Sprintf("%s (%s) đang bị hạn chế 403 nên đã được lưu ở trạng thái Tạm tắt trong Tab Bị hạn chế / Ban (403) để bạn theo dõi & kháng nghị.", actualEm, tierNorm)
+				} else if isVerifyReq {
 					note = fmt.Sprintf("Đã nạp gói %s (Cần bấm Mở Verify 1 lần trên bảng điều khiển)", tierNorm)
 					cbTitle = "🔐 Đã nạp gói " + tierNorm + " — Hãy bấm \"Mở Verify\" trên bảng điều khiển để mở khóa!"
 					cbMsg = fmt.Sprintf("%s (%s) đã được lưu vào kho; vui lòng bấm nút Mở Verify trên giao diện để xác minh 1 lần với Google.", actualEm, tierNorm)

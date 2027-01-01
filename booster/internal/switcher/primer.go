@@ -144,6 +144,43 @@ func (qs *QuotaStore) PrimeAccountPool(
 		return code, body, err
 	}
 
+	maybeRecordAccountLevelForbidden := func(modelID string, errBody []byte) (error, bool) {
+		stLabel, isTos, actionURL, errMsg := classifyCloudCodeForbiddenError(errBody, "")
+		if !isTos && stLabel != "VerifyRequired" {
+			return nil, false
+		}
+		tier := strings.ToUpper(strings.TrimSpace(cred.Tier))
+		if existing, ok := qs.Get(email); ok {
+			if strings.TrimSpace(existing.Tier) != "" {
+				tier = existing.Tier
+			}
+			existing.Tier = firstNonEmpty(tier, "PRO")
+			existing.ProjectID = firstNonEmpty(existing.ProjectID, proj)
+			existing.IsForbidden = true
+			existing.TosBlocked = isTos
+			existing.Status = stLabel
+			existing.ErrorMessage = errMsg
+			if actionURL != "" {
+				existing.ValidationURL = actionURL
+			}
+			existing.LastUpdated = time.Now().UTC()
+			qs.Set(existing)
+		} else {
+			qs.Set(AccountQuota{
+				Email:         email,
+				Tier:          firstNonEmpty(tier, "PRO"),
+				ProjectID:     proj,
+				IsForbidden:   true,
+				TosBlocked:    isTos,
+				Status:        stLabel,
+				ErrorMessage:  errMsg,
+				ValidationURL: actionURL,
+				LastUpdated:   time.Now().UTC(),
+			})
+		}
+		return fmt.Errorf("%w: prime %s (%s) HTTP 403: %s", ErrQuotaForbidden, normPool, modelID, truncatePrimeErr(errBody)), true
+	}
+
 	var lastErr error
 	tried := make(map[string]bool)
 	for _, m := range candidates {
@@ -158,6 +195,11 @@ func (qs *QuotaStore) PrimeAccountPool(
 		}
 		if code == http.StatusOK {
 			return m, nil
+		}
+		if code == http.StatusForbidden {
+			if fErr, blocked := maybeRecordAccountLevelForbidden(m, body); blocked {
+				return "", fErr
+			}
 		}
 		if code == http.StatusUnauthorized {
 			return "", fmt.Errorf("prime %s (%s) HTTP %d: %s", normPool, m, code, truncatePrimeErr(body))
@@ -179,6 +221,11 @@ func (qs *QuotaStore) PrimeAccountPool(
 		}
 		if code == http.StatusOK {
 			return m, nil
+		}
+		if code == http.StatusForbidden {
+			if fErr, blocked := maybeRecordAccountLevelForbidden(m, body); blocked {
+				return "", fErr
+			}
 		}
 		if code == http.StatusUnauthorized {
 			return "", fmt.Errorf("prime %s (%s) HTTP %d: %s", normPool, m, code, truncatePrimeErr(body))

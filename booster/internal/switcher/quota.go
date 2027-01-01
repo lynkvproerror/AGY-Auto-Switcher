@@ -870,6 +870,21 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		caReq["cloudaicompanionProject"] = projectID
 	}
 
+	buildOnboardProbeReq := func(proj string) map[string]any {
+		p := strings.TrimSpace(proj)
+		if p == "" {
+			p = "aicode-consumers"
+		}
+		return map[string]any{
+			"cloudaicompanionProject": p,
+			"metadata": map[string]any{
+				"ideType":    "ANTIGRAVITY",
+				"platform":   "WINDOWS_AMD64",
+				"pluginType": "GEMINI",
+			},
+		}
+	}
+
 	var (
 		caStatus   int
 		caBody     []byte
@@ -877,14 +892,18 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		statusCode int
 		body       []byte
 		err        error
+		obStatus   int
+		obBody     []byte
+		obErr      error
 	)
 
 	initialProject := projectID
 	if initialProject != "" {
-		// Fast path: fire loadCodeAssist (nodejs UA) and retrieveUserQuotaSummary (aidev_client cl=1003475615 UA) concurrently over warm HTTP/2!
+		// Fast path: fire loadCodeAssist, retrieveUserQuotaSummary, and zero-token onboardUser ToS probe concurrently over warm HTTP/2!
 		tokSnap := accessToken
+		obReq := buildOnboardProbeReq(initialProject)
 		var wg sync.WaitGroup
-		wg.Add(2)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			caStatus, caBody, caErr = qs.postCloudCode(ctx, "/v1internal:loadCodeAssist", tokSnap, caReq)
@@ -893,9 +912,15 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			defer wg.Done()
 			statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", tokSnap, map[string]any{"project": initialProject})
 		}()
+		go func() {
+			defer wg.Done()
+			obStatus, obBody, obErr = qs.postCloudCode(ctx, "/v1internal:onboardUser", tokSnap, obReq)
+		}()
 		wg.Wait()
 
-		if (caErr == nil && caStatus == http.StatusUnauthorized) || (err == nil && statusCode == http.StatusUnauthorized) {
+		if (caErr == nil && caStatus == http.StatusUnauthorized) ||
+			(err == nil && statusCode == http.StatusUnauthorized) ||
+			(obErr == nil && obStatus == http.StatusUnauthorized) {
 			newTok, rErr := tryRefresh()
 			if rErr != nil {
 				return AccountQuota{}, rErr
@@ -913,6 +938,13 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 				go func() {
 					defer wgRetry.Done()
 					statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", newTok, map[string]any{"project": initialProject})
+				}()
+			}
+			if obErr == nil && obStatus == http.StatusUnauthorized {
+				wgRetry.Add(1)
+				go func() {
+					defer wgRetry.Done()
+					obStatus, obBody, obErr = qs.postCloudCode(ctx, "/v1internal:onboardUser", newTok, obReq)
 				}()
 			}
 			wgRetry.Wait()
@@ -1041,41 +1073,83 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 		tier = "PRO"
 	}
 
-	// 2. Fetch canonical quota groups & buckets via retrieveUserQuotaSummary if not already fetched on initialProject
+	// 2. Fetch canonical quota groups & buckets via retrieveUserQuotaSummary (and zero-token onboardUser ToS probe) if not already fetched on initialProject
 	if initialProject == "" || !strings.EqualFold(initialProject, projectID) {
 		qReq := map[string]any{"project": projectID}
+		obReq := buildOnboardProbeReq(projectID)
 		refreshMu.Lock()
 		tokNow := accessToken
 		alreadyRefreshed := didRefresh
 		refreshMu.Unlock()
-		statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", tokNow, qReq)
-		if err == nil && statusCode == http.StatusUnauthorized && !alreadyRefreshed {
+		var wg2 sync.WaitGroup
+		wg2.Add(2)
+		go func() {
+			defer wg2.Done()
+			statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", tokNow, qReq)
+		}()
+		go func() {
+			defer wg2.Done()
+			obStatus, obBody, obErr = qs.postCloudCode(ctx, "/v1internal:onboardUser", tokNow, obReq)
+		}()
+		wg2.Wait()
+		if ((err == nil && statusCode == http.StatusUnauthorized) || (obErr == nil && obStatus == http.StatusUnauthorized)) && !alreadyRefreshed {
 			newTok, rErr := tryRefresh()
 			if rErr != nil {
 				return AccountQuota{}, rErr
 			}
-			statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", newTok, qReq)
+			var wg2Retry sync.WaitGroup
+			if err == nil && statusCode == http.StatusUnauthorized {
+				wg2Retry.Add(1)
+				go func() {
+					defer wg2Retry.Done()
+					statusCode, body, err = qs.postCloudCode(ctx, "/v1internal:retrieveUserQuotaSummary", newTok, qReq)
+				}()
+			}
+			if obErr == nil && obStatus == http.StatusUnauthorized {
+				wg2Retry.Add(1)
+				go func() {
+					defer wg2Retry.Done()
+					obStatus, obBody, obErr = qs.postCloudCode(ctx, "/v1internal:onboardUser", newTok, obReq)
+				}()
+			}
+			wg2Retry.Wait()
 		}
 	}
 	if err != nil {
 		return AccountQuota{}, err
 	}
-	if statusCode == http.StatusForbidden {
-		rawErr := strings.TrimSpace(string(body))
-		upErr := strings.ToUpper(rawErr)
-		stLabel := "Forbidden"
-		valURL := ""
-		if strings.Contains(upErr, "VALIDATION_REQUIRED") || strings.Contains(upErr, "VERIFY YOUR ACCOUNT") {
-			stLabel = "VerifyRequired"
-			var caFallbackURL string
-			for _, inel := range caResp.IneligibleTiers {
-				if strings.TrimSpace(inel.ValidationURL) != "" {
-					caFallbackURL = inel.ValidationURL
-					break
-				}
-			}
-			valURL = extractGoogleValidationURL(body, caFallbackURL)
+
+	var caFallbackURL string
+	for _, inel := range caResp.IneligibleTiers {
+		if strings.TrimSpace(inel.ValidationURL) != "" {
+			caFallbackURL = inel.ValidationURL
+			break
 		}
+	}
+	forbiddenTriggered := false
+	stLabel := "Forbidden"
+	isTos := false
+	valURL := ""
+	errMsg := ""
+	if statusCode == http.StatusForbidden {
+		forbiddenTriggered = true
+		stLabel, isTos, valURL, errMsg = classifyCloudCodeForbiddenError(body, caFallbackURL)
+	}
+	if !isTos && caErr == nil && caStatus == http.StatusForbidden {
+		caLabel, caTos, caURL, caMsg := classifyCloudCodeForbiddenError(caBody, caFallbackURL)
+		if caTos || caLabel == "VerifyRequired" || statusCode == http.StatusForbidden {
+			forbiddenTriggered = true
+			stLabel, isTos, valURL, errMsg = caLabel, caTos, firstNonEmpty(caURL, valURL), firstNonEmpty(caMsg, errMsg)
+		}
+	}
+	if !isTos && obErr == nil && obStatus == http.StatusForbidden {
+		obLabel, obTos, obURL, obMsg := classifyCloudCodeForbiddenError(obBody, caFallbackURL)
+		if obTos || (obLabel == "VerifyRequired" && !forbiddenTriggered) {
+			forbiddenTriggered = true
+			stLabel, isTos, valURL, errMsg = obLabel, obTos, firstNonEmpty(obURL, valURL), firstNonEmpty(obMsg, errMsg)
+		}
+	}
+	if forbiddenTriggered {
 		if tier == "PRO" {
 			refreshMu.Lock()
 			tokModels := accessToken
@@ -1096,8 +1170,9 @@ func (qs *QuotaStore) FetchAccountQuotaNoSave(ctx context.Context, cred vault.St
 			AICreditsMinUse: aiCreditsMinUse,
 			ProjectID:       projectID,
 			IsForbidden:     true,
+			TosBlocked:      isTos,
 			Status:          stLabel,
-			ErrorMessage:    rawErr,
+			ErrorMessage:    errMsg,
 			ValidationURL:   valURL,
 			LastUpdated:     time.Now().UTC(),
 		}
@@ -1443,10 +1518,83 @@ func sanitizeGoogleValidationURL(raw string) string {
 		return ""
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "google.com" || strings.HasSuffix(host, ".google.com") {
+	if host == "google.com" || strings.HasSuffix(host, ".google.com") || host == "antigravity.google" || strings.HasSuffix(host, ".antigravity.google") {
 		return s
 	}
 	return ""
+}
+
+const defaultAntigravityAppealURL = "https://antigravity.google.com/appeal"
+
+func classifyCloudCodeForbiddenError(errBody []byte, caFallbackURL string) (statusLabel string, isTos bool, actionURL string, errSummary string) {
+	rawErr := strings.TrimSpace(string(errBody))
+	upErr := strings.ToUpper(rawErr)
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+			Details []struct {
+				Reason   string         `json:"reason"`
+				Metadata map[string]any `json:"metadata"`
+				Links    []struct {
+					URL string `json:"url"`
+				} `json:"links"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	hasParsed := json.Unmarshal(errBody, &parsed) == nil
+	cleanMsg := strings.TrimSpace(parsed.Error.Message)
+	var appealURL string
+	reasonTos := false
+	reasonVerify := false
+	if hasParsed {
+		for _, d := range parsed.Error.Details {
+			rUp := strings.ToUpper(strings.TrimSpace(d.Reason))
+			if rUp == "TOS_VIOLATION" {
+				reasonTos = true
+			} else if rUp == "VALIDATION_REQUIRED" {
+				reasonVerify = true
+			}
+			if d.Metadata != nil {
+				for _, k := range []string{"appeal_url", "appealUrl"} {
+					if v, ok := d.Metadata[k].(string); ok {
+						if clean := sanitizeGoogleValidationURL(v); clean != "" {
+							appealURL = clean
+							reasonTos = true
+							break
+						}
+					}
+				}
+			}
+			if appealURL == "" {
+				for _, lnk := range d.Links {
+					if clean := sanitizeGoogleValidationURL(lnk.URL); clean != "" && strings.Contains(strings.ToLower(clean), "appeal") {
+						appealURL = clean
+						reasonTos = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if reasonTos ||
+		strings.Contains(upErr, "TOS_VIOLATION") ||
+		strings.Contains(upErr, "VIOLATION OF TERMS OF SERVICE") ||
+		strings.Contains(upErr, "ACCESS TO GOOGLE ANTIGRAVITY HAS BEEN RESTRICTED") ||
+		strings.Contains(upErr, "SUBMIT AN APPEAL") {
+		if appealURL == "" {
+			appealURL = defaultAntigravityAppealURL
+		}
+		summary := cleanMsg
+		if summary == "" {
+			summary = rawErr
+		}
+		return "TosRestricted", true, appealURL, summary
+	}
+	if reasonVerify || strings.Contains(upErr, "VALIDATION_REQUIRED") || strings.Contains(upErr, "VERIFY YOUR ACCOUNT") {
+		valURL := extractGoogleValidationURL(errBody, caFallbackURL)
+		return "VerifyRequired", false, valURL, rawErr
+	}
+	return "Forbidden", false, "", rawErr
 }
 
 func extractGoogleValidationURL(errBody []byte, fallbackURL string) string {

@@ -364,6 +364,23 @@
     table.acc-table tr.active-row { background: rgba(14, 165, 233, 0.10); }
     table.acc-table tr.claude-stream-row { background: rgba(139, 92, 246, 0.08); }
     table.acc-table tr.disabled-row td:not(.col-actions):not(.col-status) { opacity: 0.58; }
+    table.acc-table tr.tos-restricted-row {
+      background: rgba(239, 68, 68, 0.12);
+      box-shadow: inset 3px 0 0 #ef4444;
+    }
+    table.acc-table tr.tos-restricted-row td.col-idx,
+    table.acc-table tr.tos-restricted-row td.col-email {
+      color: #f87171 !important;
+      font-weight: 800 !important;
+      opacity: 1 !important;
+    }
+    .tos-alert-bar {
+      display: none; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      padding: 8px 12px; margin-bottom: 10px; border-radius: 9px;
+      background: rgba(239, 68, 68, 0.13); border: 1px solid rgba(248, 113, 113, 0.48);
+      font-size: 12px; line-height: 1.45; color: #fecaca;
+    }
+    .tos-alert-bar.visible { display: flex; }
     table.acc-table th.col-actions,
     table.acc-table td.col-actions {
       position: sticky;
@@ -377,6 +394,7 @@
     table.acc-table th.col-actions { background: #131d31; z-index: 3; }
     table.acc-table td.col-actions { background: #080d19; }
     table.acc-table tr.active-row td.col-actions { background: #0b1b30; }
+    table.acc-table tr.tos-restricted-row td.col-actions { background: #1a0b10; }
     @media (max-width: 1180px) {
       table.acc-table { font-size: 11.4px; }
       table.acc-table th, table.acc-table td { padding: 5px 3.5px; }
@@ -422,12 +440,24 @@
     .btn-tab.active {
       background: rgba(14, 165, 233, 0.18); border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc;
     }
+    .btn-tab.btn-tab-danger.active {
+      background: rgba(239, 68, 68, 0.20); border-color: rgba(248, 113, 113, 0.65); color: #fecaca;
+    }
     .tab-pill {
       display: inline-flex; align-items: center; justify-content: center;
       padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; line-height: 1.3;
     }
+    .tab-pill.ok { background: rgba(34, 197, 94, 0.20); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.42); }
+    .tab-pill.danger { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.50); }
     .tab-pill.warn { background: rgba(245, 158, 11, 0.22); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
     .tab-pill.muted { background: rgba(148, 163, 184, 0.14); color: #94a3b8; }
+    .banned-view-note {
+      display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      padding: 8px 12px; margin-bottom: 10px; border-radius: 9px;
+      background: rgba(239, 68, 68, 0.10); border: 1px solid rgba(248, 113, 113, 0.38);
+      font-size: 12px; color: #fecaca;
+    }
+    .banned-view-note.visible { display: flex; }
     .smart-hint-bar {
       display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
       padding: 8px 13px; margin-bottom: 12px; border-radius: 10px;
@@ -630,12 +660,27 @@
           <p class="desc" style="margin:2px 0 0;font-size:11.6px;" id="poolTotalsBar" title="Tổng lượng % hạn mức cộng dồn còn lại của toàn kho (tài khoản đang BẬT, không bị chặn): Tổng % Tuần / Trần % · Tổng % Giờ (5h) / Trần % (kèm % trung bình TB)"></p>
         </div>
         <div class="toolbar-tabs">
-          <button class="btn-primary" id="btnAddAccountDrawer" style="padding:5px 11px;font-size:12px;" onclick="toggleAddAccountDrawer()" title="Thêm tài khoản mới qua Google OAuth 1-Click, nạp Refresh Token hoặc quét Profile trình duyệt">
+          <div class="drawer-seg" role="tablist" aria-label="Chế độ xem danh sách tài khoản">
+            <button type="button" class="btn-tab active" id="tabAccountsActive" onclick="switchAccountViewTab('active')" title="Xem danh sách tài khoản đang hoạt động, dự phòng hoặc chờ mở Verify 1 lần">
+              <span>🟢 Hoạt động &amp; Dự phòng</span>
+              <span id="tabActivePoolCount" class="tab-pill ok">0</span>
+            </button>
+            <button type="button" class="btn-tab btn-tab-danger" id="tabAccountsBanned" onclick="switchAccountViewTab('banned403')" title="Quản lý tập trung các tài khoản bị hạn chế quyền / Ban (403 / ToS) — luôn giữ an toàn ở chế độ Tạm tắt, hỗ trợ kháng nghị &amp; ghi chú Family">
+              <span>🚫 Bị hạn chế / Ban (403)</span>
+              <span id="tabBanned403Count" class="tab-pill muted">0</span>
+            </button>
+          </div>
+          <button class="btn-primary" id="btnAddAccountDrawer" style="padding:5px 11px;font-size:12px;" onclick="toggleAddAccountDrawer()" title="Thêm tài khoản mới qua Google OAuth 1-Click, nạp Refresh Token (kể cả 403) hoặc quét Profile trình duyệt">
             <span>➕ Thêm tài khoản</span>
             <span id="addDrawerBadge" class="tab-pill warn" style="display:none;">0</span>
           </button>
           <button class="btn-danger" id="btnCleanup" style="display:none;padding:5px 10px;font-size:11.8px;" onclick="cleanupDrafts()">🧹 Dọn nháp (<span id="draftCount">0</span>)</button>
         </div>
+      </div>
+
+      <div id="tosRestrictedBanner" class="tos-alert-bar" role="alert"></div>
+      <div id="bannedTabInfoBar" class="banned-view-note">
+        <span>🛡️ <b>Kho quản lý tài khoản bị hạn chế / Ban (403):</b> Toàn bộ tài khoản trong tab này được bảo toàn vĩnh viễn ở trạng thái <b>Tạm tắt</b> (không bao giờ tự xoay vòng, không tự xóa). Bạn có thể gắn nhãn <b>Family / Ghi chú</b>, bấm <b>📨 Kháng nghị ↗</b> đúng Profile trình duyệt gốc, hoặc bấm <b>🔄</b> kiểm tra lại — khi được Google mở khóa sẽ tự động chuyển về tab <b>Hoạt động &amp; Dự phòng</b>.</span>
       </div>
 
       <div id="smartScanHint" class="smart-hint-bar">
@@ -693,7 +738,7 @@
             <button class="btn-primary" id="btnImport" onclick="importTokens()">📥 Nạp vào kho</button>
             <label style="font-size:12px;color:#cbd5e1;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
               <input type="checkbox" id="chkImportProOnly">
-              <span>Chỉ ép nạp riêng <b>PRO / ULTRA</b> (để trống để nạp theo các loại gói đang BẬT, kể cả <b>FREE / TRIAL</b>)</span>
+              <span>Chỉ ép nạp riêng <b>PRO / ULTRA</b> đang hoạt động (để trống để nạp đầy đủ theo gói đang BẬT và <b>tự động lưu cả tài khoản 403/Ban vào tab quản lý 403</b>)</span>
             </label>
           </div>
         </div>
@@ -772,6 +817,7 @@
     let latestGateActiveTitles = [];
     let latestGateCounts = { agents: 0, subs: 0 };
     let latestPendingTargetEmail = '';
+    let activeAccountViewTab = 'active';
     const autoResetCooldownMap = {};
 
     document.addEventListener('pointerdown', (ev) => {
@@ -918,18 +964,51 @@
       lastTbodySignature = '';
       refreshStatus();
     }
+    function isTosRestrictedRowJs(a) {
+      if (!a) return false;
+      return !!a.tos_blocked || a.quota_status === 'TosRestricted' || a.skip_reason === 'tos_restricted';
+    }
+    function isBanned403RowJs(a) {
+      if (!a) return false;
+      if (isTosRestrictedRowJs(a)) return true;
+      const isVerify = a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required';
+      if (isVerify) return false;
+      return !!a.is_forbidden || a.quota_status === 'Forbidden' || a.skip_reason === 'forbidden_or_tos';
+    }
+    function switchAccountViewTab(tab) {
+      activeAccountViewTab = (tab === 'banned403') ? 'banned403' : 'active';
+      const btnAct = document.getElementById('tabAccountsActive');
+      const btnBan = document.getElementById('tabAccountsBanned');
+      if (btnAct) btnAct.classList.toggle('active', activeAccountViewTab === 'active');
+      if (btnBan) btnBan.classList.toggle('active', activeAccountViewTab === 'banned403');
+      const infoBar = document.getElementById('bannedTabInfoBar');
+      if (infoBar) infoBar.classList.toggle('visible', activeAccountViewTab === 'banned403');
+      lastTbodySignature = '';
+      refreshStatus();
+    }
     function sortAccountRowsForDisplay(rows, pool, gemEmail, clEmail, isSplit, preferHighWk) {
-      if (!pool || !Array.isArray(rows) || rows.length <= 1) return rows;
+      if (!Array.isArray(rows) || rows.length <= 1) return rows;
+      if (!pool) {
+        const defCopy = rows.slice();
+        defCopy.sort((a, b) => {
+          if (!!a.is_active !== !!b.is_active) return a.is_active ? -1 : 1;
+          const tosA = isTosRestrictedRowJs(a), tosB = isTosRestrictedRowJs(b);
+          if (tosA !== tosB) return tosA ? 1 : -1;
+          return 0;
+        });
+        return defCopy;
+      }
       const copy = rows.slice();
       const isPinned = (a) => {
         const em = String(a.email || '').toLowerCase();
         if (a.is_active) return 2;
+        if (isTosRestrictedRowJs(a)) return 0;
         if (em && (em === gemEmail || (isSplit && em === clEmail))) return 1;
         return 0;
       };
       const metric = (a) => {
         const grp = canonicalTierGroupJs(a.tier);
-        const disabled = a.status === 'off' || !!a.is_forbidden || a.quota_status === 'Forbidden' || a.quota_status === 'VerifyRequired';
+        const disabled = a.status === 'off' || !!a.is_forbidden || isTosRestrictedRowJs(a) || a.quota_status === 'Forbidden' || a.quota_status === 'VerifyRequired';
         if (pool === 'claude') {
           const hasCl = !((grp === 'FREE' || grp === 'PLUS' || grp === 'TRIAL') && !a.has_claude_quota);
           if (disabled || !hasCl) return { ok: 0, p1: -1, p2: -1 };
@@ -944,6 +1023,9 @@
         return { ok: (wk > 0 && fh > 0) ? 2 : 1, p1: preferHighWk ? wk : fh, p2: preferHighWk ? fh : wk };
       };
       copy.sort((a, b) => {
+        if (!!a.is_active !== !!b.is_active) return a.is_active ? -1 : 1;
+        const tosA = isTosRestrictedRowJs(a), tosB = isTosRestrictedRowJs(b);
+        if (tosA !== tosB) return tosA ? 1 : -1;
         const pa = isPinned(a), pb = isPinned(b);
         if (pa !== pb) return pb - pa;
         const ma = metric(a), mb = metric(b);
@@ -1223,7 +1305,7 @@
     function renderFamilyBadgeHtml(acc, interactive) {
       if (!acc) return '';
       const tierNorm = (acc.tier || 'PRO').toUpperCase();
-      if (tierNorm === 'FREE') return '';
+      if (tierNorm === 'FREE' && !isBanned403RowJs(acc) && !acc.family_role && !acc.family_note) return '';
       const role = (acc.family_role || '').toLowerCase();
       const owner = acc.family_owner || '';
       const note = acc.family_note || '';
@@ -1856,7 +1938,21 @@
         const plusCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'PLUS').length;
         const freeCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'FREE').length;
         const trialCnt = list.filter(a => canonicalTierGroupJs(a.tier) === 'TRIAL').length;
-        const verifyCnt = list.filter(a => a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required').length;
+        const tosRows = list.filter(isTosRestrictedRowJs);
+        const tosCnt = tosRows.length;
+        const banned403Rows = list.filter(isBanned403RowJs);
+        const banned403Cnt = banned403Rows.length;
+        const activePoolCnt = Math.max(0, list.length - banned403Cnt);
+        const tabActCntEl = document.getElementById('tabActivePoolCount');
+        if (tabActCntEl) tabActCntEl.textContent = activePoolCnt;
+        const tabBanCntEl = document.getElementById('tabBanned403Count');
+        if (tabBanCntEl) {
+          tabBanCntEl.textContent = banned403Cnt;
+          tabBanCntEl.className = 'tab-pill ' + (banned403Cnt > 0 ? 'danger' : 'muted');
+        }
+        const infoBarEl = document.getElementById('bannedTabInfoBar');
+        if (infoBarEl) infoBarEl.classList.toggle('visible', activeAccountViewTab === 'banned403');
+        const verifyCnt = list.filter(a => !isTosRestrictedRowJs(a) && (a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required')).length;
         const isPaidProRow = a => canonicalTierGroupJs(a.tier) === 'PRO';
         const famOwnerCnt = list.filter(a => isPaidProRow(a) && (a.family_role || '').toLowerCase() === 'owner').length;
         const famMemberCnt = list.filter(a => isPaidProRow(a) && (a.family_role || '').toLowerCase() === 'member').length;
@@ -1905,11 +2001,23 @@
         }
         if (plusCnt > 0) tierParts.push(plusCnt + ' PLUS');
         if (verifyCnt > 0) tierParts.push(verifyCnt + ' Cần Verify');
+        if (tosCnt > 0) tierParts.push('🚫 ' + tosCnt + ' Khóa ToS');
         if (trialCnt > 0) tierParts.push(trialCnt + ' TRIAL');
         if (freeCnt > 0) tierParts.push(freeCnt + ' FREE');
-        const tierLabel = (ultraCnt === 0 && plusCnt === 0 && trialCnt === 0 && freeCnt === 0 && verifyCnt === 0)
+        const tierLabel = (ultraCnt === 0 && plusCnt === 0 && trialCnt === 0 && freeCnt === 0 && verifyCnt === 0 && tosCnt === 0)
           ? (list.length + ' Tài khoản PRO')
           : tierParts.join(' · ');
+        const tosBannerEl = document.getElementById('tosRestrictedBanner');
+        if (tosBannerEl) {
+          if (banned403Cnt > 0 && activeAccountViewTab !== 'banned403') {
+            const tosEmailTags = banned403Rows.map(x => '<b style="color:#f87171;">' + escAttr(x.email || '') + '</b>').join(', ');
+            tosBannerEl.innerHTML = '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;width:100%;"><div>🚫 <b>Đang có ' + banned403Cnt + ' tài khoản bị hạn chế / Ban (403)</b> được tách riêng an toàn (không xoay vòng): ' + tosEmailTags + '</div><button type="button" class="btn-danger" style="padding:4px 10px;font-size:11.5px;font-weight:700;" onclick="switchAccountViewTab(\'banned403\')">👉 Mở Tab Bị hạn chế / Ban (403)</button></div>';
+            tosBannerEl.classList.add('visible');
+          } else {
+            tosBannerEl.innerHTML = '';
+            tosBannerEl.classList.remove('visible');
+          }
+        }
         document.getElementById('summaryBadge').textContent = drafts.length > 0
           ? (tierLabel + ' · ' + drafts.length + ' Nháp')
           : tierLabel;
@@ -1923,8 +2031,12 @@
         const cfgSnap = effCfg;
         const pendingTargetLower = pendingTargetRaw.toLowerCase();
         syncTableSortHeaders();
-        const displayList = sortAccountRowsForDisplay(list, tableSortPool, gemStreamEmail, claudeStreamEmail, isSplitModeLive, cfgSnap.prefer_high_weekly !== false);
+        const tabFilteredList = activeAccountViewTab === 'banned403'
+          ? banned403Rows
+          : list.filter(a => !isBanned403RowJs(a));
+        const displayList = sortAccountRowsForDisplay(tabFilteredList, tableSortPool, gemStreamEmail, claudeStreamEmail, isSplitModeLive, cfgSnap.prefer_high_weekly !== false);
         const sig = JSON.stringify({
+          viewTab: activeAccountViewTab,
           busy: switchingBusy,
           st: rawState,
           pTarget: pendingTargetLower,
@@ -1947,14 +2059,14 @@
             a.claude_weekly_reset || '', a.claude_five_hour_reset || '',
             a.priority_hint || '', a.smart_score || 0,
             a.ai_credits_amount || 0, a.ai_credits_min_use || 50,
-            a.quota_status || '', a.skip_reason || '', !!a.has_claude_quota, !!a.is_forbidden,
+            a.quota_status || '', a.skip_reason || '', !!a.has_claude_quota, !!a.is_forbidden, !!a.tos_blocked, a.error_message || '',
             (healthMap[(a.email || '').toLowerCase()] || {}).status || ''
           ])
         });
         const hasEnabledTierBackup = !!(cfgSnap.auto_switch_enabled) && list.some(x => {
           if (x.is_active || x.status === 'off') return false;
           if (!isTierAllowedInCfgJs(x.tier, cfgSnap) || x.skip_reason === 'tier_disabled') return false;
-          if (x.is_forbidden || x.quota_status === 'VerifyRequired' || x.quota_status === 'Forbidden' || x.skip_reason === 'verify_required' || x.skip_reason === 'forbidden_or_tos') return false;
+          if (isTosRestrictedRowJs(x) || x.is_forbidden || x.quota_status === 'VerifyRequired' || x.quota_status === 'Forbidden' || x.skip_reason === 'verify_required' || x.skip_reason === 'forbidden_or_tos') return false;
           const xth = healthMap[(x.email || '').toLowerCase()] || {};
           return xth.status !== 'revoked';
         });
@@ -1966,7 +2078,12 @@
         if (sig !== lastTbodySignature && !switchingBusy && Date.now() >= pointerDownUntil) {
           lastTbodySignature = sig;
           if (displayList.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="8" style="color:#64748b;text-align:center;padding:18px;">Chưa có tài khoản nào trong kho.</td></tr>';
+            const emptyMsg = activeAccountViewTab === 'banned403'
+              ? '🎉 Không có tài khoản nào đang bị hạn chế / Ban (403).'
+              : (banned403Cnt > 0
+                  ? 'Chưa có tài khoản hoạt động ở tab này (đang có ' + banned403Cnt + ' tài khoản trong tab 🚫 Bị hạn chế / Ban 403).'
+                  : 'Chưa có tài khoản nào trong kho.');
+            tbody.innerHTML = '<tr><td colspan="8" style="color:#64748b;text-align:center;padding:18px;">' + emptyMsg + '</td></tr>';
           } else {
             tbody.innerHTML = displayList.map((a, idx) => {
               const safeEmail = (a.email || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '');
@@ -1978,8 +2095,10 @@
               const isFreeTier = tierGroupLabel === 'FREE';
               const isProTrial = tierGroupLabel === 'TRIAL';
               const isRowTierAllowed = isTierAllowedInCfgJs(tierNorm, cfgSnap) && (!canApplyServerConfig || a.skip_reason !== 'tier_disabled');
-              const isVerifyReq = a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required';
-              const isForbiddenOrTos = !isVerifyReq && (!!a.is_forbidden || a.quota_status === 'Forbidden' || a.skip_reason === 'forbidden_or_tos');
+              const isTosRestricted = isTosRestrictedRowJs(a);
+              const isVerifyReq = !isTosRestricted && (a.quota_status === 'VerifyRequired' || a.skip_reason === 'verify_required');
+              const isForbiddenOrTos = !isVerifyReq && (isTosRestricted || !!a.is_forbidden || a.quota_status === 'Forbidden' || a.skip_reason === 'forbidden_or_tos');
+              const tosReasonTip = escAttr(a.error_message || 'Tài khoản bị hạn chế quyền truy cập Google Antigravity do vi phạm Điều khoản Dịch vụ (TOS_VIOLATION) — không thể dùng Antigravity');
               const isRevoked = th.status === 'revoked';
               const rowEmailLower = (a.email || '').toLowerCase();
               const isGemStreamRow = rowEmailLower !== '' && rowEmailLower === gemStreamEmail;
@@ -2008,6 +2127,8 @@
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-danger" style="margin-left:3px;cursor:pointer;border:1px solid rgba(248,113,113,0.55);box-shadow:0 0 0 1px rgba(239,68,68,0.18);" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Nhấn để tự động mở đúng Profile trình duyệt gốc và xác thực lại OAuth cho ' + safeEmail + '">⚠️ Cần Re-OAuth ↗</span>';
               } else if (a.is_active && isVerifyReq) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-warn" style="margin-left:3px;" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
+              } else if (a.is_active && isTosRestricted) {
+                stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-danger" style="margin-left:3px;font-weight:800;" title="' + tosReasonTip + '">🚫 Khóa Antigravity (ToS)</span>';
               } else if (a.is_active && isForbiddenOrTos) {
                 stBadgeHtml = '<span class="badge badge-ok">⚡ Đang dùng</span> <span class="badge badge-danger" style="margin-left:3px;" title="Máy chủ Cloud Code từ chối truy cập 403 Forbidden / ToS">🚫 Bị chặn (403)</span>';
               } else if (a.is_active && !isRowTierAllowed && hasEnabledTierBackup) {
@@ -2049,10 +2170,14 @@
                 stBadgeHtml = '<span class="badge badge-muted">⏸️ Đã tắt gói ' + tierGroupLabel + '</span> <span class="badge badge-warn" style="margin-left:3px;" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
               } else if (isVerifyReq) {
                 stBadgeHtml = '<span class="badge badge-warn" title="Bấm nút Mở Verify để xác minh 1 lần trên đúng Profile trình duyệt gốc">🔐 Cần Verify</span>';
-              } else if (isForbiddenOrTos && a.status === 'off') {
-                stBadgeHtml = enablePillHtml + ' <span class="badge badge-danger" style="margin-left:3px;" title="Máy chủ Cloud Code trả về 403 Forbidden / ToS">🚫 Bị chặn (403)</span>';
+              } else if (isTosRestricted) {
+                const errNote = escAttr(a.error_message || 'Vi phạm Điều khoản Dịch vụ (TOS_VIOLATION)');
+                const famSub = a.family_note ? ('<div style="font-size:10.5px;color:#cbd5e1;margin-top:2px;">📝 ' + escAttr(a.family_note) + '</div>') : '';
+                stBadgeHtml = '<span class="badge badge-danger" style="background:rgba(239,68,68,0.22);color:#fecaca;border:1px solid rgba(248,113,113,0.68);font-weight:800;" title="' + tosReasonTip + '">🚫 Khóa Antigravity (ToS 403)</span><div style="font-size:10.6px;color:#fca5a5;margin-top:2px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + errNote + '">⏸️ Đã khóa xoay · ' + errNote + '</div>' + famSub;
               } else if (isForbiddenOrTos) {
-                stBadgeHtml = '<span class="badge badge-danger" title="Máy chủ Cloud Code trả về 403 Forbidden / ToS — không thể chuyển phiên vào tài khoản này">🚫 Bị chặn (403)</span>';
+                const errNote403 = escAttr(a.error_message || 'Cloud Code từ chối quyền truy cập (HTTP 403)');
+                const famSub403 = a.family_note ? ('<div style="font-size:10.5px;color:#cbd5e1;margin-top:2px;">📝 ' + escAttr(a.family_note) + '</div>') : '';
+                stBadgeHtml = '<span class="badge badge-danger" title="' + errNote403 + '">🚫 Bị chặn (403)</span><div style="font-size:10.6px;color:#fca5a5;margin-top:2px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + errNote403 + '">⏸️ Đã khóa xoay · ' + errNote403 + '</div>' + famSub403;
               } else if (a.status === 'off') {
                 stBadgeHtml = enablePillHtml;
               } else if (a.skip_reason === 'tier_disabled' && canApplyServerConfig) {
@@ -2132,8 +2257,10 @@
                     ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#ef4444,#dc2626);border-color:#ef4444;color:#fff;" onclick="reOAuthAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc để cấp lại quyền OAuth cho ' + safeEmail + '">🔑 Re-OAuth</button>'
                     : (isVerifyReq
                         ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.5px;background:linear-gradient(135deg,#f59e0b,#d97706);border-color:#f59e0b;color:#fff;" onclick="openVerifyAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc vào thẳng trang Verify của Google">🔐 Mở Verify</button>'
-                        : (isForbiddenOrTos
-                            ? '<button class="btn-secondary" disabled style="padding:4px 9px;font-size:11.5px;opacity:0.65;" title="Tài khoản bị chặn 403 Forbidden / ToS">🚫 Bị chặn</button>'
+                        : (isTosRestricted
+                            ? '<button class="btn-primary" style="padding:4px 9px;font-size:11.3px;background:linear-gradient(135deg,#dc2626,#991b1b);border-color:#f87171;color:#fff;" onclick="openAppealAccount(\'' + safeEmail + '\', this)" title="Mở trang Kháng nghị (Submit an appeal) của Google Antigravity trên đúng Profile trình duyệt gốc">📨 Kháng nghị ↗</button>'
+                            : (isForbiddenOrTos
+                                ? '<button class="btn-secondary" style="padding:4px 9px;font-size:11.3px;border-color:rgba(248,113,113,0.5);color:#fecaca;" onclick="openAppealAccount(\'' + safeEmail + '\', this)" title="Mở đúng Profile trình duyệt gốc để kiểm tra hoặc kháng nghị lỗi 403 cho ' + safeEmail + '">🌐 Mở kiểm tra ↗</button>'
                             : (a.status === 'off'
                                 ? '<button type="button" class="btn-success" style="padding:4px 9px;font-size:11.5px;" onclick="toggleAccount(\'' + safeEmail + '\', \'on\', this)" title="Bật lại tài khoản vào danh sách luân chuyển">▶️ Bật lại</button>'
                                 : (!isRowTierAllowed
@@ -2142,11 +2269,13 @@
                                         ? (splitGemSlotBtn + ' ' + splitClSlotBtn + splitBothBtn)
                                         : (a.is_active
                                             ? '<button class="btn-success" disabled style="padding:4px 9px;font-size:11.5px;">Đang dùng</button>'
-                                            : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>'))))))));
+                                            : '<button class="btn-primary" ' + (switchingBusy ? 'disabled' : '') + ' style="padding:4px 9px;font-size:11.5px;" onclick="switchAccount(\'' + safeEmail + '\', this)">⚡ Chuyển</button>')))))))));
               const splitClBtnOnActive = '';
-              const secondaryToggleBtn = isPrimaryReEnable
-                ? ''
-                : '<button type="button" class="' + toggleBtnClass + '" style="padding:4px 7px;font-size:11px;" title="' + toggleTip + '" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\', this)">' + toggleLabel + '</button>';
+              const secondaryToggleBtn = isForbiddenOrTos
+                ? '<button type="button" class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="openFamilyModal(\'' + safeEmail + '\')" title="Ghi chú Chủ Fam / Thành viên / Lý do khóa 403">📝 Ghi chú</button>'
+                : (isPrimaryReEnable
+                    ? ''
+                    : '<button type="button" class="' + toggleBtnClass + '" style="padding:4px 7px;font-size:11px;" title="' + toggleTip + '" onclick="toggleAccount(\'' + safeEmail + '\', \'' + nextStatus + '\', this)">' + toggleLabel + '</button>');
 
               const baseTierHtml = isUltraTier
                 ? '<span class="tier-badge tier-ultra" title="Google AI Ultra — Hạn mức cao cấp nhất">✦ ULTRA</span>'
@@ -2164,32 +2293,39 @@
                 : '🔐 Bấm &quot;Mở Verify&quot; để mở 100%';
               const gemCellHtml = isVerifyReq
                 ? '<span style="color:#fbbf24;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Đang chờ bấm Verify Google 1 lần trên trình duyệt">' + verifyActionMsg + '</span>'
-                : (isForbiddenOrTos
-                    ? '<span style="color:#f87171;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Máy chủ từ chối truy cập Cloud Code (403 Forbidden / ToS)">🚫 Không có quyền (403)</span>'
-                    : (isFreeWeeklyOnlyGeminiJs(a)
-                        ? renderFreeWeeklyOnlyQuotaBar(a.weekly_fraction, a.weekly_reset, safeEmail, a.status)
-                        : renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status)));
+                : (isTosRestricted
+                    ? '<span style="color:#f87171;font-size:11.5px;font-weight:800;white-space:nowrap;" title="' + tosReasonTip + '">🚫 Hạn chế ToS (Khóa Antigravity)</span>'
+                    : (isForbiddenOrTos
+                        ? '<span style="color:#f87171;font-size:11.5px;font-weight:600;white-space:nowrap;" title="Máy chủ từ chối truy cập Cloud Code (403 Forbidden)">🚫 Không có quyền (403)</span>'
+                        : (isFreeWeeklyOnlyGeminiJs(a)
+                            ? renderFreeWeeklyOnlyQuotaBar(a.weekly_fraction, a.weekly_reset, safeEmail, a.status)
+                            : renderDualQuotaBar(a.weekly_fraction, a.five_hour_fraction, a.weekly_reset, a.five_hour_reset, safeEmail, a.status))));
               const claudeCellHtml = isVerifyReq
                 ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;">Chờ mở khóa Verify</span>'
-                : (isForbiddenOrTos
-                    ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;">Bị chặn 403</span>'
-                    : ((isFreeTier && !a.has_claude_quota)
+                : (isTosRestricted
+                    ? '<span style="color:#fca5a5;font-size:11.3px;font-weight:700;white-space:nowrap;" title="' + tosReasonTip + '">🚫 Không dùng được AGY</span>'
+                    : (isForbiddenOrTos
+                        ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;">Bị chặn 403</span>'
+                        : ((isFreeTier && !a.has_claude_quota)
                         ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Free không được cấp hạn mức Claude·GPT">Không hỗ trợ (Free)</span>'
                         : ((isPlusTier && !a.has_claude_quota)
                             ? '<span style="color:#64748b;font-size:11.5px;white-space:nowrap;" title="Gói Google AI Plus không được cấp hạn mức Claude·GPT">Không hỗ trợ (Plus)</span>'
                             : ((isProTrial && !a.has_claude_quota)
                                 ? '<span style="color:#94a3b8;font-size:11.5px;white-space:nowrap;" title="Gói Pro Trial / Jio bị khóa dòng model Claude·GPT">Không hỗ trợ (Trial)</span>'
-                                : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status)))));
+                                    : renderDualQuotaBar(a.claude_weekly_fraction ?? 1, a.claude_five_hour_fraction ?? 1, a.claude_weekly_reset, a.claude_five_hour_reset, safeEmail, a.status))))));
               const gemTdHtml = isGemStreamRow
                 ? '<td class="stream-gem-live" title="Luồng Gemini đang chạy trên tài khoản này"><span class="stream-tag gem">▶ Luồng Gemini</span>' + gemCellHtml + '</td>'
                 : '<td>' + gemCellHtml + '</td>';
               const clTdHtml = isClStreamRow
                 ? '<td class="stream-cl-live" title="Luồng Claude·GPT đang chạy trên tài khoản này"><span class="stream-tag cl">▶ Luồng Claude·GPT</span>' + claudeCellHtml + '</td>'
                 : '<td>' + claudeCellHtml + '</td>';
-              const rowClass = a.is_active ? 'active-row' : ((isSplitModeLive && isClStreamRow) ? 'claude-stream-row' : ((a.status === 'off' || !isRowTierAllowed) ? 'disabled-row' : ''));
+              const rowClass = (isTosRestricted || isForbiddenOrTos)
+                ? 'tos-restricted-row'
+                : (a.is_active ? 'active-row' : ((isSplitModeLive && isClStreamRow) ? 'claude-stream-row' : ((a.status === 'off' || !isRowTierAllowed) ? 'disabled-row' : '')));
+              const emailTitle = isTosRestricted ? (safeEmail + ' — ' + tosReasonTip) : safeEmail;
               return '<tr class="' + rowClass + '">' +
-                '<td style="color:#64748b;font-weight:700;white-space:nowrap;width:24px;">' + (idx + 1) + '</td>' +
-                '<td class="col-email" style="font-weight:600;white-space:nowrap;" title="' + safeEmail + '">' + safeEmail + '</td>' +
+                '<td class="col-idx" style="color:#64748b;font-weight:700;white-space:nowrap;width:24px;">' + (idx + 1) + '</td>' +
+                '<td class="col-email" style="font-weight:600;white-space:nowrap;" title="' + emailTitle + '">' + safeEmail + '</td>' +
                 '<td style="white-space:nowrap;width:86px;">' + tierHtml + '</td>' +
                 gemTdHtml +
                 clTdHtml +
@@ -2200,8 +2336,7 @@
                     swBtn +
                     splitClBtnOnActive +
                     secondaryToggleBtn +
-                    '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota">🔄</button>' +
-                    '<button class="btn-danger" style="padding:4px 7px;font-size:11px;" onclick="deleteAccount(\'' + safeEmail + '\')" title="Xoá">🗑️</button>' +
+                    '<button class="btn-secondary" style="padding:4px 7px;font-size:11px;" onclick="refreshQuota(\'' + safeEmail + '\')" title="Cập nhật Quota / Kiểm tra lại trạng thái mở khóa">🔄</button>' +
                   '</div>' +
                 '</td></tr>';
             }).join('');
@@ -2321,6 +2456,42 @@
           syncSwitchTileVisuals();
           refreshStatus();
         }
+      }
+    }
+
+    async function openAppealAccount(email, btnEl) {
+      if (!email) return;
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '⏳ Đang mở...';
+      }
+      showToast('📨 Đang mở trang Kháng nghị (Appeal) của Google Antigravity cho ' + email + '...', false);
+      try {
+        const res = await fetch('/api/switcher/open-verify', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ email })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('❌ ' + (data.error || 'Không thể mở trang kháng nghị'), true);
+          return;
+        }
+        if (data.already_verified) {
+          showToast('✅ Tài khoản ' + email + ' đã được Google khôi phục quyền truy cập Antigravity!', false);
+        } else {
+          const where = data.matched_profile
+            ? (data.browser_name + ' · ' + data.profile_dir)
+            : 'trình duyệt mặc định';
+          showToast('📨 Đã mở trang Kháng nghị Antigravity cho ' + email + ' trên ' + where + '!', false);
+        }
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = '📨 Kháng nghị ↗';
+        }
+        lastTbodySignature = '';
+        refreshStatus();
       }
     }
 
@@ -2539,6 +2710,8 @@
         manualRefreshSawActive = false;
         showToast('⚡ Đang cập nhật song song toàn bộ tài khoản...', false);
         ensureFastPoll();
+      } else if (data.tos_blocked || data.quota_status === 'TosRestricted') {
+        showToast('🚫 Tài khoản ' + email + ' đã bị hạn chế quyền Google Antigravity (ToS Restricted — đã đẩy xuống cuối bảng)!', true);
       } else if (data.quota_status === 'VerifyRequired') {
         showToast('🔄 Đã cập nhật gói (' + (data.tier || 'PRO') + ') & link Verify mới cho ' + email, false);
       } else if (data.is_forbidden) {
@@ -2864,8 +3037,8 @@
             btnLabel = '🔄 Check lại';
           }
         } else if (c.verdict === 'skipped_forbidden') {
-          statusHtml = '<span style="color:#f87171;font-size:12px;">🚫 ' + (c.note || '403 Không hỗ trợ — Đã bỏ qua') + '</span>';
-          btnLabel = '🔄 Check lại';
+          statusHtml = '<span style="color:#f87171;font-size:12px;">🚫 ' + (c.note || '403 Bị hạn chế — bấm để lưu vào Tab Bị hạn chế / Ban (403)') + '</span>';
+          btnLabel = '📥 Lưu vào Tab 403';
         }
 
         const rowDim = isCandSkippedNow(c) ? ' class="disabled-row"' : '';

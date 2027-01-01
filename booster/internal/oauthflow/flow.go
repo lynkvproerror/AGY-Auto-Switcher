@@ -50,14 +50,16 @@ type Config struct {
 
 // AuthorizedAccount contains verified OAuth credentials and identity.
 type AuthorizedAccount struct {
-	Email        string    `json:"email"`
-	DisplayName  string    `json:"display_name,omitempty"`
-	Tier         string    `json:"tier,omitempty"`
-	AccessToken  string    `json:"access_token"`
-	RefreshToken string    `json:"refresh_token"`
-	IDToken      string    `json:"id_token,omitempty"`
-	ExpiresIn    int64     `json:"expires_in"`
-	Expiry       time.Time `json:"expiry"`
+	Email         string    `json:"email"`
+	DisplayName   string    `json:"display_name,omitempty"`
+	Tier          string    `json:"tier,omitempty"`
+	ProjectID     string    `json:"project_id,omitempty"`
+	InitialStatus string    `json:"initial_status,omitempty"`
+	AccessToken   string    `json:"access_token"`
+	RefreshToken  string    `json:"refresh_token"`
+	IDToken       string    `json:"id_token,omitempty"`
+	ExpiresIn     int64     `json:"expires_in"`
+	Expiry        time.Time `json:"expiry"`
 }
 
 // PendingSession describes an active local OAuth callback session.
@@ -941,7 +943,12 @@ func (m *Manager) BatchImportWithOptions(ctx context.Context, rawInput string, p
 					return
 				}
 				if detail != "" {
-					acc.Tier = detail
+					if strings.HasSuffix(strings.ToLower(detail), "|off") {
+						acc.Tier = strings.TrimSpace(detail[:len(detail)-len("|off")])
+						acc.InitialStatus = "off"
+					} else {
+						acc.Tier = detail
+					}
 				}
 			}
 

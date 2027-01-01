@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -260,5 +261,101 @@ func TestFamilyRolePersistenceAndPreservationAcrossRefresh(t *testing.T) {
 	}
 	if ov.Accounts[0].FamilyRole != "member" || ov.Accounts[0].FamilyOwner != "owner.fam@example.com" {
 		t.Fatalf("expected Inspect summary to expose family_role and family_owner, got %+v", ov.Accounts[0])
+	}
+}
+
+func TestMultiStore_MetadataCache(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), "antigravity")
+	mgr := vault.NewMultiStore([]string{storeDir})
+	for _, em := range []string{"a@example.com", "b@example.com", "c@example.com"} {
+		if err := mgr.SaveAuthenticatedAccount(vault.AccountInput{
+			Email:        em,
+			AccessToken:  "ya29." + em,
+			RefreshToken: "1//rt_" + em,
+			ExpiresIn:    3600,
+			Expiry:       time.Now().Add(time.Hour),
+			Tier:         "PRO",
+			Status:       "on",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Prime cache via both read APIs
+	creds1, err := mgr.ListAccountCredentials()
+	if err != nil || len(creds1) != 3 {
+		t.Fatalf("ListAccountCredentials: len=%d err=%v", len(creds1), err)
+	}
+	ov1, err := mgr.Inspect()
+	if err != nil || len(ov1.Accounts) != 3 {
+		t.Fatalf("Inspect: len=%d err=%v", len(ov1.Accounts), err)
+	}
+	readsAfterPrime := mgr.CacheDiskReadCount()
+	if readsAfterPrime == 0 {
+		t.Fatal("expected initial cache population to perform disk reads")
+	}
+
+	// Repeated calls with unchanged metadata must incur zero additional os.ReadFile calls
+	for i := 0; i < 5; i++ {
+		if credsN, err := mgr.ListAccountCredentials(); err != nil || len(credsN) != 3 {
+			t.Fatalf("ListAccountCredentials iter %d: len=%d err=%v", i, len(credsN), err)
+		}
+		if ovN, err := mgr.Inspect(); err != nil || len(ovN.Accounts) != 3 {
+			t.Fatalf("Inspect iter %d: len=%d err=%v", i, len(ovN.Accounts), err)
+		}
+	}
+	if got := mgr.CacheDiskReadCount(); got != readsAfterPrime {
+		t.Fatalf("expected 0 extra disk reads on cache hits, before=%d after=%d", readsAfterPrime, got)
+	}
+
+	// Store mutation must invalidate cache immediately even within the same filesystem timestamp tick
+	if err := mgr.SetAccountStatus("a@example.com", "off"); err != nil {
+		t.Fatal(err)
+	}
+	ovAfterOff, err := mgr.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovAfterOff.Accounts[0].Email != "a@example.com" || ovAfterOff.Accounts[0].Status != "off" {
+		t.Fatalf("expected immediate status=off after mutation, got %+v", ovAfterOff.Accounts[0])
+	}
+
+	// External disk edit must be picked up immediately via size/mtime change
+	bPath := filepath.Join(storeDir, "b@example.com.json")
+	rawB, err := os.ReadFile(bPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedB := strings.Replace(string(rawB), `"PRO"`, `"ULTRA"`, 1)
+	if err := os.WriteFile(bPath, []byte(updatedB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(bPath, future, future)
+
+	ovExt, err := mgr.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundB bool
+	for _, a := range ovExt.Accounts {
+		if a.Email == "b@example.com" {
+			foundB = true
+			if a.Tier != "ULTRA" {
+				t.Fatalf("expected external edit tier=ULTRA, got %q", a.Tier)
+			}
+		}
+	}
+	if !foundB {
+		t.Fatal("b@example.com missing after external edit")
+	}
+
+	// External deletion must evict stale cache entry immediately
+	if err := os.Remove(filepath.Join(storeDir, "c@example.com.json")); err != nil {
+		t.Fatal(err)
+	}
+	ovDel, err := mgr.Inspect()
+	if err != nil || len(ovDel.Accounts) != 2 {
+		t.Fatalf("expected 2 accounts after external delete, got len=%d err=%v", len(ovDel.Accounts), err)
 	}
 }

@@ -1,10 +1,12 @@
 package autostart_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"as-oauth-booster/internal/autostart"
 )
@@ -89,5 +91,85 @@ func TestManager_EnableDisableUnicodeAndRepair(t *testing.T) {
 	}
 	if _, statErr := os.Stat(vbsPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected VBS file to be deleted, statErr=%v", statErr)
+	}
+}
+
+func TestManager_StatusNeverBlocksOnSlowTaskRunner(t *testing.T) {
+	tmp := t.TempDir()
+	startupDir := filepath.Join(tmp, "Startup")
+	exePath := filepath.Join(tmp, "AGY-OAuth-Booster.exe")
+	if err := os.WriteFile(exePath, []byte("MZ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+
+	mgr := autostart.NewManager(autostart.Config{
+		StartupDir:         startupDir,
+		ExePath:            exePath,
+		WorkDir:            tmp,
+		Args:               []string{"--production"},
+		SyncScheduledTasks: true,
+		TaskStampPath:      filepath.Join(tmp, "logs", "autostart_tasks.sha256"),
+		Port:               18990,
+		TaskRunner: func(_ []string) error {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil
+		},
+	})
+
+	go func() {
+		_, err := mgr.EnsureEnabled()
+		done <- err
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("EnsureEnabled never invoked TaskRunner")
+	}
+
+	start := time.Now()
+	stCh := make(chan autostart.Status, 1)
+	go func() {
+		stCh <- mgr.Status()
+	}()
+	select {
+	case st := <-stCh:
+		if !st.Enabled {
+			t.Fatalf("expected VBS to be enabled while task runner is still running, got %+v", st)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("Manager.Status() was too slow (%v) while TaskRunner blocked", elapsed)
+		}
+	case <-time.After(250 * time.Millisecond):
+		close(release)
+		t.Fatal("Manager.Status() DEADLOCKED waiting on blocked TaskRunner (m.mu held across schtasks!)")
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("EnsureEnabled failed after releasing runner: %v", err)
+	}
+}
+
+func TestRunSystemTaskWithTimeout(t *testing.T) {
+	start := time.Now()
+	err := autostart.RunSystemTaskExeWithTimeout("cmd.exe", []string{"/c", "ping -n 6 127.0.0.1 >nul"}, 200*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error when child command exceeds deadline")
+	}
+	if !errors.Is(err, autostart.ErrTaskRunnerTimeout) {
+		t.Fatalf("expected ErrTaskRunnerTimeout, got: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected timed-out child command to be killed promptly, took %v", elapsed)
 	}
 }

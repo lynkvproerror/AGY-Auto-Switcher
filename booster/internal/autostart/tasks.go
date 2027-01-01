@@ -213,36 +213,36 @@ func containsFlagArg(args []string, flagName string) bool {
 	return false
 }
 
-func (m *Manager) expectedTaskStampLocked() string {
+func expectedTaskStamp(snap taskSnapshot) string {
 	h := sha256.New()
-	_, _ = h.Write([]byte(BuildLogonTaskXML(m.exePath, m.workDir, m.args, true)))
-	_, _ = h.Write([]byte(BuildWatchdogTaskXML(m.exePath, m.workDir, m.port, true)))
+	_, _ = h.Write([]byte(BuildLogonTaskXML(snap.exePath, snap.workDir, snap.args, true)))
+	_, _ = h.Write([]byte(BuildWatchdogTaskXML(snap.exePath, snap.workDir, snap.port, true)))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (m *Manager) scheduledTasksHealthyLocked() bool {
-	if !m.syncTasks || m.taskRunner == nil {
+func scheduledTasksHealthyWithSnapshot(snap taskSnapshot) bool {
+	if !snap.syncTasks || snap.taskRunner == nil {
 		return true
 	}
-	wantStamp := m.expectedTaskStampLocked()
-	if m.taskStampPath != "" {
-		raw, err := os.ReadFile(m.taskStampPath)
+	wantStamp := expectedTaskStamp(snap)
+	if snap.taskStampPath != "" {
+		raw, err := os.ReadFile(snap.taskStampPath)
 		if err != nil || strings.TrimSpace(string(raw)) != wantStamp {
 			return false
 		}
 	} else {
 		return false
 	}
-	if err := m.taskRunner([]string{"/Query", "/TN", DefaultLogonTaskName}); err != nil {
+	if err := snap.taskRunner([]string{"/Query", "/TN", DefaultLogonTaskName}); err != nil {
 		return false
 	}
-	if err := m.taskRunner([]string{"/Query", "/TN", DefaultWatchdogTaskName}); err != nil {
+	if err := snap.taskRunner([]string{"/Query", "/TN", DefaultWatchdogTaskName}); err != nil {
 		return false
 	}
 	return true
 }
 
-func (m *Manager) registerOneTaskLocked(taskName string, buildXML func(highest bool) string) error {
+func registerOneTaskWithSnapshot(snap taskSnapshot, taskName string, buildXML func(highest bool) string) error {
 	writeAndCreate := func(highest bool) error {
 		xmlBytes := EncodeUTF16LEWithBOM(buildXML(highest))
 		f, err := os.CreateTemp("", "agy-task-*.xml")
@@ -259,7 +259,7 @@ func (m *Manager) registerOneTaskLocked(taskName string, buildXML func(highest b
 		if cErr != nil {
 			return cErr
 		}
-		return m.taskRunner([]string{"/Create", "/TN", taskName, "/XML", tmpPath, "/F"})
+		return snap.taskRunner([]string{"/Create", "/TN", taskName, "/XML", tmpPath, "/F"})
 	}
 	if err := writeAndCreate(true); err == nil {
 		return nil
@@ -267,34 +267,34 @@ func (m *Manager) registerOneTaskLocked(taskName string, buildXML func(highest b
 	return writeAndCreate(false)
 }
 
-func (m *Manager) registerScheduledTasksLocked() error {
-	if !m.syncTasks || m.taskRunner == nil {
+func registerScheduledTasksWithSnapshot(snap taskSnapshot) error {
+	if !snap.syncTasks || snap.taskRunner == nil {
 		return nil
 	}
-	if err := m.registerOneTaskLocked(DefaultLogonTaskName, func(highest bool) string {
-		return BuildLogonTaskXML(m.exePath, m.workDir, m.args, highest)
+	if err := registerOneTaskWithSnapshot(snap, DefaultLogonTaskName, func(highest bool) string {
+		return BuildLogonTaskXML(snap.exePath, snap.workDir, snap.args, highest)
 	}); err != nil {
 		return err
 	}
-	if err := m.registerOneTaskLocked(DefaultWatchdogTaskName, func(highest bool) string {
-		return BuildWatchdogTaskXML(m.exePath, m.workDir, m.port, highest)
+	if err := registerOneTaskWithSnapshot(snap, DefaultWatchdogTaskName, func(highest bool) string {
+		return BuildWatchdogTaskXML(snap.exePath, snap.workDir, snap.port, highest)
 	}); err != nil {
 		return err
 	}
-	if m.taskStampPath != "" {
-		_ = os.MkdirAll(filepath.Dir(m.taskStampPath), 0o755)
-		_ = os.WriteFile(m.taskStampPath, []byte(m.expectedTaskStampLocked()+"\r\n"), 0o644)
+	if snap.taskStampPath != "" {
+		_ = os.MkdirAll(filepath.Dir(snap.taskStampPath), 0o755)
+		_ = os.WriteFile(snap.taskStampPath, []byte(expectedTaskStamp(snap)+"\r\n"), 0o644)
 	}
 	return nil
 }
 
-func (m *Manager) removeScheduledTasksLocked() {
-	if !m.syncTasks || m.taskRunner == nil {
+func removeScheduledTasksWithSnapshot(snap taskSnapshot) {
+	if !snap.syncTasks || snap.taskRunner == nil {
 		return
 	}
-	_ = m.taskRunner([]string{"/Delete", "/TN", DefaultLogonTaskName, "/F"})
-	_ = m.taskRunner([]string{"/Delete", "/TN", DefaultWatchdogTaskName, "/F"})
-	if m.taskStampPath != "" {
-		_ = os.Remove(m.taskStampPath)
+	_ = snap.taskRunner([]string{"/Delete", "/TN", DefaultLogonTaskName, "/F"})
+	_ = snap.taskRunner([]string{"/Delete", "/TN", DefaultWatchdogTaskName, "/F"})
+	if snap.taskStampPath != "" {
+		_ = os.Remove(snap.taskStampPath)
 	}
 }

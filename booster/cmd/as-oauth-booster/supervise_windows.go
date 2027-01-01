@@ -4,6 +4,9 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -37,12 +40,20 @@ const (
 	defaultWatchdogDeadConfirms    = 2
 	defaultWatchdogMinBackoff      = 400 * time.Millisecond
 	defaultWedgedTCPProbeThreshold = 85 // ~30s total wedged-socket tolerance at 350ms probes
-	defaultWedgedHTTPProbeEvery    = 8  // probe HTTP /api/status every ~2.8s while checking kernel mutex every 350ms
-	defaultWedgedHTTPMaxFailures   = 10 // ~28s sustained HTTP /api/status hang triggers automatic wedged-daemon recycle
+	defaultWedgedHTTPProbeEvery    = 8                // probe HTTP /api/status every ~2.8s while checking kernel mutex every 350ms
+	defaultWedgedHTTPMaxFailures   = 10               // ~28s sustained HTTP /api/status hang triggers automatic wedged-daemon recycle
+	defaultStartupGracePeriod      = 60 * time.Second // absorb slow cold-start econnrefused before counting wedged streak
+	defaultWedgedRecycleBaseWait   = 45 * time.Second // minimum cooldown between consecutive wedged kills (scales up to 180s)
+	defaultWedgedRecycleMaxWait    = 180 * time.Second
+	tcpTableOwnerPIDListener       = 3 // TCP_TABLE_OWNER_PID_LISTENER
+	mibTCPStateListen              = 2 // MIB_TCP_STATE_LISTEN
+	afInet                         = 2
+	errInsufficientBufferWin32     = 122
 )
 
 var (
 	kernel32Wd                     = syscall.NewLazyDLL("kernel32.dll")
+	iphlpapiWd                     = syscall.NewLazyDLL("iphlpapi.dll")
 	procCreateToolhelp32SnapshotWd = kernel32Wd.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstWWd          = kernel32Wd.NewProc("Process32FirstW")
 	procProcess32NextWWd           = kernel32Wd.NewProc("Process32NextW")
@@ -50,7 +61,22 @@ var (
 	procTerminateProcessWd         = kernel32Wd.NewProc("TerminateProcess")
 	procWaitForSingleObjectWd      = kernel32Wd.NewProc("WaitForSingleObject")
 	procCloseHandleWd              = kernel32Wd.NewProc("CloseHandle")
+	procGetExtendedTcpTableWd      = iphlpapiWd.NewProc("GetExtendedTcpTable")
 )
+
+type probeResult struct {
+	OK         bool
+	Reason     string
+	StatusCode int
+	Err        string
+}
+
+type statusProbeEnvelope struct {
+	StatusMeta *struct {
+		Stale          bool `json:"stale"`
+		StaleUnhealthy bool `json:"stale_unhealthy"`
+	} `json:"status_meta"`
+}
 
 type wdProcessEntry32W struct {
 	Size            uint32
@@ -135,8 +161,12 @@ func shouldRunWedgedHTTPProbe(probeTick int) bool {
 }
 
 func probeLocalDaemonHTTP(port int, timeout time.Duration) bool {
+	return probeLocalDaemonHTTPDetailed(port, timeout).OK
+}
+
+func probeLocalDaemonHTTPDetailed(port int, timeout time.Duration) probeResult {
 	if port <= 0 {
-		return true
+		return probeResult{OK: true, Reason: "ok"}
 	}
 	tr := &http.Transport{DisableKeepAlives: true}
 	defer tr.CloseIdleConnections()
@@ -146,11 +176,176 @@ func probeLocalDaemonHTTP(port int, timeout time.Duration) bool {
 	}
 	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status", port))
 	if err != nil {
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return probeResult{OK: false, Reason: "timeout", Err: err.Error()}
+		}
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "refused") || strings.Contains(errLower, "connectex") {
+			return probeResult{OK: false, Reason: "econnrefused", Err: err.Error()}
+		}
+		return probeResult{OK: false, Reason: "io_error", Err: err.Error()}
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return probeResult{OK: false, Reason: "http_5xx", StatusCode: resp.StatusCode}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return probeResult{OK: false, Reason: "http_4xx", StatusCode: resp.StatusCode}
+	}
+	var env statusProbeEnvelope
+	if json.Unmarshal(body, &env) == nil && env.StatusMeta != nil && env.StatusMeta.StaleUnhealthy {
+		return probeResult{OK: false, Reason: "status_stale", StatusCode: resp.StatusCode}
+	}
+	return probeResult{OK: true, Reason: "ok", StatusCode: resp.StatusCode}
+}
+
+func shouldCountWedgedFailure(reason string, uptime time.Duration, grace time.Duration) bool {
+	if reason == "econnrefused" && uptime < grace {
 		return false
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	return true
+}
+
+func shouldAllowWedgedRecycle(now time.Time, lastRecycleAt time.Time, consecutiveKills int) bool {
+	if lastRecycleAt.IsZero() {
+		return true
+	}
+	wait := defaultWedgedRecycleBaseWait
+	for i := 1; i < consecutiveKills && wait < defaultWedgedRecycleMaxWait; i++ {
+		wait *= 2
+		if wait > defaultWedgedRecycleMaxWait {
+			wait = defaultWedgedRecycleMaxWait
+		}
+	}
+	return now.Sub(lastRecycleAt) >= wait
+}
+
+func captureHangDiagnostics(port int, logsDir string, reason string) string {
+	if port <= 0 || strings.TrimSpace(logsDir) == "" {
+		return ""
+	}
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/debug/goroutines", port))
+	var dump []byte
+	var dumpNote string
+	if err == nil {
+		dump, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		dumpNote = fmt.Sprintf("http=%d bytes=%d", resp.StatusCode, len(dump))
+	} else {
+		dumpNote = "capture_err=" + err.Error()
+	}
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		return ""
+	}
+	ts := time.Now().Format("20060102_150405.000")
+	outPath := filepath.Join(logsDir, fmt.Sprintf("daemon_hang_%s.txt", ts))
+	header := fmt.Sprintf("timestamp=%s port=%d reason=%s %s\n---\n", time.Now().Format(time.RFC3339Nano), port, reason, dumpNote)
+	content := append([]byte(header), dump...)
+	if err := os.WriteFile(outPath, content, 0o644); err != nil {
+		return ""
+	}
+	return outPath
+}
+
+func findListeningPIDsOnPort(port int) ([]uint32, error) {
+	if port <= 0 {
+		return nil, nil
+	}
+	var size uint32
+	ret, _, _ := procGetExtendedTcpTableWd.Call(
+		0,
+		uintptr(unsafe.Pointer(&size)),
+		0,
+		uintptr(afInet),
+		uintptr(tcpTableOwnerPIDListener),
+		0,
+	)
+	if ret != 0 && ret != errInsufficientBufferWin32 {
+		return nil, fmt.Errorf("GetExtendedTcpTable size query failed: %d", ret)
+	}
+	if size < 4 {
+		return nil, nil
+	}
+	buf := make([]byte, size+64)
+	size = uint32(len(buf))
+	ret, _, _ = procGetExtendedTcpTableWd.Call(
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&size)),
+		0,
+		uintptr(afInet),
+		uintptr(tcpTableOwnerPIDListener),
+		0,
+	)
+	if ret != 0 {
+		return nil, fmt.Errorf("GetExtendedTcpTable failed: %d", ret)
+	}
+	// MIB_TCPTABLE_OWNER_PID: DWORD dwNumEntries followed by 24-byte MIB_TCPROW_OWNER_PID rows.
+	count := binary.LittleEndian.Uint32(buf[0:4])
+	var pids []uint32
+	seen := map[uint32]bool{}
+	for i := uint32(0); i < count; i++ {
+		off := 4 + int(i)*24
+		if off+24 > len(buf) {
+			break
+		}
+		state := binary.LittleEndian.Uint32(buf[off : off+4])
+		if state != mibTCPStateListen {
+			continue
+		}
+		// Local port is stored in network byte order in the low 16 bits of dwLocalPort (offset +8).
+		localPort := binary.BigEndian.Uint16(buf[off+8 : off+10])
+		if int(localPort) != port {
+			continue
+		}
+		pid := binary.LittleEndian.Uint32(buf[off+20 : off+24])
+		if pid != 0 && !seen[pid] {
+			seen[pid] = true
+			pids = append(pids, pid)
+		}
+	}
+	return pids, nil
+}
+
+func terminatePIDs(pids []uint32, selfPID uint32) int {
+	killed := 0
+	for _, pid := range pids {
+		if pid == 0 || pid == selfPID {
+			continue
+		}
+		hProc, _, _ := procOpenProcessWd.Call(processTerminateWd|processSyncWd, 0, uintptr(pid))
+		if hProc == 0 {
+			continue
+		}
+		ok, _, _ := procTerminateProcessWd.Call(hProc, 1)
+		if ok != 0 {
+			_, _, _ = procWaitForSingleObjectWd.Call(hProc, 1500)
+			killed++
+		}
+		_, _, _ = procCloseHandleWd.Call(hProc)
+	}
+	return killed
+}
+
+func terminateWedgedDaemonByPortOrPeers(port int, selfExe string, selfPID uint32) (int, string) {
+	if pids, err := findListeningPIDsOnPort(port); err == nil && len(pids) > 0 {
+		var targets []uint32
+		for _, p := range pids {
+			if p != 0 && p != selfPID {
+				targets = append(targets, p)
+			}
+		}
+		if len(targets) > 0 {
+			killed := terminatePIDs(targets, selfPID)
+			return killed, fmt.Sprintf("port_owner=%v", targets)
+		}
+	}
+	killed := terminateWedgedPeerProcesses(selfExe, selfPID)
+	return killed, "fallback_exe_name"
 }
 
 func terminateWedgedPeerProcesses(selfExe string, selfPID uint32) int {
@@ -319,6 +514,9 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 	selfPID := uint32(os.Getpid())
 	httpUnreachableStreak := 0
 	probeTick := 0
+	mutexFirstSeenAt := time.Now()
+	var lastRecycleAt time.Time
+	consecutiveWedgedKills := 0
 	res := watchdog.Run(ctx, watchdog.Config{
 		Interval:     defaultWatchdogPollInterval,
 		DeadConfirms: defaultWatchdogDeadConfirms,
@@ -329,20 +527,44 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 			if !idlegate.SingletonMutexExists(daemonMutex) {
 				httpUnreachableStreak = 0
 				probeTick = 0
+				mutexFirstSeenAt = time.Time{}
 				return false
+			}
+			now := time.Now()
+			if mutexFirstSeenAt.IsZero() {
+				mutexFirstSeenAt = now
 			}
 			if port > 0 {
 				probeTick++
 				if shouldRunWedgedHTTPProbe(probeTick) {
-					if probeLocalDaemonHTTP(port, 4500*time.Millisecond) {
+					pr := probeLocalDaemonHTTPDetailed(port, 4500*time.Millisecond)
+					if pr.OK {
 						httpUnreachableStreak = 0
+						if !lastRecycleAt.IsZero() && now.Sub(lastRecycleAt) > 120*time.Second {
+							consecutiveWedgedKills = 0
+						}
+						return true
+					}
+					uptime := now.Sub(mutexFirstSeenAt)
+					if !shouldCountWedgedFailure(pr.Reason, uptime, defaultStartupGracePeriod) {
+						lg.Logf("startup grace active (%s on port %d, uptime=%v) -> deferring wedged streak", pr.Reason, port, uptime.Round(time.Second))
 						return true
 					}
 					httpUnreachableStreak++
+					if httpUnreachableStreak == 3 || httpUnreachableStreak == defaultWedgedHTTPMaxFailures {
+						lg.Logf("HTTP probe failure streak=%d/%d on port %d reason=%s status=%d err=%q", httpUnreachableStreak, defaultWedgedHTTPMaxFailures, port, pr.Reason, pr.StatusCode, pr.Err)
+					}
 					if httpUnreachableStreak >= defaultWedgedHTTPMaxFailures {
-						killed := terminateWedgedPeerProcesses(selfExe, selfPID)
-						lg.Logf("daemon mutex held but HTTP http://127.0.0.1:%d/api/status hung for %d probes -> terminated %d wedged process(es)", port, httpUnreachableStreak, killed)
+						if !shouldAllowWedgedRecycle(now, lastRecycleAt, consecutiveWedgedKills+1) {
+							return true
+						}
+						dumpPath := captureHangDiagnostics(port, logsDir, pr.Reason)
+						killed, scope := terminateWedgedDaemonByPortOrPeers(port, selfExe, selfPID)
+						lastRecycleAt = now
+						consecutiveWedgedKills++
+						lg.Logf("daemon mutex held but HTTP http://127.0.0.1:%d/api/status hung for %d probes (reason=%s scope=%s dump=%q) -> terminated %d wedged process(es)", port, httpUnreachableStreak, pr.Reason, scope, dumpPath, killed)
 						httpUnreachableStreak = 0
+						mutexFirstSeenAt = time.Time{}
 						return false
 					}
 				}
@@ -353,6 +575,7 @@ func runWatchdogMode(selfExe, repoRoot string, port int) {
 		Launch: func() error {
 			httpUnreachableStreak = 0
 			probeTick = 0
+			mutexFirstSeenAt = time.Now()
 			pid, lErr := spawnDetached(selfExe, daemonRelaunchArgs(repoRoot, port), repoRoot)
 			if lErr == nil {
 				lg.Logf("daemon relaunched pid=%d", pid)

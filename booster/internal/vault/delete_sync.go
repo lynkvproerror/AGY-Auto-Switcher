@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +42,24 @@ func (m *MultiStore) DeleteAccountEverywhere(email string) (DeleteResult, error)
 	return res, nil
 }
 
+// isMissingFromAtLeastOneStore verifies under m.mu that the canonical <email>.json file genuinely does not exist
+// (os.IsNotExist) in at least one configured store directory, preventing false deletions on transient Windows file locks.
+func (m *MultiStore) isMissingFromAtLeastOneStore(email string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	fname, err := sanitizeEmailFilename(strings.ToLower(strings.TrimSpace(email)))
+	if err != nil {
+		return false
+	}
+	for _, dir := range m.storeDirs {
+		if _, statErr := os.Stat(filepath.Join(dir, fname)); os.IsNotExist(statErr) {
+			return true
+		}
+	}
+	return false
+}
+
 // DeleteSyncTracker detects when an authenticated account present in all mirrored stores
 // is deleted from one store (e.g., via Pro GUI) and removes the remaining copies everywhere.
 type DeleteSyncTracker struct {
@@ -61,38 +78,60 @@ func NewDeleteSyncTracker(store *MultiStore) *DeleteSyncTracker {
 	return t
 }
 
-func (t *DeleteSyncTracker) snapshotCounts() (map[string]int, int) {
+func (t *DeleteSyncTracker) snapshotCounts() (map[string]int, map[string]bool, int) {
 	t.store.mu.Lock()
-	dirs := append([]string(nil), t.store.storeDirs...)
-	t.store.mu.Unlock()
+	defer t.store.mu.Unlock()
 
+	dirs := append([]string(nil), t.store.storeDirs...)
 	counts := map[string]int{}
+	skippedFiles := map[string]bool{}
+	validDirs := 0
+
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			continue
-		}
-		seenInDir := map[string]bool{}
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+			// If a store directory itself hasn't been created yet (NotExist), count it as an empty store;
+			// if os.ReadDir failed due to transient I/O or lock contention, abort this snapshot tick cleanly.
+			if os.IsNotExist(err) {
+				validDirs++
 				continue
 			}
-			raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
+			return nil, nil, 0
+		}
+		validDirs++
+		seenInDir := map[string]bool{}
+		for _, ent := range entries {
+			name := ent.Name()
+			if ent.IsDir() || isTemporaryStoreFilename(name) || !strings.HasSuffix(strings.ToLower(name), ".json") {
+				continue
+			}
+			fullPath := filepath.Join(dir, name)
+			raw, readErr := os.ReadFile(fullPath)
 			if readErr != nil {
+				// Only treat confirmed os.IsNotExist as a real deletion; any sharing violation or transient I/O
+				// error means the file is still present/in-flight and MUST NOT be counted as deleted.
+				if !os.IsNotExist(readErr) {
+					skippedFiles[strings.ToLower(name)] = true
+				}
 				continue
 			}
 			em, _, _, _, hasRT := extractRefreshTokenFromRaw(raw)
-			if em != "" && hasRT && !seenInDir[em] {
+			if em == "" || !hasRT {
+				// File exists on disk (not deleted), even if temporarily unreadable/unparseable.
+				skippedFiles[strings.ToLower(name)] = true
+				continue
+			}
+			if !seenInDir[em] {
 				seenInDir[em] = true
 				counts[em]++
 			}
 		}
 	}
-	return counts, len(dirs)
+	return counts, skippedFiles, validDirs
 }
 
 func (t *DeleteSyncTracker) initBaseline() {
-	counts, totalDirs := t.snapshotCounts()
+	counts, _, totalDirs := t.snapshotCounts()
 	if totalDirs < 2 {
 		return
 	}
@@ -113,41 +152,13 @@ func (t *DeleteSyncTracker) MarkDeleted(email string) {
 	t.mu.Unlock()
 }
 
-// SyncStep checks for deletions across mirrored stores and propagates them everywhere.
+// SyncStep reconciles configured stores additively so missing mirrors heal forward and NEVER deletes authenticated accounts.
 func (t *DeleteSyncTracker) SyncStep() []string {
-	counts, totalDirs := t.snapshotCounts()
-	if totalDirs < 2 {
+	if t == nil || t.store == nil {
 		return nil
 	}
-
-	var toDelete []string
-	t.mu.Lock()
-	for em := range t.mirrored {
-		c := counts[em]
-		if c == 0 {
-			delete(t.mirrored, em)
-			continue
-		}
-		if c < totalDirs {
-			toDelete = append(toDelete, em)
-			delete(t.mirrored, em)
-		}
-	}
-	for em, c := range counts {
-		if c == totalDirs {
-			t.mirrored[em] = true
-		}
-	}
-	t.mu.Unlock()
-
-	sort.Strings(toDelete)
-	var propagated []string
-	for _, em := range toDelete {
-		if _, err := t.store.DeleteAccountEverywhere(em); err == nil {
-			propagated = append(propagated, em)
-		}
-	}
-	return propagated
+	_, _ = t.store.SyncExistingAccountsAcrossStores()
+	return nil
 }
 
 // Run periodically propagates external cross-store deletions until ctx is cancelled.

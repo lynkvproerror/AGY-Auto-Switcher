@@ -73,10 +73,12 @@ type EngineStatus struct {
 	RefreshTotal     int           `json:"refresh_total,omitempty"`
 	LastError        string        `json:"last_error,omitempty"`
 	LastSwitchedAt   time.Time     `json:"last_switched_at,omitempty"`
-	Config           Config        `json:"config"`
-	Accounts         []Candidate   `json:"accounts"`
-	PoolTotals       PoolTotals    `json:"pool_totals"`
-	Events           []SwitchEvent `json:"events"`
+	Config              Config        `json:"config"`
+	Accounts            []Candidate   `json:"accounts"`
+	TosRestrictedCount  int           `json:"tos_restricted_count,omitempty"`
+	TosRestrictedEmails []string      `json:"tos_restricted_emails,omitempty"`
+	PoolTotals          PoolTotals    `json:"pool_totals"`
+	Events              []SwitchEvent `json:"events"`
 }
 
 // EngineDeps wires external dependencies into the Pure-Go Switcher Engine (allowing full unit-test injection).
@@ -592,6 +594,14 @@ func (e *Engine) StatusAndActiveSummaryBounded(maxSummaryWait time.Duration) (En
 		views = e.splitAccountViews(creds, e.deps.Quotas.Snapshot(), healthSnap, activeEmail, cfg, activeModelPool)
 	}
 
+	var tosEmails []string
+	for _, v := range views {
+		if IsTosRestrictedCandidate(v) {
+			tosEmails = append(tosEmails, v.Email)
+		}
+	}
+	sort.Strings(tosEmails)
+
 	pActive, pStats := e.proxyTelemetrySnapshot()
 	e.stateMu.RLock()
 	st := EngineStatus{
@@ -604,17 +614,19 @@ func (e *Engine) StatusAndActiveSummaryBounded(maxSummaryWait time.Duration) (En
 		DeferredWinCredPending: e.pendingWinCredCommit,
 		ProxyStats:             pStats,
 		ActiveEmail:            activeEmail,
-		ActiveModelLabel: activeModelLabel,
-		ActiveModelPool:  activeModelPool,
-		EffectivePool:    effectivePool,
-		RefreshDone:      e.refreshDone,
-		RefreshTotal:     e.refreshTotal,
-		LastError:        e.lastErr,
-		LastSwitchedAt:   e.lastSwitchedAt,
-		Config:           cfg,
-		Accounts:         views,
-		PoolTotals:       ComputePoolTotals(views),
-		Events:           append([]SwitchEvent(nil), e.events...),
+		ActiveModelLabel:       activeModelLabel,
+		ActiveModelPool:        activeModelPool,
+		EffectivePool:          effectivePool,
+		RefreshDone:            e.refreshDone,
+		RefreshTotal:           e.refreshTotal,
+		LastError:              e.lastErr,
+		LastSwitchedAt:         e.lastSwitchedAt,
+		Config:                 cfg,
+		Accounts:               views,
+		TosRestrictedCount:     len(tosEmails),
+		TosRestrictedEmails:    tosEmails,
+		PoolTotals:             ComputePoolTotals(views),
+		Events:                 append([]SwitchEvent(nil), e.events...),
 	}
 	e.stateMu.RUnlock()
 	return st, sum
@@ -1364,6 +1376,64 @@ func (e *Engine) EvacuateIfActiveDisabled(ctx context.Context, disabledEmail str
 		return false, "", err
 	}
 	res, err := e.executePreparedSwitchLocked(ctx, target, cred, "auto", "disabled_evacuation")
+	if err != nil {
+		return false, "", err
+	}
+	return true, res.ToEmail, nil
+}
+
+// EvacuateIfActiveTosRestricted clears any pinned reference to restrictedEmail and, if restrictedEmail is currently
+// active in Antigravity (or occupying the split Claude·GPT slot), safely evacuates the session onto a healthy backup.
+func (e *Engine) EvacuateIfActiveTosRestricted(ctx context.Context, restrictedEmail string) (bool, string, error) {
+	target := strings.ToLower(strings.TrimSpace(restrictedEmail))
+	if e == nil || target == "" {
+		return false, "", nil
+	}
+	_, _ = e.EvacuateSplitClaudeSlotIfInvalid(ctx, "tos_restricted")
+	if !e.autoMu.TryLock() {
+		return false, "", nil
+	}
+	defer e.autoMu.Unlock()
+
+	e.stateMu.Lock()
+	if strings.EqualFold(e.pinnedEmail, target) {
+		e.pinnedEmail = ""
+		e.pinnedBySwitcher = false
+	}
+	e.stateMu.Unlock()
+
+	activeEmail, _ := e.currentActiveContext()
+	if activeEmail == "" || !strings.EqualFold(activeEmail, target) {
+		return false, "", nil
+	}
+
+	if e.deps.IdleGate != nil && e.deps.HotSwapLS == nil {
+		gst := e.deps.IdleGate.Status()
+		if gst.Enabled && gst.GateLocked {
+			e.setState(StateWaitingIdle, fmt.Sprintf("🚫 %s bị hạn chế ToS Antigravity — đang sơ tán sang tài khoản khỏe mạnh...", target), "")
+			waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _ = e.deps.IdleGate.WaitUntilIdle(waitCtx)
+			cancel()
+		}
+	} else if !e.canUsePerStepProxy(ctx) {
+		if err := e.waitLiveRPCTurnBoundary(ctx, "tos_restricted_evacuation", false); err != nil {
+			return false, "", err
+		}
+	}
+
+	e.switchMu.Lock()
+	defer e.switchMu.Unlock()
+
+	curActive, curPool := e.currentActiveContext()
+	if curActive != "" && !strings.EqualFold(curActive, target) {
+		return false, curActive, nil
+	}
+	cred, err := e.selectAndPrepareCandidate(ctx, target, curPool)
+	if err != nil {
+		e.setState(StateIdle, fmt.Sprintf("🚫 %s bị hạn chế ToS nhưng chưa có tài khoản khỏe mạnh thay thế", target), err.Error())
+		return false, "", err
+	}
+	res, err := e.executePreparedSwitchLocked(ctx, target, cred, "auto", "tos_restricted_evacuation")
 	if err != nil {
 		return false, "", err
 	}
@@ -2339,6 +2409,9 @@ func (e *Engine) RefreshQuotas(ctx context.Context, email string) (int, error) {
 			if q.Tier != "" {
 				e.syncAccountTierToStore(cred, q)
 			}
+			if q.IsForbidden || q.TosBlocked {
+				_, _ = e.EvacuateSplitClaudeSlotIfInvalid(ctx, "quota_refresh_forbidden")
+			}
 			return 0, err
 		}
 		e.syncAccountTierToStore(cred, q)
@@ -2527,6 +2600,7 @@ func (e *Engine) executeParallelRefreshBatch(
 		e.deps.Health.PruneCredentials(pruneCreds)
 	}
 	_ = e.deps.Quotas.SaveToDisk()
+	_, _ = e.EvacuateSplitClaudeSlotIfInvalid(ctx, "batch_refresh")
 	return updated, nil
 }
 
@@ -3818,6 +3892,15 @@ func (e *Engine) Run(ctx context.Context) {
 					manualGrace := e.lastSwitchMode == "manual" && !e.lastSwitchedAt.IsZero() && time.Since(e.lastSwitchedAt) < 15*time.Second
 					wasPaidInSession := e.observedPaidInSession[emNorm]
 					e.stateMu.RUnlock()
+					if qOK && !manualGrace && (actQ.TosBlocked || strings.EqualFold(strings.TrimSpace(actQ.Status), "TosRestricted")) {
+						tosCopy := sum.Email
+						go func(em string) {
+							evCtx, cancelEv := context.WithTimeout(ctx, 25*time.Minute)
+							defer cancelEv()
+							_, _, _ = e.EvacuateIfActiveTosRestricted(evCtx, em)
+						}(tosCopy)
+						continue
+					}
 					if livePaid != "" {
 						e.stateMu.Lock()
 						e.observedPaidInSession[emNorm] = true
@@ -4153,6 +4236,17 @@ func (e *Engine) VerifyAndHydrateImportedAccount(ctx context.Context, acc oauthf
 			return false, "Gói " + CanonicalTierGroup(q.Tier) + " đang TẮT — đã tự động bỏ qua", nil
 		}
 	} else {
+		isBanned403 := errors.Is(qErr, ErrQuotaForbidden) && q.Status != "VerifyRequired"
+		if isBanned403 {
+			tierNorm := strings.ToUpper(strings.TrimSpace(q.Tier))
+			if tierNorm == "" {
+				tierNorm = "PRO"
+				q.Tier = "PRO"
+			}
+			e.deps.Quotas.Set(q)
+			_ = e.deps.Quotas.SaveToDisk()
+			return true, tierNorm + "|off", nil
+		}
 		hasResolvedTier := (qErr == nil || errors.Is(qErr, ErrQuotaForbidden)) && strings.TrimSpace(q.Tier) != ""
 		if hasResolvedTier && e.deps.Config != nil && !e.deps.Config.Get().IsTierEnabled(q.Tier) {
 			e.deps.Quotas.Delete(acc.Email)
@@ -4164,8 +4258,6 @@ func (e *Engine) VerifyAndHydrateImportedAccount(ctx context.Context, acc oauthf
 				_ = e.deps.Quotas.SaveToDisk()
 				return true, q.Tier, nil
 			}
-			e.deps.Quotas.Delete(acc.Email)
-			return false, "403 Không có quyền truy cập Cloud Code — đã tự động bỏ qua", nil
 		}
 	}
 
@@ -4831,6 +4923,10 @@ func inferPoolFromRequestModel(modelID string, fallbackPool string) string {
 // recordProxyStepFailure applies quota / health bookkeeping for a failed proxy step (401 revoked token,
 // 429 exhausted pool window, 403 forbidden, 404 unsupported model) on failedNorm for effectivePool.
 func (e *Engine) recordProxyStepFailure(failedNorm string, statusCode int, effectivePool string, reqModelID string) {
+	e.recordProxyStepFailureWithReason(failedNorm, statusCode, "", effectivePool, reqModelID)
+}
+
+func (e *Engine) recordProxyStepFailureWithReason(failedNorm string, statusCode int, baseReason string, effectivePool string, reqModelID string) {
 	if statusCode == http.StatusUnauthorized && e.deps.Health != nil && failedNorm != "" {
 		e.deps.Health.RecordOutcome(failedNorm, time.Now(), true, &oauthflow.TokenRefreshError{
 			Revoked: true,
@@ -4872,17 +4968,40 @@ func (e *Engine) recordProxyStepFailure(failedNorm string, statusCode int, effec
 		}(failedNorm)
 	}
 	if statusCode == http.StatusForbidden && e.deps.Quotas != nil && failedNorm != "" {
+		isTos := strings.EqualFold(strings.TrimSpace(baseReason), "tos_403")
+		stLabel := "forbidden"
+		valURL := ""
+		errMsg := ""
+		if isTos {
+			stLabel = "TosRestricted"
+			valURL = defaultAntigravityAppealURL
+			errMsg = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."
+		}
 		if prevQ, okQ := e.deps.Quotas.Get(failedNorm); okQ {
 			prevQ.IsForbidden = true
-			prevQ.Status = "forbidden"
+			if isTos || prevQ.TosBlocked {
+				prevQ.TosBlocked = true
+				prevQ.Status = "TosRestricted"
+				if prevQ.ValidationURL == "" {
+					prevQ.ValidationURL = defaultAntigravityAppealURL
+				}
+				if prevQ.ErrorMessage == "" {
+					prevQ.ErrorMessage = errMsg
+				}
+			} else {
+				prevQ.Status = stLabel
+			}
 			prevQ.LastUpdated = time.Now().UTC()
 			e.deps.Quotas.Set(prevQ)
 		} else {
 			e.deps.Quotas.Set(AccountQuota{
-				Email:       failedNorm,
-				IsForbidden: true,
-				Status:      "forbidden",
-				LastUpdated: time.Now().UTC(),
+				Email:         failedNorm,
+				IsForbidden:   true,
+				TosBlocked:    isTos,
+				Status:        stLabel,
+				ErrorMessage:  errMsg,
+				ValidationURL: valURL,
+				LastUpdated:   time.Now().UTC(),
 			})
 		}
 		go func(em string) {
@@ -4905,9 +5024,9 @@ func (e *Engine) handleProxyStepFailover(ctx context.Context, failedEmail string
 	_, activePool := e.currentActiveContext()
 	effectivePool := inferPoolFromRequestModel(reqModelID, activePool)
 	if !strings.HasSuffix(baseReason, "_threshold") && !strings.HasPrefix(baseReason, "pre_gen_") && !strings.HasPrefix(baseReason, "split_") {
-		// ONLY real upstream HTTP responses (e.g. quota_429, credits_2008, forbidden_403, model_404, auth_unauthorized)
+		// ONLY real upstream HTTP responses (e.g. quota_429, credits_2008, forbidden_403, tos_403, model_404, auth_unauthorized)
 		// update quota/health bookkeeping; local pre-gen / split / burst-threshold rejections MUST NEVER wipe remaining quota to 0%!
-		e.recordProxyStepFailure(failedNorm, statusCode, effectivePool, reqModelID)
+		e.recordProxyStepFailureWithReason(failedNorm, statusCode, baseReason, effectivePool, reqModelID)
 	}
 	selectPool := effectivePool
 	if e.deps.Config != nil {

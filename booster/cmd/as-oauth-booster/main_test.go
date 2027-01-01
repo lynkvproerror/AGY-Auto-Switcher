@@ -528,3 +528,45 @@ func TestDispatchAutoSwitchToggleEvacuation_Uses25MinuteDeadlineAndCancelsWithPa
 	})
 }
 
+func TestResolveRuntimeStores_Port18990AlwaysUsesCanonicalProductionStore(t *testing.T) {
+	t.Setenv("AS_DATA_DIR", "")
+	repoRoot := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoRoot, "go.mod"), []byte("module demo\n"), 0o644)
+	prodDir := filepath.Join(repoRoot, "accounts_store", "antigravity")
+	sandboxDir := filepath.Join(repoRoot, "sandbox_runtime", "antigravity_store")
+	_ = os.MkdirAll(prodDir, 0o755)
+	_ = os.MkdirAll(sandboxDir, 0o755)
+
+	// Direct launch of AGY-OAuth-Booster.exe without --production flag (e.g. double-click or --elevated-relaunch on port 18990)
+	// MUST isolate to the single canonical production store and NEVER attach leftover sandbox_runtime!
+	gotDirect := resolveRuntimeStores(repoRoot, false, 18990)
+	if len(gotDirect) != 1 {
+		t.Fatalf("expected port 18990 direct launch to resolve strictly 1 production store (ignoring sandbox_runtime), got %d: %v", len(gotDirect), gotDirect)
+	}
+	wantProd, _ := filepath.Abs(prodDir)
+	if !strings.EqualFold(gotDirect[0], wantProd) {
+		t.Fatalf("expected %s, got %s", wantProd, gotDirect[0])
+	}
+
+	// Non-18990 custom dev/test port without --production still allows DiscoverDefaultStores (sandbox_runtime mirror)
+	gotCustomPort := resolveRuntimeStores(repoRoot, false, 18999)
+	if len(gotCustomPort) != 2 {
+		t.Fatalf("expected custom dev port 18999 without --production to include sandbox_runtime mirror (2 stores), got %d: %v", len(gotCustomPort), gotCustomPort)
+	}
+
+	// Verify buildAuthorizedStoreInput preserves InitialStatus ("off") and ProjectID for imported 403 accounts
+	inp := buildAuthorizedStoreInput(oauthflow.AuthorizedAccount{
+		Email:         "banned403@gmail.com",
+		AccessToken:   "ya29.ban",
+		RefreshToken:  "1//rt_ban",
+		Tier:          "PRO",
+		ProjectID:     "aicode-consumers",
+		InitialStatus: "off",
+		ExpiresIn:     3600,
+	})
+	if inp.Status != "off" || inp.ProjectID != "aicode-consumers" || inp.Tier != "PRO" {
+		t.Fatalf("expected buildAuthorizedStoreInput to preserve Status='off' ProjectID='aicode-consumers', got %+v", inp)
+	}
+}
+
+

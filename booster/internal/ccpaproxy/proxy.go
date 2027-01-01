@@ -740,6 +740,17 @@ func isInsufficientAICreditsErrorPayload(statusCode int, body []byte) bool {
 	return strings.Contains(up, `"ERROR_NUMBER"`) && strings.Contains(up, `"2008"`) && strings.Contains(up, "CREDITS")
 }
 
+func isTosViolationErrorPayload(statusCode int, body []byte) bool {
+	if statusCode != http.StatusForbidden || len(body) == 0 {
+		return false
+	}
+	up := strings.ToUpper(string(body))
+	return strings.Contains(up, "TOS_VIOLATION") ||
+		strings.Contains(up, "VIOLATION OF TERMS OF SERVICE") ||
+		strings.Contains(up, "ACCESS TO GOOGLE ANTIGRAVITY HAS BEEN RESTRICTED") ||
+		strings.Contains(up, "ANTIGRAVITY.GOOGLE.COM/APPEAL")
+}
+
 func peekResponseBody(resp *http.Response, maxBytes int64) []byte {
 	if resp == nil || resp.Body == nil || maxBytes <= 0 {
 		return nil
@@ -991,9 +1002,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			} else {
+				var errSample []byte
 				isCredits2008 := false
 				if upResp.StatusCode == http.StatusBadRequest || upResp.StatusCode == http.StatusPaymentRequired || upResp.StatusCode == http.StatusForbidden || upResp.StatusCode == http.StatusTooManyRequests {
-					errSample := peekResponseBody(upResp, 16*1024)
+					errSample = peekResponseBody(upResp, 16*1024)
 					isCredits2008 = isInsufficientAICreditsErrorPayload(upResp.StatusCode, errSample)
 				}
 				if isCredits2008 && !curTarget.SuppressAICredits && !retriedSuppressCreditsSameAcc {
@@ -1018,7 +1030,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						failStatus = http.StatusTooManyRequests
 						failReason = withModelReason("credits_2008")
 					} else if upResp.StatusCode == http.StatusForbidden {
-						failReason = withModelReason("forbidden_403")
+						if isTosViolationErrorPayload(upResp.StatusCode, errSample) {
+							failReason = withModelReason("tos_403")
+						} else {
+							failReason = withModelReason("forbidden_403")
+						}
 					} else if upResp.StatusCode == http.StatusNotFound {
 						failReason = withModelReason("model_404")
 					}

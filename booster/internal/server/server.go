@@ -1,15 +1,19 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,7 +34,17 @@ var embeddedUI embed.FS
 
 // defaultAsyncEvacuationTimeout matches Engine.Run's 25-minute turn-boundary budget so
 // user-triggered tier disables, Ultra promotions, and account-off evacuations do not abort early.
-const defaultAsyncEvacuationTimeout = 25 * time.Minute
+const (
+	defaultAsyncEvacuationTimeout = 25 * time.Minute
+	defaultStatusWaitBudget       = 1800 * time.Millisecond
+	defaultStatusUnhealthyStale   = 20 * time.Second
+	maxGoroutineDumpBytes         = 1 << 20
+)
+
+type cachedStatusSnapshot struct {
+	payload map[string]any
+	builtAt time.Time
+}
 
 // BrowserOpener opens a URL in the user's browser or frameless app window.
 type BrowserOpener func(url string) error
@@ -55,6 +69,60 @@ type Server struct {
 	creditsQuerier    func() *idlegate.UserQuotaCreditsSummary
 	restartHandler    func()
 	openBrowser       BrowserOpener
+
+	creditsFlightMu      sync.Mutex
+	creditsInFlight      *creditsFlight
+	systrayFlightMu      sync.Mutex
+	systrayInFlight      *systrayFlight
+	statusFlightMu       sync.Mutex
+	statusInFlight       *statusFlight
+	lastStatusSnapshot   atomic.Pointer[cachedStatusSnapshot]
+	statusWaitBudget     time.Duration
+	statusUnhealthyStale time.Duration
+	statusExtraProbe     func()
+}
+
+type creditsFlight struct {
+	done chan struct{}
+	res  *idlegate.UserQuotaCreditsSummary
+}
+
+type systrayFlight struct {
+	done chan struct{}
+	res  systray.Status
+}
+
+type statusFlight struct {
+	done chan struct{}
+	res  statusBuildResult
+}
+
+type statusBuildResult struct {
+	code    int
+	rawJSON []byte
+	payload map[string]any
+	err     error
+}
+
+// SetStatusWaitBudget overrides the synchronous /api/status wait budget before serving a stale cached snapshot.
+func (s *Server) SetStatusWaitBudget(d time.Duration) {
+	s.statusFlightMu.Lock()
+	s.statusWaitBudget = d
+	s.statusFlightMu.Unlock()
+}
+
+// SetStatusUnhealthyStaleAfter overrides how old a stale snapshot must be before status_meta.stale_unhealthy flips true.
+func (s *Server) SetStatusUnhealthyStaleAfter(d time.Duration) {
+	s.statusFlightMu.Lock()
+	s.statusUnhealthyStale = d
+	s.statusFlightMu.Unlock()
+}
+
+// SetStatusExtraProbeForTest injects an optional hook into /api/status snapshot building for resilience tests.
+func (s *Server) SetStatusExtraProbeForTest(fn func()) {
+	s.statusFlightMu.Lock()
+	s.statusExtraProbe = fn
+	s.statusFlightMu.Unlock()
 }
 
 // New constructs an AGY Auto Switcher HTTP server.
@@ -128,6 +196,114 @@ func (s *Server) SetRestartHandler(fn func()) {
 	s.restartHandler = fn
 }
 
+func encodeJSONBytes(payload any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, raw []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) queryCreditsBoundedCoalesced(fn func() *idlegate.UserQuotaCreditsSummary, maxWait time.Duration) *idlegate.UserQuotaCreditsSummary {
+	if fn == nil {
+		return nil
+	}
+	if maxWait <= 0 {
+		return fn()
+	}
+	s.creditsFlightMu.Lock()
+	flight := s.creditsInFlight
+	if flight == nil {
+		flight = &creditsFlight{done: make(chan struct{})}
+		s.creditsInFlight = flight
+		go func(f *creditsFlight) {
+			defer func() {
+				s.creditsFlightMu.Lock()
+				if s.creditsInFlight == f {
+					s.creditsInFlight = nil
+				}
+				s.creditsFlightMu.Unlock()
+				close(f.done)
+			}()
+			f.res = fn()
+		}(flight)
+	}
+	s.creditsFlightMu.Unlock()
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-flight.done:
+		return flight.res
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (s *Server) querySystrayStatusBoundedCoalesced(ctrl systray.Controller, maxWait time.Duration) *systray.Status {
+	if ctrl == nil {
+		return nil
+	}
+	if maxWait <= 0 {
+		st := ctrl.Status()
+		return &st
+	}
+	s.systrayFlightMu.Lock()
+	flight := s.systrayInFlight
+	if flight == nil {
+		flight = &systrayFlight{done: make(chan struct{})}
+		s.systrayInFlight = flight
+		go func(f *systrayFlight) {
+			defer func() {
+				s.systrayFlightMu.Lock()
+				if s.systrayInFlight == f {
+					s.systrayInFlight = nil
+				}
+				s.systrayFlightMu.Unlock()
+				close(f.done)
+			}()
+			f.res = ctrl.Status()
+		}(flight)
+	}
+	s.systrayFlightMu.Unlock()
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-flight.done:
+		cp := flight.res
+		return &cp
+	case <-timer.C:
+		fallback := systray.Status{Supported: true, Running: true}
+		return &fallback
+	}
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func cloneMapShallow(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src)+1)
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 func queryCreditsBounded(fn func() *idlegate.UserQuotaCreditsSummary, maxWait time.Duration) *idlegate.UserQuotaCreditsSummary {
 	if fn == nil {
 		return nil
@@ -157,10 +333,12 @@ func querySystrayStatusBounded(ctrl systray.Controller, maxWait time.Duration) *
 	go func() {
 		ch <- ctrl.Status()
 	}()
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
 	select {
 	case st := <-ch:
 		return &st
-	case <-time.After(maxWait):
+	case <-timer.C:
 		fallback := systray.Status{Supported: true, Running: true}
 		return &fallback
 	}
@@ -313,11 +491,29 @@ func (s *Server) Handler() http.Handler {
 		}()
 	})
 
-	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/debug/goroutines", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !isLoopbackRemoteAddr(r.RemoteAddr) {
+			http.Error(w, "forbidden: loopback only", http.StatusForbidden)
+			return
+		}
+		buf := make([]byte, maxGoroutineDumpBytes)
+		n := runtime.Stack(buf, true)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf[:n])
+	})
+
+	buildStatusPayload := func() statusBuildResult {
+		s.statusFlightMu.Lock()
+		extraProbe := s.statusExtraProbe
+		s.statusFlightMu.Unlock()
+		if extraProbe != nil {
+			extraProbe()
+		}
 		overview, err := s.store.Inspect()
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
+			return statusBuildResult{code: http.StatusInternalServerError, err: err}
 		}
 		pending, lastAcc, lastErr := s.flow.CurrentStatus()
 		var lastSummary any
@@ -349,10 +545,10 @@ func (s *Server) Handler() http.Handler {
 			if effSum != nil && strings.TrimSpace(effSum.Email) != "" {
 				creditsStatus = effSum
 			} else if !swSt.DeferredWinCredPending && s.creditsQuerier != nil {
-				creditsStatus = queryCreditsBounded(s.creditsQuerier, 350*time.Millisecond)
+				creditsStatus = s.queryCreditsBoundedCoalesced(s.creditsQuerier, 350*time.Millisecond)
 			}
 		} else if s.creditsQuerier != nil {
-			creditsStatus = queryCreditsBounded(s.creditsQuerier, 450*time.Millisecond)
+			creditsStatus = s.queryCreditsBoundedCoalesced(s.creditsQuerier, 450*time.Millisecond)
 		}
 		var browserScanStatus *browserscan.ScanSummary
 		var familySyncStatus *browserscan.FamilySyncSummary
@@ -376,8 +572,8 @@ func (s *Server) Handler() http.Handler {
 			aSt := s.autostartMgr.Status()
 			autostartInfo = &aSt
 		}
-		systrayInfo := querySystrayStatusBounded(s.systrayCtrl, 350*time.Millisecond)
-		writeJSON(w, http.StatusOK, map[string]any{
+		systrayInfo := s.querySystrayStatusBoundedCoalesced(s.systrayCtrl, 350*time.Millisecond)
+		payload := map[string]any{
 			"store_dirs":      overview.StoreDirs,
 			"accounts":        overview.Accounts,
 			"unauth_drafts":   overview.UnauthDrafts,
@@ -394,7 +590,92 @@ func (s *Server) Handler() http.Handler {
 			"ui_sync":         uiSyncInfo,
 			"autostart":       autostartInfo,
 			"systray":         systrayInfo,
-		})
+		}
+		return statusBuildResult{code: http.StatusOK, payload: payload}
+	}
+
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		s.statusFlightMu.Lock()
+		waitBudget := s.statusWaitBudget
+		if waitBudget <= 0 {
+			waitBudget = defaultStatusWaitBudget
+		}
+		staleUnhealthyAfter := s.statusUnhealthyStale
+		if staleUnhealthyAfter <= 0 {
+			staleUnhealthyAfter = defaultStatusUnhealthyStale
+		}
+		flight := s.statusInFlight
+		if flight == nil {
+			flight = &statusFlight{done: make(chan struct{})}
+			s.statusInFlight = flight
+			go func(f *statusFlight) {
+				defer func() {
+					if r := recover(); r != nil {
+						f.res = statusBuildResult{
+							code: http.StatusInternalServerError,
+							err:  fmt.Errorf("status build panic: %v", r),
+						}
+					}
+					s.statusFlightMu.Lock()
+					if s.statusInFlight == f {
+						s.statusInFlight = nil
+					}
+					s.statusFlightMu.Unlock()
+					close(f.done)
+				}()
+				res := buildStatusPayload()
+				if res.code == http.StatusOK && res.err == nil && res.payload != nil {
+					if raw, mErr := encodeJSONBytes(res.payload); mErr == nil {
+						res.rawJSON = raw
+						s.lastStatusSnapshot.Store(&cachedStatusSnapshot{
+							payload: res.payload,
+							builtAt: time.Now(),
+						})
+					} else {
+						res = statusBuildResult{code: http.StatusInternalServerError, err: mErr}
+					}
+				}
+				f.res = res
+			}(flight)
+		}
+		s.statusFlightMu.Unlock()
+
+		timer := time.NewTimer(waitBudget)
+		defer timer.Stop()
+		select {
+		case <-flight.done:
+			res := flight.res
+			if res.err != nil {
+				writeJSON(w, res.code, map[string]any{"error": res.err.Error()})
+				return
+			}
+			if len(res.rawJSON) > 0 {
+				writeRawJSON(w, res.code, res.rawJSON)
+				return
+			}
+			writeJSON(w, res.code, res.payload)
+		case <-timer.C:
+			if snap := s.lastStatusSnapshot.Load(); snap != nil {
+				age := time.Since(snap.builtAt)
+				out := cloneMapShallow(snap.payload)
+				out["status_meta"] = map[string]any{
+					"stale":             true,
+					"age_ms":            age.Milliseconds(),
+					"refresh_in_flight": true,
+					"stale_unhealthy":   age >= staleUnhealthyAfter,
+				}
+				writeJSON(w, http.StatusOK, out)
+				return
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "status snapshot timed out before initial build",
+				"status_meta": map[string]any{
+					"stale":             true,
+					"refresh_in_flight": true,
+					"stale_unhealthy":   true,
+				},
+			})
+		}
 	})
 
 	handleWindowAction := func(action func(systray.Controller) (bool, error)) http.HandlerFunc {
@@ -818,13 +1099,16 @@ func (s *Server) Handler() http.Handler {
 		if err != nil {
 			if errors.Is(err, switcher.ErrQuotaForbidden) {
 				if qSnap, hasQ := s.switcherEngine.GetAccountQuota(email); hasQ && qSnap.IsForbidden {
+					isTos := qSnap.TosBlocked || strings.EqualFold(strings.TrimSpace(qSnap.Status), "TosRestricted")
 					writeJSON(w, http.StatusOK, map[string]any{
 						"updated":        1,
 						"email":          strings.ToLower(strings.TrimSpace(email)),
 						"tier":           qSnap.Tier,
 						"quota_status":   qSnap.Status,
 						"is_forbidden":   true,
+						"tos_blocked":    isTos,
 						"validation_url": qSnap.ValidationURL,
+						"error_message":  qSnap.ErrorMessage,
 					})
 					return
 				}
@@ -903,7 +1187,8 @@ func (s *Server) Handler() http.Handler {
 		cancelR()
 
 		q, hasQ := s.switcherEngine.GetAccountQuota(email)
-		if hasQ && !q.IsForbidden {
+		isTos := hasQ && (q.TosBlocked || strings.EqualFold(strings.TrimSpace(q.Status), "TosRestricted"))
+		if hasQ && !q.IsForbidden && !isTos {
 			s.switcherEngine.TriggerAutoPrimeAsync()
 			writeJSON(w, http.StatusOK, map[string]any{
 				"opened":           false,
@@ -916,7 +1201,11 @@ func (s *Server) Handler() http.Handler {
 
 		verifyURL := strings.TrimSpace(q.ValidationURL)
 		if verifyURL == "" {
-			verifyURL = "https://accounts.google.com/AccountChooser?Email=" + url.QueryEscape(email) + "&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini"
+			if isTos {
+				verifyURL = "https://antigravity.google.com/appeal"
+			} else {
+				verifyURL = "https://accounts.google.com/AccountChooser?Email=" + url.QueryEscape(email) + "&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini"
+			}
 		}
 
 		var browserName, profileDir string
@@ -957,6 +1246,9 @@ func (s *Server) Handler() http.Handler {
 			"opened":           true,
 			"already_verified": false,
 			"email":            email,
+			"tos_blocked":      isTos,
+			"quota_status":     q.Status,
+			"target_url":       verifyURL,
 			"browser_name":     browserName,
 			"profile_dir":      profileDir,
 			"matched_profile":  matchedProfile,
@@ -1151,19 +1443,21 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dữ liệu JSON không hợp lệ"})
 			return
 		}
-		res, err := s.store.DeleteAccountEverywhere(req.Email)
+		normEm := strings.ToLower(strings.TrimSpace(req.Email))
+		if normEm == "" || !strings.Contains(normEm, "@") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "email tài khoản không hợp lệ"})
+			return
+		}
+		if s.store != nil && s.store.HasAuthenticatedAccount(normEm) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "chế độ bảo vệ kho đã khóa tính năng xoá tài khoản trong ứng dụng (hãy dùng Tạm tắt hoặc quản lý trong Tab Bị hạn chế 403)",
+			})
+			return
+		}
+		res, err := s.store.DeleteAccountEverywhere(normEm)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
-		}
-		if s.deleteTracker != nil {
-			s.deleteTracker.MarkDeleted(res.Email)
-		}
-		if s.switcherEngine != nil {
-			s.switcherEngine.RemoveAccountQuota(res.Email)
-		}
-		if s.healthMonitor != nil {
-			s.healthMonitor.Remove(res.Email)
 		}
 		writeJSON(w, http.StatusOK, res)
 	})

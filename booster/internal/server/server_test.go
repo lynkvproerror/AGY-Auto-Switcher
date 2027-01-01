@@ -219,24 +219,20 @@ func TestServer_DeleteAccountEndpoint(t *testing.T) {
 	}
 	_ = respBad.Body.Close()
 
-	// Valid POST deletes everywhere
-	respOK, err := http.Post(ts.URL+"/api/accounts/delete", "application/json", strings.NewReader(`{"email":"delete.via.api@gmail.com"}`))
-	if err != nil || respOK.StatusCode != http.StatusOK {
-		t.Fatalf("POST /api/accounts/delete failed: %v %v", respOK, err)
+	// Zero-delete vault policy: POST /api/accounts/delete on an authenticated account MUST be rejected with 403 Forbidden
+	// and MUST keep <email>.json intact across all stores!
+	respRefused, err := http.Post(ts.URL+"/api/accounts/delete", "application/json", strings.NewReader(`{"email":"delete.via.api@gmail.com"}`))
+	if err != nil || respRefused.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden when attempting to delete authenticated account, got %v %v", respRefused, err)
 	}
-	var delRes vault.DeleteResult
-	_ = json.NewDecoder(respOK.Body).Decode(&delRes)
-	_ = respOK.Body.Close()
-	if delRes.RemovedAccountFiles != 2 || delRes.RemovedDiscoveredFiles != 2 {
-		t.Fatalf("expected 2 account + 2 discovered files removed, got %+v", delRes)
-	}
+	_ = respRefused.Body.Close()
 
 	overview, err := ms.Inspect()
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
-	if len(overview.Accounts) != 0 || len(overview.UnauthDrafts) != 0 {
-		t.Fatalf("expected empty store after complete delete, got accs=%d drafts=%d", len(overview.Accounts), len(overview.UnauthDrafts))
+	if len(overview.Accounts) != 1 || overview.Accounts[0].Email != "delete.via.api@gmail.com" {
+		t.Fatalf("expected authenticated account preserved intact under zero-delete policy, got accs=%+v", overview.Accounts)
 	}
 }
 
@@ -2122,22 +2118,214 @@ func TestServer_SingleRefreshOnVerifyRequiredReturns200WithUpdatedTierAndDeleteP
 		t.Fatalf("expected TokenHealth=revoked after invalid_grant on previously-403 account, got %+v", th)
 	}
 
-	// 2. Deleting the account via POST /api/accounts/delete MUST purge both QuotaStore (RAM + disk) and HealthMonitor
+	// 2. Attempting to delete the authenticated account via POST /api/accounts/delete MUST be refused (403) and keep account + quota intact
 	delResp, err := http.Post(ts.URL+"/api/accounts/delete", "application/json", strings.NewReader(`{"email":"single.verify@example.com"}`))
-	if err != nil || delResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /api/accounts/delete failed: %v %v", delResp, err)
+	if err != nil || delResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected POST /api/accounts/delete to refuse deleting authenticated account with 403, got %v %v", delResp, err)
 	}
 	_ = delResp.Body.Close()
 
-	if _, ok := eng.GetAccountQuota("single.verify@example.com"); ok {
-		t.Fatal("expected deleted account to be purged from QuotaStore RAM")
+	if !vStore.HasAuthenticatedAccount("single.verify@example.com") {
+		t.Fatal("expected single.verify@example.com to remain preserved in MultiStore")
 	}
-	if _, ok := healthMon.Snapshot()["single.verify@example.com"]; ok {
-		t.Fatal("expected deleted account to be purged from HealthMonitor Snapshot")
+}
+
+func TestControlCenterUI_HeadlessChromiumDOM_Banned403TabPartitionAndNoDeleteButtons(t *testing.T) {
+	browserBin := findHeadlessChromiumBinary()
+	if browserBin == "" {
+		t.Skip("headless Chromium/Edge binary not found on host; skipping live browser DOM E2E test")
 	}
-	qsReload := switcher.NewQuotaStore(qLogDir, cloudSrv.URL)
-	if n := qsReload.HydrateFromDisk(); n != 0 {
-		t.Fatalf("expected on-disk quota_log to have 0 entries after deleting sole account, got %d", n)
+
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+	for _, acc := range []struct{ email, tier, st string }{
+		{"active.clean@gmail.com", "PRO", "on"},
+		{"standby.clean@gmail.com", "PRO", "on"},
+		{"banned.tos1@gmail.com", "PRO", "off"},
+		{"banned.403generic@gmail.com", "FREE", "off"},
+	} {
+		_ = vStore.SaveAuthenticatedAccount(vault.AccountInput{
+			Email: acc.email, AccessToken: "tok-" + acc.email, RefreshToken: "1//rt_" + acc.email,
+			Expiry: time.Now().Add(time.Hour), Tier: acc.tier, Status: acc.st,
+		})
+	}
+	flowMgr := oauthflow.NewManager(oauthflow.Config{})
+	defer flowMgr.CancelPending()
+
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+	qs := switcher.NewQuotaStore(filepath.Join(tmp, "qlog"), "http://127.0.0.1:1")
+	qs.Set(switcher.AccountQuota{Email: "active.clean@gmail.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.90, FiveHourFraction: 0.95})
+	qs.Set(switcher.AccountQuota{Email: "standby.clean@gmail.com", Tier: "PRO", ProjectID: "p", WeeklyFraction: 0.80, FiveHourFraction: 0.85})
+	qs.Set(switcher.AccountQuota{
+		Email: "banned.tos1@gmail.com", Tier: "PRO", ProjectID: "p",
+		IsForbidden: true, TosBlocked: true, Status: "TosRestricted",
+		ValidationURL: "https://antigravity.google.com/appeal",
+		ErrorMessage:  "This service has been disabled in this account for violation of Terms of Service.",
+	})
+	qs.Set(switcher.AccountQuota{
+		Email: "banned.403generic@gmail.com", Tier: "FREE", ProjectID: "p",
+		IsForbidden: true, TosBlocked: false, Status: "Forbidden",
+		ErrorMessage: "Caller does not have permission (HTTP 403).",
+	})
+
+	eng := switcher.NewEngine(switcher.EngineDeps{
+		Store:            vStore,
+		Config:           cfgStore,
+		Quotas:           qs,
+		WriteCredentials: func(vault.StoredCredential) error { return nil },
+		QueryActiveSummary: func() *idlegate.UserQuotaCreditsSummary {
+			return &idlegate.UserQuotaCreditsSummary{Email: "active.clean@gmail.com", ActiveModelPool: "gemini"}
+		},
+	})
+	appSrv := server.New(vStore, flowMgr, nil)
+	appSrv.SetSwitcherEngine(eng, cfgStore)
+	ts := httptest.NewServer(appSrv.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	userDataDir, err := os.MkdirTemp("", "agy-headless-403tab-*")
+	if err != nil {
+		t.Fatalf("create headless profile dir: %v", err)
+	}
+	var cdp *miniCDPConn
+	cmd := exec.CommandContext(ctx, browserBin,
+		"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+		"--disable-extensions", "--disable-background-networking", "--disable-sync",
+		"--window-size=1200,820", "--remote-debugging-port=0", "--user-data-dir="+userDataDir, ts.URL+"/",
+	)
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(userDataDir)
+		t.Fatalf("launch headless chromium: %v", err)
+	}
+	defer func() {
+		if cdp != nil {
+			_, _ = cdp.call("Browser.close", map[string]any{})
+			cdp.close()
+		}
+		if cmd.Process != nil {
+			_ = exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid)).Run()
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		for i := 0; i < 15; i++ {
+			if os.RemoveAll(userDataDir) == nil {
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}()
+
+	dtPortFile := filepath.Join(userDataDir, "DevToolsActivePort")
+	var cdpPort int
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, rErr := os.ReadFile(dtPortFile); rErr == nil {
+			lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+			if len(lines) >= 1 {
+				if p, pErr := strconv.Atoi(strings.TrimSpace(lines[0])); pErr == nil && p > 0 {
+					cdpPort = p
+					break
+				}
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	var pageWS string
+	for time.Now().Before(deadline) {
+		resp, gErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", cdpPort))
+		if gErr == nil {
+			var targets []struct {
+				Type string `json:"type"`
+				URL  string `json:"url"`
+				WS   string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&targets)
+			_ = resp.Body.Close()
+			for _, tg := range targets {
+				if tg.Type == "page" && strings.HasPrefix(tg.URL, ts.URL) && tg.WS != "" {
+					pageWS = tg.WS
+					break
+				}
+			}
+			if pageWS != "" {
+				break
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	cdp, err = dialMiniCDP(ctx, pageWS)
+	if err != nil {
+		t.Fatalf("dialMiniCDP: %v", err)
+	}
+
+	var activeTabSnap struct {
+		Ready      bool   `json:"ready"`
+		ActCnt     string `json:"actCnt"`
+		BanCnt     string `json:"banCnt"`
+		TableText  string `json:"tableText"`
+		HasBanner  bool   `json:"hasBanner"`
+		DeleteBtns int    `json:"deleteBtns"`
+	}
+	for attempt := 0; attempt < 40; attempt++ {
+		_ = cdp.evalJSON(`
+			const rows = Array.from(document.querySelectorAll('#accountsTbody tr'));
+			if (rows.length !== 2 || !rows[0].innerText.includes('active.clean@gmail.com')) return { ready: false };
+			return {
+				ready: true,
+				actCnt: document.getElementById('tabActivePoolCount').textContent,
+				banCnt: document.getElementById('tabBanned403Count').textContent,
+				tableText: document.getElementById('accountsTbody').innerText,
+				hasBanner: document.getElementById('tosRestrictedBanner').classList.contains('visible'),
+				deleteBtns: document.querySelectorAll('#accountsTbody button[onclick*="deleteAccount"]').length
+			};
+		`, &activeTabSnap)
+		if activeTabSnap.Ready {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !activeTabSnap.Ready || activeTabSnap.ActCnt != "2" || activeTabSnap.BanCnt != "2" || !activeTabSnap.HasBanner || activeTabSnap.DeleteBtns != 0 {
+		t.Fatalf("expected Active tab to show 2 clean accounts, banned badge=2, visible alert banner, and 0 delete buttons, got %+v", activeTabSnap)
+	}
+	if strings.Contains(activeTabSnap.TableText, "banned.tos1@gmail.com") || strings.Contains(activeTabSnap.TableText, "banned.403generic@gmail.com") {
+		t.Fatalf("expected Active tab to exclude 403 accounts, got:\n%s", activeTabSnap.TableText)
+	}
+
+	// Switch to Restricted / Banned 403 Tab
+	if err := cdp.evalJSON(`document.getElementById('tabAccountsBanned').click(); return true;`, nil); err != nil {
+		t.Fatalf("click tabAccountsBanned: %v", err)
+	}
+	var bannedTabSnap struct {
+		Ready      bool   `json:"ready"`
+		InfoVis    bool   `json:"infoVis"`
+		TableText  string `json:"tableText"`
+		DeleteBtns int    `json:"deleteBtns"`
+	}
+	for attempt := 0; attempt < 40; attempt++ {
+		_ = cdp.evalJSON(`
+			const rows = Array.from(document.querySelectorAll('#accountsTbody tr'));
+			if (rows.length !== 2 || !document.getElementById('accountsTbody').innerText.includes('banned.tos1@gmail.com')) return { ready: false };
+			return {
+				ready: true,
+				infoVis: document.getElementById('bannedTabInfoBar').classList.contains('visible'),
+				tableText: document.getElementById('accountsTbody').innerText,
+				deleteBtns: document.querySelectorAll('#accountsTbody button[onclick*="deleteAccount"]').length
+			};
+		`, &bannedTabSnap)
+		if bannedTabSnap.Ready {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !bannedTabSnap.Ready || !bannedTabSnap.InfoVis || bannedTabSnap.DeleteBtns != 0 {
+		t.Fatalf("expected Banned 403 tab to render 2 banned accounts with info bar and 0 delete buttons, got %+v", bannedTabSnap)
+	}
+	if !strings.Contains(bannedTabSnap.TableText, "banned.tos1@gmail.com") ||
+		!strings.Contains(bannedTabSnap.TableText, "banned.403generic@gmail.com") ||
+		!strings.Contains(bannedTabSnap.TableText, "Kháng nghị") ||
+		!strings.Contains(bannedTabSnap.TableText, "Ghi chú") {
+		t.Fatalf("expected Banned 403 tab to render appeal + note actions for both 403 accounts, got:\n%s", bannedTabSnap.TableText)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -110,10 +111,127 @@ type discoveredEnvelopeJSON struct {
 	Added     bool    `json:"added,omitempty"`
 }
 
+type cachedCredEntry struct {
+	size       int64
+	modNano    int64
+	cred       StoredCredential
+	hasRefresh bool
+	valid      bool
+}
+
+type cachedDiscEntry struct {
+	size    int64
+	modNano int64
+	env     discoveredEnvelopeJSON
+	valid   bool
+}
+
 // MultiStore synchronizes AS Auto Switcher account files across one or more store directories.
 type MultiStore struct {
 	mu        sync.Mutex
 	storeDirs []string
+	credCache map[string]cachedCredEntry
+	discCache map[string]cachedDiscEntry
+	diskReads atomic.Int64
+}
+
+// CacheDiskReadCount returns the cumulative number of account/discovered JSON files read from disk.
+func (m *MultiStore) CacheDiskReadCount() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.diskReads.Load()
+}
+
+func cachePathKey(path string) string {
+	return strings.ToLower(filepath.Clean(path))
+}
+
+func (m *MultiStore) invalidateCredCacheLocked(path string) {
+	if m.credCache != nil {
+		delete(m.credCache, cachePathKey(path))
+	}
+}
+
+func (m *MultiStore) invalidateDiscCacheLocked(path string) {
+	if m.discCache != nil {
+		delete(m.discCache, cachePathKey(path))
+	}
+}
+
+func (m *MultiStore) readCachedCredLocked(full string, ent os.DirEntry) (StoredCredential, bool, bool) {
+	key := cachePathKey(full)
+	info, err := ent.Info()
+	if err == nil && m.credCache != nil {
+		if ce, ok := m.credCache[key]; ok && ce.size == info.Size() && ce.modNano == info.ModTime().UnixNano() {
+			return ce.cred, ce.hasRefresh, ce.valid
+		}
+	}
+	m.diskReads.Add(1)
+	raw, readErr := os.ReadFile(full)
+	if readErr != nil {
+		return StoredCredential{}, false, false
+	}
+	cred, hasRefresh := parseStoredCredentialRaw(raw)
+	if err == nil {
+		if m.credCache == nil {
+			m.credCache = map[string]cachedCredEntry{}
+		}
+		m.credCache[key] = cachedCredEntry{
+			size:       info.Size(),
+			modNano:    info.ModTime().UnixNano(),
+			cred:       cred,
+			hasRefresh: hasRefresh,
+			valid:      true,
+		}
+	}
+	return cred, hasRefresh, true
+}
+
+func (m *MultiStore) readCachedDiscoveredLocked(full string, ent os.DirEntry) (discoveredEnvelopeJSON, bool) {
+	key := cachePathKey(full)
+	info, err := ent.Info()
+	if err == nil && m.discCache != nil {
+		if de, ok := m.discCache[key]; ok && de.size == info.Size() && de.modNano == info.ModTime().UnixNano() {
+			return de.env, de.valid
+		}
+	}
+	m.diskReads.Add(1)
+	raw, readErr := os.ReadFile(full)
+	if readErr != nil {
+		return discoveredEnvelopeJSON{}, false
+	}
+	var d discoveredEnvelopeJSON
+	valid := json.Unmarshal(raw, &d) == nil
+	if err == nil {
+		if m.discCache == nil {
+			m.discCache = map[string]cachedDiscEntry{}
+		}
+		m.discCache[key] = cachedDiscEntry{
+			size:    info.Size(),
+			modNano: info.ModTime().UnixNano(),
+			env:     d,
+			valid:   valid,
+		}
+	}
+	return d, valid
+}
+
+func (m *MultiStore) pruneCacheForDirLocked(dir string, seen map[string]bool, disc bool) {
+	prefix := strings.ToLower(filepath.Clean(dir)) + string(os.PathSeparator)
+	if disc {
+		for k := range m.discCache {
+			if strings.HasPrefix(k, prefix) && !seen[k] {
+				delete(m.discCache, k)
+			}
+		}
+		return
+	}
+	for k := range m.credCache {
+		if strings.HasPrefix(k, prefix) && !seen[k] {
+			delete(m.credCache, k)
+		}
+	}
 }
 
 // DiscoverProductionStores resolves the single canonical production Antigravity account store directory
@@ -365,10 +483,12 @@ func (m *MultiStore) SaveAuthenticatedAccount(in AccountInput) error {
 		if err := writeJSONAtomic(accPath, env); err != nil {
 			return fmt.Errorf("lỗi ghi tệp tài khoản %s: %w", accPath, err)
 		}
+		m.invalidateCredCacheLocked(accPath)
 		discPath := filepath.Join(dir, "discovered_accounts", fname)
 		if err := writeJSONAtomic(discPath, disc); err != nil {
 			return fmt.Errorf("lỗi cập nhật discovered_accounts %s: %w", discPath, err)
 		}
+		m.invalidateDiscCacheLocked(discPath)
 	}
 	return nil
 }
@@ -454,18 +574,18 @@ func (m *MultiStore) ListAccountCredentials() ([]StoredCredential, error) {
 	for _, dir := range m.storeDirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			m.pruneCacheForDirLocked(dir, map[string]bool{}, false)
 			continue
 		}
+		seen := make(map[string]bool, len(entries))
 		for _, ent := range entries {
 			if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
 				continue
 			}
-			raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
-			if readErr != nil {
-				continue
-			}
-			cred, hasRefresh := parseStoredCredentialRaw(raw)
-			if cred.Email == "" || !hasRefresh {
+			full := filepath.Join(dir, ent.Name())
+			seen[cachePathKey(full)] = true
+			cred, hasRefresh, ok := m.readCachedCredLocked(full, ent)
+			if !ok || cred.Email == "" || !hasRefresh {
 				continue
 			}
 			prev, exists := byEmail[cred.Email]
@@ -510,15 +630,17 @@ func (m *MultiStore) Inspect() (StoreOverview, error) {
 	for _, dir := range m.storeDirs {
 		entries, err := os.ReadDir(dir)
 		if err == nil {
+			seen := make(map[string]bool, len(entries))
 			for _, ent := range entries {
 				if ent.IsDir() || isTemporaryStoreFilename(ent.Name()) || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
 					continue
 				}
-				raw, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
-				if readErr != nil {
+				full := filepath.Join(dir, ent.Name())
+				seen[cachePathKey(full)] = true
+				cred, hasRefresh, ok := m.readCachedCredLocked(full, ent)
+				if !ok {
 					continue
 				}
-				cred, hasRefresh := parseStoredCredentialRaw(raw)
 				if cred.Email != "" && hasRefresh {
 					cur, ok := accMap[cred.Email]
 					if !ok {
@@ -566,21 +688,23 @@ func (m *MultiStore) Inspect() (StoreOverview, error) {
 					cur.StoreDirs = append(cur.StoreDirs, dir)
 				}
 			}
+			m.pruneCacheForDirLocked(dir, seen, false)
+		} else {
+			m.pruneCacheForDirLocked(dir, map[string]bool{}, false)
 		}
 
 		discDir := filepath.Join(dir, "discovered_accounts")
 		discEntries, err := os.ReadDir(discDir)
 		if err == nil {
+			seenDisc := make(map[string]bool, len(discEntries))
 			for _, ent := range discEntries {
 				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
 					continue
 				}
-				raw, readErr := os.ReadFile(filepath.Join(discDir, ent.Name()))
-				if readErr != nil {
-					continue
-				}
-				var d discoveredEnvelopeJSON
-				if json.Unmarshal(raw, &d) != nil {
+				fullDisc := filepath.Join(discDir, ent.Name())
+				seenDisc[cachePathKey(fullDisc)] = true
+				d, ok := m.readCachedDiscoveredLocked(fullDisc, ent)
+				if !ok {
 					continue
 				}
 				em := strings.ToLower(strings.TrimSpace(d.Email))
@@ -597,6 +721,9 @@ func (m *MultiStore) Inspect() (StoreOverview, error) {
 				}
 				dr.StoreDirs = append(dr.StoreDirs, dir)
 			}
+			m.pruneCacheForDirLocked(discDir, seenDisc, true)
+		} else {
+			m.pruneCacheForDirLocked(discDir, map[string]bool{}, true)
 		}
 	}
 
@@ -644,29 +771,14 @@ func (m *MultiStore) CleanupUnauthDrafts() (CleanupResult, error) {
 
 	var res CleanupResult
 	for _, dir := range m.storeDirs {
-		// Remove leftover atomic temporary files (acc_tmp_*.json / *.tmp.*) and root JSON files without a valid refresh_token
+		// Remove leftover atomic temporary files (acc_tmp_*.json / *.tmp.*); NEVER remove root <email>.json files
 		if rootEntries, err := os.ReadDir(dir); err == nil {
 			for _, ent := range rootEntries {
 				if ent.IsDir() {
 					continue
 				}
-				full := filepath.Join(dir, ent.Name())
 				if isTemporaryStoreFilename(ent.Name()) {
-					if os.Remove(full) == nil {
-						res.RemovedCount++
-						res.RemovedFiles = append(res.RemovedFiles, full)
-					}
-					continue
-				}
-				if !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
-					continue
-				}
-				raw, readErr := os.ReadFile(full)
-				if readErr != nil {
-					continue
-				}
-				email, _, _, _, hasRefresh := extractRefreshTokenFromRaw(raw)
-				if !hasRefresh && !authEmails[email] {
+					full := filepath.Join(dir, ent.Name())
 					if os.Remove(full) == nil {
 						res.RemovedCount++
 						res.RemovedFiles = append(res.RemovedFiles, full)
@@ -767,11 +879,14 @@ func (m *MultiStore) SyncExistingAccountsAcrossStores() (int, error) {
 				if err := os.WriteFile(dst, rec.raw, 0o600); err != nil {
 					return copied, err
 				}
-				_ = writeJSONAtomic(filepath.Join(dir, "discovered_accounts", rec.fname), discoveredEnvelopeJSON{
+				m.invalidateCredCacheLocked(dst)
+				discDst := filepath.Join(dir, "discovered_accounts", rec.fname)
+				_ = writeJSONAtomic(discDst, discoveredEnvelopeJSON{
 					Email:     rec.email,
 					ScannedAt: nowUnix,
 					Added:     true,
 				})
+				m.invalidateDiscCacheLocked(discDst)
 				copied++
 			}
 		}
@@ -843,6 +958,7 @@ func (m *MultiStore) SetAccountStatus(email string, status string) error {
 				if err := writeJSONAtomic(p, generic); err != nil {
 					return err
 				}
+				m.invalidateCredCacheLocked(p)
 				if templateGeneric == nil {
 					templateGeneric = generic
 				}
@@ -860,7 +976,9 @@ func (m *MultiStore) SetAccountStatus(email string, status string) error {
 	// Ensure mirrors that lacked the file also receive the updated status record immediately
 	if templateGeneric != nil {
 		for _, dir := range missingDirs {
-			_ = writeJSONAtomic(filepath.Join(dir, fname), templateGeneric)
+			dst := filepath.Join(dir, fname)
+			_ = writeJSONAtomic(dst, templateGeneric)
+			m.invalidateCredCacheLocked(dst)
 		}
 	}
 	return nil
@@ -926,6 +1044,7 @@ func (m *MultiStore) UpdateAccountTierAndProject(email string, tier string, proj
 			if err := writeJSONAtomic(p, generic); err != nil {
 				return err
 			}
+			m.invalidateCredCacheLocked(p)
 		}
 	}
 	return nil
@@ -1014,6 +1133,7 @@ func (m *MultiStore) SetAccountFamilyInfo(email string, role string, owner strin
 			if err := writeJSONAtomic(p, generic); err != nil {
 				return changedAny, err
 			}
+			m.invalidateCredCacheLocked(p)
 			changedAny = true
 		}
 	}

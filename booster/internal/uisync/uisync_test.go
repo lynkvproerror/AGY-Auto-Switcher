@@ -3321,6 +3321,58 @@ win.__agyObsHooks = { onFetch: (orig, input, init) => orig(input, init) };
 	}
 }
 
+func TestBridgeManager_StatusCache(t *testing.T) {
+	dir := t.TempDir()
+	asarPath := filepath.Join(dir, "app.asar")
+	if err := os.WriteFile(asarPath, []byte("mock-unpatched-asar-payload-0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := uisync.NewBridgeManager(uisync.BridgeConfig{
+		AsarPath:   asarPath,
+		BoosterURL: "http://127.0.0.1:18990",
+	})
+
+	st1 := mgr.Status()
+	if !st1.Available || st1.AsarPatched || st1.StagedReady {
+		t.Fatalf("unexpected initial status: %+v", st1)
+	}
+	if got := mgr.StatusDiskReadCount(); got != 1 {
+		t.Fatalf("expected 1 disk read after first Status(), got %d", got)
+	}
+
+	// Repeated Status() calls on unchanged archive must reuse cached BridgeStatus
+	for i := 0; i < 10; i++ {
+		stN := mgr.Status()
+		if !stN.Available || stN.AsarPatched || stN.StagedReady {
+			t.Fatalf("unexpected cached status iter %d: %+v", i, stN)
+		}
+	}
+	if got := mgr.StatusDiskReadCount(); got != 1 {
+		t.Fatalf("expected Status() cache hit to perform 0 extra reads (total=1), got %d", got)
+	}
+
+	// Creating staged sidecar must immediately flip StagedReady=true
+	if err := os.WriteFile(asarPath+".agy-staged", []byte("staged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stStaged := mgr.Status()
+	if !stStaged.StagedReady {
+		t.Fatalf("expected StagedReady=true immediately after staged file creation, got %+v", stStaged)
+	}
+
+	// Updating app.asar size/mtime must invalidate cache and re-read once
+	if err := os.WriteFile(asarPath, []byte("mock-updated-asar-payload-with-different-length"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(asarPath, future, future)
+	_ = mgr.Status()
+	if got := mgr.StatusDiskReadCount(); got <= 1 {
+		t.Fatalf("expected app.asar change to trigger cache refresh, got reads=%d", got)
+	}
+}
+
 
 
 

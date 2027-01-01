@@ -933,3 +933,104 @@ func TestScanner_IncludeAllTiersOnboardsFreeAndVerifyRequiredWhenTierDisabled(t 
 		t.Fatal("expected AllowFree rotation config to remain false after onboarding all tiers")
 	}
 }
+
+func TestScanner_IncludeAllTiersOnboards403BannedAccountAsOffForManagementTab(t *testing.T) {
+	tmp := t.TempDir()
+	vStore := vault.NewMultiStore([]string{filepath.Join(tmp, "store")})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "ya29.banned_403_tok",
+			"refresh_token": "1//rt_banned_403_tok",
+			"expires_in":    3600,
+			"token_type":    "Bearer",
+		})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"email": "banned.403.scan@gmail.com"})
+	})
+	mux.HandleFunc("/v1internal:loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cloudaicompanionProject": "aicode-consumers",
+			"paidTier":                map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
+			"currentTier":             map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro"},
+		})
+	})
+	mux.HandleFunc("/v1internal:retrieveUserQuotaSummary", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"This service has been disabled in this account for violation of Terms of Service.","details":[{"reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://antigravity.google.com/appeal"}}]}}`))
+	})
+	mux.HandleFunc("/v1internal:onboardUser", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"This service has been disabled in this account for violation of Terms of Service.","details":[{"reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://antigravity.google.com/appeal"}}]}}`))
+	})
+	mux.HandleFunc("/v1internal:fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"models": map[string]any{"gemini-4-carbon-high": map[string]any{"disabled": false}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	flowMgr := oauthflow.NewManager(oauthflow.Config{
+		ClientID:     "mock-cid.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-mock_secret_28_chars_12345678",
+		AuthURL:      srv.URL + "/auth",
+		TokenURL:     srv.URL + "/token",
+		UserInfoURL:  srv.URL + "/userinfo",
+	})
+	quotaStore := switcher.NewQuotaStore(filepath.Join(tmp, "qlogs"), srv.URL)
+	cfgStore := switcher.NewConfigStore(filepath.Join(tmp, "cfg.json"))
+
+	chromeUD := filepath.Join(tmp, "ChromeUD")
+	writeJSONFile(t, filepath.Join(chromeUD, "Local State"), map[string]any{
+		"profile": map[string]any{
+			"info_cache": map[string]any{
+				"Profile 9": map[string]any{"name": "P9", "user_name": "banned.403.scan@gmail.com"},
+			},
+		},
+	})
+	writeJSONFile(t, filepath.Join(chromeUD, "Profile 9", "Preferences"), map[string]any{})
+
+	var authURL string
+	sc := browserscan.NewScanner(browserscan.ScannerConfig{
+		Store:     vStore,
+		Flow:      flowMgr,
+		Quotas:    quotaStore,
+		Config:    cfgStore,
+		CachePath: filepath.Join(tmp, "verdicts.json"),
+		CustomBrowsers: []browserscan.BrowserSpec{
+			{Name: "Google Chrome", ExePath: "chrome.exe", UserDataDir: chromeUD},
+		},
+		Refresher: func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
+			return flowMgr.RefreshAccessToken(ctx, rt, "")
+		},
+		OpenProfileURL: func(_ browserscan.BrowserSpec, _ string, targetURL string) error {
+			authURL = targetURL
+			return nil
+		},
+	})
+
+	_, _ = sc.Scan(context.Background())
+	launched, err := sc.ProbeEmailsWithOptions([]string{"banned.403.scan@gmail.com"}, "", browserscan.ProbeOptions{IncludeAllTiers: true})
+	if err != nil || len(launched) != 1 || authURL == "" {
+		t.Fatalf("ProbeEmailsWithOptions failed: launched=%v err=%v url=%q", launched, err, authURL)
+	}
+	u, _ := url.Parse(authURL)
+	resp, gErr := http.Get(u.Query().Get("redirect_uri") + "?code=ban403&state=" + url.QueryEscape(u.Query().Get("state")))
+	if gErr != nil {
+		t.Fatalf("callback failed: %v", gErr)
+	}
+	_ = resp.Body.Close()
+
+	cred, cErr := vStore.GetAccountCredential("banned.403.scan@gmail.com")
+	if cErr != nil || cred.Status != "off" {
+		t.Fatalf("expected 403 account onboarded into MultiStore with status='off', got cred=%+v err=%v", cred, cErr)
+	}
+	q, ok := quotaStore.Get("banned.403.scan@gmail.com")
+	if !ok || !q.IsForbidden || !q.TosBlocked {
+		t.Fatalf("expected QuotaStore hydrated with IsForbidden=true TosBlocked=true, got ok=%v q=%+v", ok, q)
+	}
+}
+

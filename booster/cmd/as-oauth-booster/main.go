@@ -37,6 +37,27 @@ const boosterVersion = "2.0.0-purego"
 
 const asyncToggleEvacuationTimeout = 25 * time.Minute
 
+func resolveRuntimeStores(repoRoot string, production bool, port int) []string {
+	if production || port == 18990 {
+		return vault.DiscoverProductionStores(repoRoot)
+	}
+	return vault.DiscoverDefaultStores(repoRoot)
+}
+
+func buildAuthorizedStoreInput(acc oauthflow.AuthorizedAccount) vault.AccountInput {
+	return vault.AccountInput{
+		Email:        acc.Email,
+		AccessToken:  acc.AccessToken,
+		RefreshToken: acc.RefreshToken,
+		IDToken:      acc.IDToken,
+		ExpiresIn:    acc.ExpiresIn,
+		Expiry:       acc.Expiry,
+		Tier:         acc.Tier,
+		ProjectID:    acc.ProjectID,
+		Status:       acc.InitialStatus,
+	}
+}
+
 func dispatchAutoSwitchToggleEvacuation(parentCtx context.Context, swEngine *switcher.Engine, updated switcher.Config) {
 	if !updated.AutoSwitchEnabled || swEngine == nil {
 		return
@@ -255,10 +276,7 @@ func main() {
 		return
 	}
 
-	stores := vault.DiscoverDefaultStores(*repoRoot)
-	if *production {
-		stores = vault.DiscoverProductionStores(*repoRoot)
-	}
+	stores := resolveRuntimeStores(*repoRoot, *production, *port)
 	vStore := vault.NewMultiStore(stores)
 
 	if *preparePro {
@@ -396,15 +414,7 @@ func main() {
 		ClientID:     creds.ClientID,
 		ClientSecret: creds.ClientSecret,
 		OnAuthorized: func(acc oauthflow.AuthorizedAccount) error {
-			err := vStore.SaveAuthenticatedAccount(vault.AccountInput{
-				Email:        acc.Email,
-				AccessToken:  acc.AccessToken,
-				RefreshToken: acc.RefreshToken,
-				IDToken:      acc.IDToken,
-				ExpiresIn:    acc.ExpiresIn,
-				Expiry:       acc.Expiry,
-				Tier:         acc.Tier,
-			})
+			err := vStore.SaveAuthenticatedAccount(buildAuthorizedStoreInput(acc))
 			if err == nil {
 				if healthMon != nil {
 					healthMon.RecordOutcome(acc.Email, acc.Expiry, true, nil)
@@ -465,7 +475,8 @@ func main() {
 	} else {
 		go idleGate.Run(watchCtx)
 	}
-	go delTracker.Run(watchCtx, 750*time.Millisecond)
+	// Never run destructive background delete sync; reconcile configured stores additively only.
+	_, _ = vStore.SyncExistingAccountsAcrossStores()
 
 	healthMon = vault.NewHealthMonitor(vStore, func(ctx context.Context, rt string) (oauthflow.AuthorizedAccount, error) {
 		return flowMgr.RefreshAccessToken(ctx, rt, *proxyURL)
@@ -649,6 +660,8 @@ func main() {
 	httpSrv := &http.Server{
 		Handler:           appSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		// Intentionally omit WriteTimeout so long-lived /cloudcode-pa/ SSE streams never truncate mid-turn.
 	}
 
 	fmt.Println("======================================================================")

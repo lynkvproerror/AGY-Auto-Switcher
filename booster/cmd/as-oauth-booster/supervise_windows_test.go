@@ -368,4 +368,146 @@ func TestRestartDaemon_HTTPFirstStartupServesBeforeAppWindowCallback(t *testing.
 	}
 }
 
+func TestProbeLocalDaemonHTTPDetailed_ClassifiesReasons(t *testing.T) {
+	// 1. Timeout on hung /api/status
+	unblock := make(chan struct{})
+	defer close(unblock)
+	muxHang := http.NewServeMux()
+	muxHang.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+		<-unblock
+	})
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv1 := &http.Server{Handler: muxHang}
+	go func() { _ = srv1.Serve(ln1) }()
+	defer srv1.Close()
+	resHang := probeLocalDaemonHTTPDetailed(ln1.Addr().(*net.TCPAddr).Port, 120*time.Millisecond)
+	if resHang.OK || resHang.Reason != "timeout" {
+		t.Fatalf("expected timeout result, got %+v", resHang)
+	}
+
+	// 2. HTTP 503 classified as http_5xx
+	mux500 := http.NewServeMux()
+	mux500.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := &http.Server{Handler: mux500}
+	go func() { _ = srv2.Serve(ln2) }()
+	defer srv2.Close()
+	res500 := probeLocalDaemonHTTPDetailed(ln2.Addr().(*net.TCPAddr).Port, 500*time.Millisecond)
+	if res500.OK || res500.Reason != "http_5xx" {
+		t.Fatalf("expected http_5xx result, got %+v", res500)
+	}
+
+	// 3. HTTP 200 with status_meta.stale_unhealthy=true classified as status_stale
+	muxStale := http.NewServeMux()
+	muxStale.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"accounts":[],"status_meta":{"stale":true,"stale_unhealthy":true}}`))
+	})
+	ln3, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv3 := &http.Server{Handler: muxStale}
+	go func() { _ = srv3.Serve(ln3) }()
+	defer srv3.Close()
+	resStale := probeLocalDaemonHTTPDetailed(ln3.Addr().(*net.TCPAddr).Port, 500*time.Millisecond)
+	if resStale.OK || resStale.Reason != "status_stale" {
+		t.Fatalf("expected status_stale result, got %+v", resStale)
+	}
+
+	// 4. Closed port classified as econnrefused
+	lnClosed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := lnClosed.Addr().(*net.TCPAddr).Port
+	_ = lnClosed.Close()
+	resClosed := probeLocalDaemonHTTPDetailed(closedPort, 500*time.Millisecond)
+	if resClosed.OK || resClosed.Reason != "econnrefused" {
+		t.Fatalf("expected econnrefused result, got %+v", resClosed)
+	}
+}
+
+func TestWatchdogPolicy_StartupGraceAndHangCooldownAndDump(t *testing.T) {
+	// Startup grace absorbs econnrefused during first 60s, but still counts timeout/status_stale
+	if shouldCountWedgedFailure("econnrefused", 20*time.Second, defaultStartupGracePeriod) {
+		t.Fatal("expected econnrefused during startup grace NOT to increment wedged streak")
+	}
+	if !shouldCountWedgedFailure("econnrefused", 75*time.Second, defaultStartupGracePeriod) {
+		t.Fatal("expected econnrefused after startup grace to increment wedged streak")
+	}
+	if !shouldCountWedgedFailure("timeout", 20*time.Second, defaultStartupGracePeriod) {
+		t.Fatal("expected timeout to count even during startup grace")
+	}
+
+	// Backoff cooldown prevents rapid 30s kill storms when repeated hangs happen
+	now := time.Now()
+	if !shouldAllowWedgedRecycle(now, time.Time{}, 1) {
+		t.Fatal("expected first wedged recycle to be allowed")
+	}
+	if shouldAllowWedgedRecycle(now.Add(15*time.Second), now, 2) {
+		t.Fatal("expected cooldown to block second recycle only 15s later")
+	}
+	if !shouldAllowWedgedRecycle(now.Add(130*time.Second), now, 2) {
+		t.Fatal("expected recycle to be allowed after cooldown elapses")
+	}
+
+	// Capture goroutine diagnostics writes logs/daemon_hang_*.txt
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/goroutines", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("goroutine 1 [running]:\nmain.main()\n"))
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	logsDir := t.TempDir()
+	dumpPath := captureHangDiagnostics(ln.Addr().(*net.TCPAddr).Port, logsDir, "timeout")
+	if dumpPath == "" {
+		t.Fatal("expected captureHangDiagnostics to write a dump file")
+	}
+	raw, err := os.ReadFile(dumpPath)
+	if err != nil || !strings.Contains(string(raw), "goroutine 1 [running]") {
+		t.Fatalf("unexpected hang dump content: path=%s err=%v raw=%q", dumpPath, err, string(raw))
+	}
+}
+
+func TestFindListeningPIDsOnPort_ReturnsCurrentProcess(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	pids, err := findListeningPIDsOnPort(port)
+	if err != nil {
+		t.Fatalf("findListeningPIDsOnPort failed: %v", err)
+	}
+	self := uint32(os.Getpid())
+	found := false
+	for _, pid := range pids {
+		if pid == self {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected current PID %d in listening PIDs for port %d, got %v", self, port, pids)
+	}
+}
+
 

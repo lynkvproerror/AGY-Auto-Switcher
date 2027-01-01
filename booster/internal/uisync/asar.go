@@ -58,11 +58,53 @@ type BridgeStatus struct {
 	LastMessage string `json:"last_message,omitempty"`
 }
 
+type fileStatKey struct {
+	exists  bool
+	size    int64
+	modNano int64
+}
+
+type statusCacheKey struct {
+	asarPath   string
+	boosterURL string
+	asar       fileStatKey
+	backup     fileStatKey
+	staged     fileStatKey
+}
+
+func statFileKey(path string) fileStatKey {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStatKey{}
+	}
+	return fileStatKey{
+		exists:  true,
+		size:    info.Size(),
+		modNano: info.ModTime().UnixNano(),
+	}
+}
+
 // BridgeManager manages non-disruptive staging, atomic swap, and backup restoration of the UI bundle.
 type BridgeManager struct {
-	mu         sync.Mutex
-	activating atomic.Int32
-	cfg        BridgeConfig
+	mu              sync.Mutex
+	activating      atomic.Int32
+	cfg             BridgeConfig
+	hasStatusCache  bool
+	statusKey       statusCacheKey
+	cachedStatus    BridgeStatus
+	statusDiskReads atomic.Int64
+}
+
+// StatusDiskReadCount returns how many times Status() read app.asar from disk.
+func (m *BridgeManager) StatusDiskReadCount() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.statusDiskReads.Load()
+}
+
+func (m *BridgeManager) invalidateStatusCacheLocked() {
+	m.hasStatusCache = false
 }
 
 // DefaultAntigravityAsarPath locates the standard local installation archive path on Windows.
@@ -652,19 +694,35 @@ func (m *BridgeManager) Status() BridgeStatus {
 }
 
 func (m *BridgeManager) statusLocked() BridgeStatus {
+	key := statusCacheKey{
+		asarPath:   m.cfg.AsarPath,
+		boosterURL: m.cfg.BoosterURL,
+		asar:       statFileKey(m.cfg.AsarPath),
+		backup:     statFileKey(m.backupPath()),
+		staged:     statFileKey(m.stagedPath()),
+	}
+	if m.hasStatusCache && m.statusKey == key {
+		return m.cachedStatus
+	}
 	var st BridgeStatus
+	if !key.asar.exists {
+		m.statusKey = key
+		m.cachedStatus = st
+		m.hasStatusCache = true
+		return st
+	}
+	m.statusDiskReads.Add(1)
 	raw, err := os.ReadFile(m.cfg.AsarPath)
 	if err != nil {
 		return st
 	}
 	st.Available = true
-	if _, err := os.Stat(m.backupPath()); err == nil {
-		st.BackupReady = true
-	}
-	if _, err := os.Stat(m.stagedPath()); err == nil {
-		st.StagedReady = true
-	}
+	st.BackupReady = key.backup.exists
+	st.StagedReady = key.staged.exists
 	st.AsarPatched = isArchiveBridgeInstalledBytes(raw, m.cfg.BoosterURL)
+	m.statusKey = key
+	m.cachedStatus = st
+	m.hasStatusCache = true
 	return st
 }
 
@@ -697,6 +755,7 @@ func (m *BridgeManager) ensureBridgeFromWatcher() (BridgeStatus, error) {
 }
 
 func (m *BridgeManager) ensureBridgeLocked() (BridgeStatus, error) {
+	m.invalidateStatusCacheLocked()
 
 	diskRaw, err := os.ReadFile(m.cfg.AsarPath)
 	if err != nil {
@@ -861,6 +920,7 @@ func (m *BridgeManager) RestoreOriginal() error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.invalidateStatusCacheLocked()
 
 	if m.cfg.IsAppRunning != nil && m.cfg.IsAppRunning() {
 		return errors.New("hãy đóng cửa sổ Antigravity trước khi khôi phục bản gốc")
